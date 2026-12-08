@@ -14,18 +14,36 @@ import (
 	"github.com/sebastian93921/artifex/db"
 )
 
-func TestTaskTemplateHTTPCRUD(t *testing.T) {
+// newTestHTTPServer builds the Manager and Server used by the HTTP tests in this
+// file on per-test temp dirs, and shuts the server down before testing.TempDir
+// removes them. Server.New restores unfinished tasks from the shared package
+// database and starts planner/worker/deadline loops on its context; without Close
+// those loops keep retrying model errors after the test body returns and write
+// transcripts under the Manager data dir while RemoveAll runs. Close cancels the
+// context and waits for the loops, the archive worker and the side-question
+// flusher, so the dirs are quiescent when the TempDir cleanups run (they were
+// registered before this helper's cleanup and therefore run after it).
+func newTestHTTPServer(t *testing.T) (*Server, *Manager, string) {
+	t.Helper()
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer m.Close()
 	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
-	h := s.Handler()
+	t.Cleanup(func() {
+		s.Close()
+		_ = m.Close()
+	})
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return s, m, token
+}
+
+func TestTaskTemplateHTTPCRUD(t *testing.T) {
+	s, m, token := newTestHTTPServer(t)
+	h := s.Handler()
 
 	do := func(method, path string, body any) (int, map[string]any) {
 		var data []byte
@@ -85,21 +103,12 @@ func TestTaskTemplateHTTPCRUD(t *testing.T) {
 }
 
 func TestConversationPatchReturnsPinState(t *testing.T) {
-	m, err := NewManager(t.TempDir(), "")
-	if err != nil {
-		t.Skipf("postgres unavailable (%v) — skipping", err)
-	}
-	defer m.Close()
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	s, m, token := newTestHTTPServer(t)
 	conversation, err := m.pg.CreateConversation("mainagent", "pin through http", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = m.pg.DeleteConversation(conversation.ID) })
-	token, err := signJWT(s.jwtKey)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	body, _ := json.Marshal(map[string]any{"title": "  pinned title  ", "pinned": true})
 	req := httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/api/conversations/%d", conversation.ID), bytes.NewReader(body))
