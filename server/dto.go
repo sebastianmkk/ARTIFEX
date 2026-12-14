@@ -61,7 +61,8 @@ type TaskDTO struct {
 	SourceTaskIDs      []string           `json:"source_task_ids"`
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // Asset-coverage feature flag, fixed at creation.
+	CoverageEnabled       bool               `json:"coverage_enabled"`        // Asset-coverage feature flag, fixed at creation.
+	DomainCoverageEnabled bool               `json:"domain_coverage_enabled"` // Domain-coverage opt-in flag.
 }
 
 // FindingSeverityDTO counts task findings by critical/high/medium/low severity.
@@ -167,7 +168,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		LLMFailoverReason:  llmState.FailoverReason,
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
+		CoverageEnabled:       t.CoverageEnabled,
+		DomainCoverageEnabled: lifecycle.DomainCoverageEnabled,
 	}
 }
 

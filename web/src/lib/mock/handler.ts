@@ -1774,6 +1774,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // Task coverage, coverage graph, and asset references.
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "gaps") {
+    return {
+      enabled: false,
+      gaps: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      has_more: false,
+      in_flight: 0,
+      retry_blocked: 0,
+      blocked: 0,
+      partial: 0,
+      untested: 0,
+      reason: "no_applicable_pairs",
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims") {
+    return { enabled: false, claims: [], total: 0, page: 1, page_size: 20, has_more: false };
+  }
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 

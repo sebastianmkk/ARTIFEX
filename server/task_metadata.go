@@ -30,7 +30,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		// AutoRedteam overrides the global full-auto-red-team switch for this
 		// task: "" = inherit, "on" = force on (still requires the global risk
 		// acknowledgement), "off" = force off.
-		AutoRedteam *string `json:"auto_redteam"`
+		AutoRedteam           *string `json:"auto_redteam"`
+		DomainCoverageEnabled *bool   `json:"domain_coverage_enabled"`
 	}
 	if err := decode(w, r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -41,8 +42,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil && request.AutoRedteam == nil {
-		writeErr(w, http.StatusBadRequest, "Provide at least name, pinned, or auto_redteam")
+	if request.Name == nil && request.Pinned == nil && request.AutoRedteam == nil && request.DomainCoverageEnabled == nil {
+		writeErr(w, http.StatusBadRequest, "Provide at least name, pinned, auto_redteam, or domain_coverage_enabled")
 		return
 	}
 	if request.AutoRedteam != nil {
@@ -65,8 +66,12 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, AutoRedteam: request.AutoRedteam})
+	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned, AutoRedteam: request.AutoRedteam, DomainCoverageEnabled: request.DomainCoverageEnabled})
 	if err != nil {
+		if errors.Is(err, db.ErrDomainCoverageRequiresCoverage) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

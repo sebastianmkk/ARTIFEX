@@ -16,10 +16,11 @@ import (
 //
 // Zero value = attribution unknown; every consumer must treat it as optional.
 type RunInfo struct {
-	TaskID        int64  // task registry id; 0 for non-task runs (chat sessions)
-	ExplorationID int64  // exploration id; 0 when unknown
-	IntentID      int64  // worker's intent node; 0 for planner/mainagent/chat
-	SessionID     string // chat conversation id; empty for task runs
+	TaskID                int64  // task registry id; 0 for non-task runs (chat sessions)
+	ExplorationID         int64  // exploration id; 0 when unknown
+	IntentID              int64  // worker's intent node; 0 for planner/mainagent/chat
+	SessionID             string // chat conversation id; empty for task runs
+	DomainCoverageEnabled bool   // effective coverage_enabled && domain_coverage_enabled for this run
 }
 
 // explorationID reads a store's exploration id, tolerating a nil store (planner and

@@ -117,6 +117,8 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM coverage_reservations WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM coverage_claims WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -136,6 +138,14 @@ AND NOT EXISTS (
  SELECT 1 FROM exploration_anchors anchor JOIN exploration_nodes node ON node.id=anchor.node_id
  JOIN tasks task ON task.exploration_id=node.exploration_id
  WHERE anchor.asset_id=asset.id AND task.id<>$1 AND task.deleted_at IS NULL
+)
+AND NOT EXISTS (
+ SELECT 1 FROM coverage_claims claim JOIN tasks task ON task.id=claim.task_id
+ WHERE claim.asset_id=asset.id AND task.id<>$1 AND task.deleted_at IS NULL
+)
+AND NOT EXISTS (
+ SELECT 1 FROM coverage_reservations res JOIN tasks task ON task.id=res.task_id
+ WHERE res.asset_id=asset.id AND task.id<>$1 AND task.deleted_at IS NULL
 )`, taskID, snapshot.ExclusiveAssetIDs); err != nil {
 			return err
 		}
@@ -146,7 +156,7 @@ AND NOT EXISTS (
 	if _, err := tx.Exec(`UPDATE tasks SET
  name='',category_id=NULL,description='',goal='',paused=true,queued=false,queued_at=NULL,queue_mode='',
  llm_profile_id=NULL,active_llm_profile_id=NULL,llm_chain_revision=llm_chain_revision+1,
- company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,pinned_at=NULL,
+ company_id=NULL,parent_ref=NULL,timeout_seconds=0,coverage_enabled=true,domain_coverage_enabled=false,pinned_at=NULL,
  first_run_at=NULL,deadline_at=NULL,archived_at=now(),deleted_at=now()
 WHERE id=$1`, taskID); err != nil {
 		return err
@@ -311,7 +321,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "findings"} {
+	for _, table := range []string{"task_asset_links", "findings", "coverage_claims", "coverage_reservations"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, locale.Errorf("restore %s: %w", table, err)
 		}
@@ -365,7 +375,7 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
  llm_profile_id=archived.llm_profile_id,active_llm_profile_id=archived.active_llm_profile_id,
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,
- coverage_enabled=archived.coverage_enabled,pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
+ coverage_enabled=archived.coverage_enabled,domain_coverage_enabled=COALESCE(archived.domain_coverage_enabled,false),pinned_at=archived.pinned_at,first_run_at=archived.first_run_at,
  deadline_at=CASE WHEN archived.paused AND $3>0 THEN now()+make_interval(secs=>$3::double precision)
                   ELSE archived.deadline_at END,
  deleted_at=NULL,archived_at=NULL,completed_at=archived.completed_at,
@@ -428,9 +438,26 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
+	if table == "coverage_claims" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row["evidence_history"]) == 0 || string(row["evidence_history"]) == "null" {
+				row["evidence_history"] = json.RawMessage(`[]`)
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"coverage_claims": true, "coverage_reservations": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}
@@ -607,6 +634,34 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 		}
 		out[table], _ = json.Marshal(rows)
 	}
+	for _, table := range []string{"coverage_claims", "coverage_reservations"} {
+		rows, err := decodeArchiveRows(tables[table])
+		if err != nil {
+			return nil, err
+		}
+		dedup := make([]map[string]any, 0, len(rows))
+		byPair := make(map[string]int, len(rows))
+		for _, row := range rows {
+			if old, ok := jsonInt64(row["asset_id"]); ok {
+				if replacement, exists := mapping[old]; exists {
+					row["asset_id"] = replacement
+				}
+			}
+			tid, _ := jsonInt64(row["task_id"])
+			aid, _ := jsonInt64(row["asset_id"])
+			dom, _ := row["domain"].(string)
+			key := strconv.FormatInt(tid, 10) + ":" + strconv.FormatInt(aid, 10) + ":" + dom
+			if idx, exists := byPair[key]; exists {
+				if table == "coverage_claims" && archiveClaimRank(row) > archiveClaimRank(dedup[idx]) {
+					dedup[idx] = row
+				}
+				continue
+			}
+			byPair[key] = len(dedup)
+			dedup = append(dedup, row)
+		}
+		out[table], _ = json.Marshal(dedup)
+	}
 	for _, table := range []string{"exploration_nodes", "findings"} {
 		rows, err := decodeArchiveRows(tables[table])
 		if err != nil {
@@ -621,6 +676,20 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 					continue
 				}
 				container = payload
+				if targets, ok := payload["coverage_targets"].([]any); ok {
+					for _, rawTarget := range targets {
+						tm, ok := rawTarget.(map[string]any)
+						if !ok {
+							continue
+						}
+						if old, ok := jsonInt64(tm["asset_id"]); ok {
+							if replacement, exists := mapping[old]; exists {
+								tm["asset_id"] = replacement
+							}
+						}
+					}
+					payload["coverage_targets"] = targets
+				}
 			}
 			if values, ok := container[key].([]any); ok {
 				for i, value := range values {
@@ -636,6 +705,28 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 		out[table], _ = json.Marshal(rows)
 	}
 	return out, nil
+}
+
+func archiveClaimRank(row map[string]any) int {
+	status, _ := row["status"].(string)
+	switch status {
+	case CoverageStatusCovered:
+		if outcome, _ := row["outcome"].(string); outcome == CoverageOutcomeFinding {
+			return 5
+		}
+		return 4
+	case CoverageStatusNotApplicable:
+		if appr, _ := row["approved_by"].(string); strings.TrimSpace(appr) != "" {
+			return 3
+		}
+		return 0
+	case CoverageStatusPartial:
+		return 2
+	case CoverageStatusBlocked:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func restoreTaskRelations(tx *sql.Tx, taskID int64, raw json.RawMessage) ([]string, error) {

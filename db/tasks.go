@@ -49,7 +49,8 @@ type Task struct {
 	// auto-accumulate task_scope(source=auto), expose add_task_scope/list_untested_assets to agents,
 	// or inject the coverage block into the situation (scope remains). Company links
 	// (task_scope kind=company) are independent and never affected. See db/task_scope.go.
-	CoverageEnabled bool `json:"coverage_enabled"`
+	CoverageEnabled       bool `json:"coverage_enabled"`
+	DomainCoverageEnabled bool `json:"domain_coverage_enabled"`
 	// AutoRedteam is the task-level override of the global full-auto-red-team
 	// switch: "" = inherit the global setting, "on" = forced on for this task,
 	// "off" = forced off even when the global switch is on. See db/footholds.go.
@@ -163,7 +164,8 @@ type TaskCreateOptions struct {
 	PlanHeartbeatSeconds int
 	// CoverageEnabled controls asset coverage; nil defaults to true so callers unaware of the switch
 	// (orchestration spawn and old APIs) preserve prior behavior. Web task creation may explicitly disable it.
-	CoverageEnabled *bool
+	CoverageEnabled       *bool
+	DomainCoverageEnabled *bool
 	// InterceptRules are task-level asset rules inserted into task_intercept_rules in the task-creation transaction.
 	InterceptRules []TaskInterceptRuleInput
 }
@@ -236,6 +238,10 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
+	domainCoverageEnabled := opts.DomainCoverageEnabled != nil && *opts.DomainCoverageEnabled
+	if domainCoverageEnabled && !coverageEnabled {
+		return nil, ErrDomainCoverageRequiresCoverage
+	}
 	var categoryName string
 	if opts.CategoryID != nil {
 		if *opts.CategoryID <= 0 {
@@ -261,12 +267,12 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
-		CoverageEnabled: coverageEnabled,
+		CoverageEnabled: coverageEnabled, DomainCoverageEnabled: domainCoverageEnabled,
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, domain_coverage_enabled)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, domainCoverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if opts.Language != "" {
@@ -397,11 +403,11 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auto_redteam,'')`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(domain_coverage_enabled,false), first_run_at, deadline_at, COALESCE(auto_redteam,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.AutoRedteam); err != nil {
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.DomainCoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &t.AutoRedteam); err != nil {
 		return nil, err
 	}
 	t.Pinned = t.PinnedAt != nil
@@ -448,12 +454,26 @@ type TaskPatch struct {
 	// AutoRedteam overrides the global full-auto-red-team switch for this task:
 	// nil = leave unchanged, pointer to "" = inherit the global setting,
 	// "on"/"off" = force. Validated by NormalizeAutoRedteam.
-	AutoRedteam *string
+	AutoRedteam           *string
+	DomainCoverageEnabled *bool
 }
 
-// UpdateTask applies a partial task name/pin mutation and returns the updated row.
+// UpdateTask applies a partial task metadata mutation and returns the updated row.
 // Re-pinning an already pinned task preserves its original position.
 func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
+	if patch.DomainCoverageEnabled != nil && *patch.DomainCoverageEnabled {
+		var covEnabled bool
+		err := d.QueryRow(`SELECT COALESCE(coverage_enabled,true) FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&covEnabled)
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !covEnabled {
+			return nil, ErrDomainCoverageRequiresCoverage
+		}
+	}
 	task, err := scanTask(d.QueryRow(`UPDATE tasks SET
 	name = CASE WHEN $2::boolean THEN $3 ELSE name END,
 	pinned_at = CASE
@@ -461,9 +481,10 @@ func (d *DB) UpdateTask(id int64, patch TaskPatch) (*Task, error) {
 		WHEN $4::boolean THEN COALESCE(pinned_at, now())
 		ELSE NULL
 	END,
-	auto_redteam = CASE WHEN $5::text IS NULL THEN auto_redteam ELSE $5 END
+	auto_redteam = CASE WHEN $5::text IS NULL THEN auto_redteam ELSE $5 END,
+	domain_coverage_enabled = CASE WHEN $6::boolean IS NULL THEN domain_coverage_enabled ELSE $6 END
 WHERE id=$1 AND deleted_at IS NULL
-RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.AutoRedteam))
+RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.AutoRedteam, patch.DomainCoverageEnabled))
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -658,6 +679,10 @@ WITH candidate_assets AS (
   FROM exploration_anchors ea
   JOIN exploration_nodes n ON n.id=ea.node_id
   WHERE n.exploration_id=$2
+  UNION
+  SELECT cc.asset_id FROM coverage_claims cc WHERE cc.task_id=$1
+  UNION
+  SELECT cr.asset_id FROM coverage_reservations cr WHERE cr.task_id=$1
 ),
 deletable AS (
   SELECT a.id
@@ -672,6 +697,14 @@ deletable AS (
     JOIN exploration_nodes n ON n.id=ea.node_id
     JOIN tasks t ON t.exploration_id=n.exploration_id
     WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
+  ) AND NOT EXISTS (
+    SELECT 1 FROM coverage_claims cc
+    JOIN tasks t ON t.id=cc.task_id
+    WHERE cc.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
+  ) AND NOT EXISTS (
+    SELECT 1 FROM coverage_reservations cr
+    JOIN tasks t ON t.id=cr.task_id
+    WHERE cr.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
   )
 )
 DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)

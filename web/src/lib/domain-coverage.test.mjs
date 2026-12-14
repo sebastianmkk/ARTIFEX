@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  claimApprovalKind,
+  clampCoveragePageSize,
+  domainCoverageBannerState,
+  effectiveDomainDenominator,
+  formatCoveragePct,
+  hasDomainCoverageInvariant,
+  isEffectiveDomainCoverage,
+} from "./domain-coverage.ts";
+
+test("effective domain coverage flag follows coverage_enabled && domain_coverage_enabled", () => {
+  assert.equal(isEffectiveDomainCoverage(true, true), true);
+  assert.equal(isEffectiveDomainCoverage(undefined, true), true);
+  assert.equal(isEffectiveDomainCoverage(true, false), false);
+  assert.equal(isEffectiveDomainCoverage(false, true), false);
+  assert.equal(isEffectiveDomainCoverage(false, false), false);
+});
+
+test("zero denominator, all N/A, all blocked, partial, and in-flight-only states format cleanly", () => {
+  assert.equal(formatCoveragePct(null), "—");
+  assert.equal(formatCoveragePct(Number.NaN), "—");
+  assert.equal(formatCoveragePct(0), "0%");
+  assert.equal(formatCoveragePct(0.439), "44%");
+  assert.equal(formatCoveragePct(1.5), "100%");
+
+  const zeroDenom = {
+    enabled: true,
+    applicable: 0,
+    covered: 0,
+    partial: 0,
+    untested: 0,
+    blocked: 0,
+    not_applicable: 0,
+    pending_not_applicable: 0,
+    in_flight: 0,
+    retry_blocked: 0,
+    pct: null,
+    reason: "no_applicable_pairs",
+    by_domain: [],
+  };
+  assert.equal(effectiveDomainDenominator(zeroDenom), 0);
+  assert.equal(domainCoverageBannerState(zeroDenom), "no_applicable_pairs");
+  assert.equal(hasDomainCoverageInvariant(zeroDenom), true);
+
+  const allNA = { ...zeroDenom, applicable: 8, not_applicable: 8, reason: "no_applicable_pairs" };
+  assert.equal(effectiveDomainDenominator(allNA), 0);
+  assert.equal(domainCoverageBannerState(allNA), "no_applicable_pairs");
+  assert.equal(hasDomainCoverageInvariant(allNA), true);
+
+  const allBlocked = { ...zeroDenom, applicable: 8, blocked: 8, pct: 0, reason: "no_unreserved_gaps" };
+  assert.equal(effectiveDomainDenominator(allBlocked), 8);
+  assert.equal(domainCoverageBannerState(allBlocked), "no_unreserved_gaps");
+  assert.equal(hasDomainCoverageInvariant(allBlocked), true);
+
+  const inFlightOnly = {
+    ...zeroDenom,
+    applicable: 10,
+    covered: 7,
+    partial: 1,
+    untested: 2,
+    in_flight: 3,
+    pct: 0.7,
+    reason: "no_unreserved_gaps",
+  };
+  assert.equal(domainCoverageBannerState(inFlightOnly), "no_unreserved_gaps");
+  assert.equal(hasDomainCoverageInvariant(inFlightOnly), true);
+
+  const allCovered = { ...zeroDenom, applicable: 10, covered: 8, not_applicable: 2, pct: 1, reason: "all_covered" };
+  assert.equal(effectiveDomainDenominator(allCovered), 8);
+  assert.equal(domainCoverageBannerState(allCovered), "all_covered");
+  assert.equal(hasDomainCoverageInvariant(allCovered), true);
+});
+
+test("approval states and page size bounds are normalized", () => {
+  assert.equal(claimApprovalKind({ status: "covered", approval_state: "not_required" }), "not_required");
+  assert.equal(claimApprovalKind({ status: "not_applicable", approval_state: "pending" }), "pending");
+  assert.equal(
+    claimApprovalKind({ status: "not_applicable", approval_state: "approved", approved_by: "planner" }),
+    "approved",
+  );
+  assert.equal(clampCoveragePageSize(undefined), 20);
+  assert.equal(clampCoveragePageSize(-5), 20);
+  assert.equal(clampCoveragePageSize(500), 100);
+  assert.equal(clampCoveragePageSize(25), 25);
+});

@@ -1,0 +1,48 @@
+# Domain-Level Coverage Planning
+
+ARTIFEX supports an opt-in `(asset × domain)` coverage model alongside its existing asset-level coverage.
+
+## Feature Flag
+
+- Effective gate: `effective = tasks.coverage_enabled && tasks.domain_coverage_enabled`.
+- Existing tasks default to `domain_coverage_enabled = false`, preserving prior v2.3.5 behavior with zero domain-coverage writes or queries.
+- Contradictory configuration (`coverage_enabled = false`, `domain_coverage_enabled = true`) is rejected at creation and runtime update.
+- Disabling domain coverage preserves existing claims for potential re-enable.
+
+## Schema & Tables
+
+- `coverage_domains`: static seed catalog of 9 canonical snake_case domains (`authentication`, `access_control`, `injection`, `xss`, `ssrf`, `file_deserialization`, `business_logic`, `exposure`, `service_surface`).
+- `coverage_claims`: keyed by `UNIQUE (task_id, asset_id, domain)` with `status IN ('covered','partial','not_applicable','blocked')`, `outcome IN ('finding','no_issue')`, `evidence_node_id REFERENCES exploration_nodes(id) ON DELETE CASCADE`, `intent_id REFERENCES exploration_nodes(id) ON DELETE SET NULL`, `method`, `reason`, `approved_by`/`approved_at`, `attempt_count`, `last_attempt_at`, `blocked_until`, `source`, and `evidence_history`.
+- `coverage_reservations`: keyed by `UNIQUE (task_id, asset_id, domain)` with `intent_id REFERENCES exploration_nodes(id) ON DELETE CASCADE`, `reserved_at`, and `expires_at`.
+
+## Capability Matrix & Target Set
+
+- One canonical declared-scope CTE (`domainCoverageTargetCTE`) governs aggregates, gap queries, claim authorization, and evidence checks across the task and its direct read-only source tasks (with IP/CIDR containment matching both `assets.ip` and IP-literal `assets.domain`).
+- Applicable domains follow the versioned capability matrix (`coverage_asset_bucket` / `coverage_applicable_domains` in SQL and `AssetCoverageBucket` / `ApplicableDomainsForAsset` in Go):
+  - HTTP `service`: all 9 domains.
+  - `endpoint`: 8 domains (all except `service_surface`).
+  - `app`: `exposure`, `service_surface` by default; web/auth domains only when asset metadata proves a web or auth-capable surface.
+  - Non-HTTP `service`: `exposure`, `service_surface`; `authentication`/`access_control` only when metadata, port, service name, or technologies prove an auth-capable surface.
+  - `root_domain`, `subdomain`, `ip`: `exposure`, `service_surface`.
+
+## Claim & Reservation Semantics
+
+- Aggregation folds by `(asset_id, domain)`: any valid `covered` claim (local or direct source) wins; `partial`, `blocked`, and `not_applicable` are task-local only; worker-authored `not_applicable` remains pending until planner/human approval (`approved_by`/`approved_at`).
+- Invariant: `applicable = covered + partial + blocked + not_applicable + untested` and `0 <= pct <= 1` (`pct = covered / (applicable - not_applicable)`).
+- Confirmed `covered` claims cannot be downgraded; upgrades/supplements require newer evidence and append prior snapshots to `evidence_history`.
+- Worker claims via `record_fact` execute in one task-locked transaction, require `intent_id == ownerNode`, bind to the intent's `coverage_targets` (or authorized asset set for untagged intents), and require non-empty evidence, concrete method, same-asset anchoring, and `confidence = observed` for `covered`/`no_issue`. Model-authored evidence is self-reported unless linked to immutable traffic/execution evidence.
+- Automatic finding mapping in `RecordFindingTx` and finding status transitions applies only to confirmed/reproduced findings with valid evidence, recognized normalized `vulnclass`, and a single validated affected asset (no multi-asset fan-out). Marking a finding `false_positive`, `ignored`, `duplicate`, or `dismissed` revokes its automatic claim.
+- Durable reservations are created atomically with tagged intents (`add_intent.coverage`, up to 3 pairs per intent), released automatically on terminal intent transitions (`done`, `blocked`, `exhausted`, `stopped`, `deleted`), and expire safely at `expires_at`. Untagged legacy intents are not duplicate-proof against tagged reservations.
+
+## Archive & Restore (Format v4)
+
+- Archive format version is bumped to `4`.
+- Snapshots include `coverage_claims` and `coverage_reservations`, and collect claim/reservation-referenced assets.
+- Restore remaps `coverage_claims.asset_id`, `coverage_reservations.asset_id`, and nested `exploration_nodes.payload.coverage_targets[].asset_id` against existing assets, preserves `domain_coverage_enabled`, and restores tables in FK-safe order.
+- Older v1–v3 archives restore cleanly with empty claims/reservations and `domain_coverage_enabled = false`; older binaries reject v4 packages rather than silently dropping coverage data.
+
+## REST APIs & UI
+
+- `GET /api/tasks/{id}/coverage`: preserves asset coverage fields; attaches `domain_coverage` only when effective domain coverage is enabled.
+- `GET /api/tasks/{id}/coverage/gaps`: paginated/keyset gap query (`domain`, `type`, `status`, `unreserved_only`, `page`, `page_size` capped at 100, `cursor`) exposing `in_flight`, `retry_blocked`, and `reason` (`no_unreserved_gaps` when open pairs are reserved/blocked).
+- `GET /api/tasks/{id}/coverage/claims`: read-only claims view exposing pair, status, outcome, method, reason, source task provenance, intent, evidence node/text, approval state, and history.

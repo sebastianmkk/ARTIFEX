@@ -304,12 +304,30 @@ func intentAssetIDs(intent *db.Node) []int64 {
 		return nil
 	}
 	var p struct {
-		AssetIDs []int64 `json:"asset_ids"`
+		AssetIDs        []int64             `json:"asset_ids"`
+		CoverageTargets []db.CoverageTarget `json:"coverage_targets"`
 	}
 	if err := json.Unmarshal(intent.Payload, &p); err != nil {
 		return nil
 	}
-	return p.AssetIDs
+	if len(p.CoverageTargets) == 0 {
+		return p.AssetIDs
+	}
+	seen := make(map[int64]bool, len(p.AssetIDs)+len(p.CoverageTargets))
+	out := make([]int64, 0, len(p.AssetIDs)+len(p.CoverageTargets))
+	for _, id := range p.AssetIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, ct := range p.CoverageTargets {
+		if ct.AssetID > 0 && !seen[ct.AssetID] {
+			seen[ct.AssetID] = true
+			out = append(out, ct.AssetID)
+		}
+	}
+	return out
 }
 
 func renderIntentTask(intent *db.Node) string {
@@ -374,7 +392,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
+	domainCoverageEnabled := coverageEnabled && as != nil && as.DomainCoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
+	tsx.SetDomainCoverageEnabled(domainCoverageEnabled)
+	tsx.SetRole(db.CoverageSourceWorker)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -388,7 +409,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// Omit MultiEdit/Glob/Grep for workers: Edit handles precise changes and Bash handles
 	// searches. Keep Read/Write/Edit/LS/Bash/Sleep, reducing low-value tool selection.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, DomainCoverageEnabled: domainCoverageEnabled})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -408,6 +429,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir, locale.FromContext(ctx))
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts, locale.FromContext(ctx)) // Inject operating constraints for strict worker compliance.
+	}
+	if domainCoverageEnabled {
+		sysBody += WorkerCoverageBlock(locale.FromContext(ctx))
 	}
 	// Append intent, anchored assets, and startup instruction after the system body, like constraints.
 	sysBody += renderIntentTask(intent)

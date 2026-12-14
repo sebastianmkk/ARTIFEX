@@ -328,14 +328,18 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 
 type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
+	PrimaryAssetID                                       int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
+	Status                                               string // empty defaults to pending
 	AssetIDs                                             []int64
 }
 
 type RecordedFinding struct {
-	FindingID int64           `json:"finding_id,string"`
-	NodeID    int64           `json:"finding_node_id,string"`
-	Traffic   *FindingTraffic `json:"traffic"`
+	FindingID      int64           `json:"finding_id,string"`
+	NodeID         int64           `json:"finding_node_id,string"`
+	Traffic        *FindingTraffic `json:"traffic"`
+	CoverageStatus string          `json:"coverage_status,omitempty"`
+	CoverageNote   string          `json:"coverage_note,omitempty"`
 }
 
 // The caller supplies the transaction context rather than using context.Background internally:
@@ -383,8 +387,12 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	status := strings.TrimSpace(in.Status)
+	if status == "" {
+		status = FindingPending
+	}
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,status)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), status).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Register the notification event in the same transaction, making finding persistence and
@@ -403,7 +411,12 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeI
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
-	var err error
+	syncRes, err := SyncFindingCoverageClaimTx(ctx, tx, out.FindingID, in.PrimaryAssetID)
+	if err != nil {
+		return nil, err
+	}
+	out.CoverageStatus = syncRes.Status
+	out.CoverageNote = syncRes.Note
 	out.Traffic, err = FindingTrafficTx(tx, out.FindingID)
 	return out, err
 }

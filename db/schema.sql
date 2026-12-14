@@ -91,9 +91,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_service_other
 CREATE UNIQUE INDEX IF NOT EXISTS uq_av2_endpoint     ON assets(url, method) WHERE type = 'endpoint';
 CREATE INDEX IF NOT EXISTS idx_av2_company      ON assets(company_id)       WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_company_type ON assets(company_id, type) WHERE company_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_av2_company_type_id ON assets(company_id, type, id) WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_task_ids     ON assets USING GIN(task_ids);
 CREATE INDEX IF NOT EXISTS idx_av2_domain       ON assets(domain)      WHERE domain IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_av2_domain_type_id ON assets(domain, type, id) WHERE domain IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_root_domain  ON assets(root_domain) WHERE root_domain IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_av2_root_domain_type_id ON assets(root_domain, type, id) WHERE root_domain IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_ip           ON assets(ip)          WHERE ip IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_c_segment    ON assets USING GIST(c_segment inet_ops) WHERE c_segment IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_av2_technologies ON assets USING GIN(technologies) WHERE type = 'service';
@@ -551,6 +554,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    domain_coverage_enabled BOOLEAN NOT NULL DEFAULT false,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -585,6 +589,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- and exposes add_task_scope/list_untested_assets to agents; false disables all of these (see task_scope.go).
 -- Existing tasks default true. Company links (task_scope kind=company) are independent of this switch.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS domain_coverage_enabled BOOLEAN NOT NULL DEFAULT false;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
@@ -810,6 +815,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+CREATE INDEX IF NOT EXISTS idx_ts_task_kind ON task_scope(task_id, kind);
 
 -- =====================================================================
 -- E. Agents / prompt templates / variable catalogs.
@@ -1689,3 +1695,199 @@ CREATE INDEX IF NOT EXISTS idx_foothold_appraisals_fh ON foothold_appraisals(foo
 -- global setting, 'on' = force on for this task, 'off' = force off even when
 -- the global switch is on.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_redteam TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- N. Domain-level coverage (catalog, claims, durable reservations).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS coverage_domains (
+    key         TEXT PRIMARY KEY,
+    label       TEXT NOT NULL,
+    sort_order  INT  NOT NULL,
+    asset_types TEXT[] NOT NULL,
+    http_only   BOOLEAN NOT NULL DEFAULT false
+);
+
+INSERT INTO coverage_domains (key, label, sort_order, asset_types, http_only) VALUES
+    ('authentication',       'Authentication',         1, ARRAY['app','service','endpoint'], false),
+    ('access_control',       'Access Control',         2, ARRAY['app','service','endpoint'], false),
+    ('injection',            'Injection',              3, ARRAY['app','service','endpoint'], true),
+    ('xss',                  'XSS',                    4, ARRAY['app','service','endpoint'], true),
+    ('ssrf',                 'SSRF',                   5, ARRAY['app','service','endpoint'], true),
+    ('file_deserialization', 'File & Deserialization', 6, ARRAY['app','service','endpoint'], true),
+    ('business_logic',       'Business Logic',         7, ARRAY['app','service','endpoint'], true),
+    ('exposure',             'Exposure',               8, ARRAY['root_domain','subdomain','ip','app','service','endpoint'], false),
+    ('service_surface',      'Service Surface',        9, ARRAY['root_domain','subdomain','ip','app','service'], false)
+ON CONFLICT (key) DO NOTHING;
+
+-- Versioned capability matrix (v1): maps an asset's metadata to its domain bucket.
+-- Keep synchronized with db.AssetCoverageBucket in db/domain_coverage.go.
+CREATE OR REPLACE FUNCTION coverage_asset_bucket(
+    a_type TEXT,
+    a_service_type TEXT,
+    a_service_name TEXT,
+    a_url TEXT,
+    a_method TEXT,
+    a_port INTEGER,
+    a_category TEXT,
+    a_technologies TEXT[],
+    a_auth JSONB[],
+    a_params JSONB[],
+    a_extra JSONB
+) RETURNS TEXT AS $$
+BEGIN
+    IF a_type = 'endpoint' THEN
+        RETURN 'endpoint8';
+    ELSIF a_type = 'service' THEN
+        IF COALESCE(a_service_type, '') = 'http' THEN
+            RETURN 'all9';
+        END IF;
+        IF COALESCE(cardinality(a_auth), 0) > 0
+           OR lower(COALESCE(a_extra->>'auth_capable', '')) = 'true'
+           OR lower(COALESCE(a_service_name, '')) IN (
+               'ssh','rdp','smb','cifs','ftp','ftps','sftp','telnet','ldap','ldaps',
+               'mysql','mariadb','postgres','postgresql','mssql','ms-sql-s','oracle',
+               'mongodb','redis','memcached','smtp','smtps','imap','imaps','pop3','pop3s',
+               'vnc','winrm','kerberos','snmp','amqp','mqtt','kafka','elasticsearch',
+               'etcd','consul','vault','docker','kubernetes','grpc','socks5','proxy','http-proxy'
+           )
+           OR a_port IN (
+               21,22,23,25,88,110,139,143,161,389,445,465,587,636,990,993,995,
+               1433,1521,2049,2375,2376,3306,3389,5432,5672,5900,5985,5986,6379,6443,9200,11211,27017
+           )
+           OR EXISTS (
+               SELECT 1 FROM unnest(COALESCE(a_technologies, ARRAY[]::text[])) t
+               WHERE lower(t) ~ '(ssh|rdp|smb|ftp|ldap|sql|postgres|mongo|redis|auth|oauth|oidc|jwt|saml|kerberos|winrm|vnc|smtp|imap|grpc)'
+           ) THEN
+            RETURN 'auth4';
+        END IF;
+        RETURN 'base2';
+    ELSIF a_type = 'app' THEN
+        IF COALESCE(a_url, '') ~* '^https?://'
+           OR btrim(COALESCE(a_method, '')) <> ''
+           OR COALESCE(cardinality(a_params), 0) > 0
+           OR lower(COALESCE(a_category, '')) IN ('web','web_app','webapp','website','http','api','spa')
+           OR lower(COALESCE(a_extra->>'surface', '')) IN ('web','http') THEN
+            RETURN 'all9';
+        ELSIF COALESCE(cardinality(a_auth), 0) > 0
+           OR lower(COALESCE(a_extra->>'auth_capable', '')) = 'true' THEN
+            RETURN 'auth4';
+        END IF;
+        RETURN 'base2';
+    ELSIF a_type IN ('root_domain', 'subdomain', 'ip') THEN
+        RETURN 'base2';
+    END IF;
+    RETURN 'none';
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION coverage_applicable_domains(
+    a_type TEXT,
+    a_service_type TEXT,
+    a_service_name TEXT,
+    a_url TEXT,
+    a_method TEXT,
+    a_port INTEGER,
+    a_category TEXT,
+    a_technologies TEXT[],
+    a_auth JSONB[],
+    a_params JSONB[],
+    a_extra JSONB
+) RETURNS TEXT[] AS $$
+DECLARE
+    bucket TEXT;
+BEGIN
+    bucket := coverage_asset_bucket(
+        a_type, a_service_type, a_service_name, a_url, a_method,
+        a_port, a_category, a_technologies, a_auth, a_params, a_extra
+    );
+    CASE bucket
+        WHEN 'all9' THEN
+            RETURN ARRAY['access_control','authentication','business_logic','exposure','file_deserialization','injection','service_surface','ssrf','xss'];
+        WHEN 'endpoint8' THEN
+            RETURN ARRAY['access_control','authentication','business_logic','exposure','file_deserialization','injection','ssrf','xss'];
+        WHEN 'auth4' THEN
+            RETURN ARRAY['access_control','authentication','exposure','service_surface'];
+        WHEN 'base2' THEN
+            RETURN ARRAY['exposure','service_surface'];
+        ELSE
+            RETURN ARRAY[]::text[];
+    END CASE;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE OR REPLACE FUNCTION coverage_asset_priority(a_type TEXT, a_service_type TEXT) RETURNS INT AS $$
+BEGIN
+    IF a_type = 'endpoint' THEN RETURN 1;
+    ELSIF a_type = 'service' AND COALESCE(a_service_type, '') = 'http' THEN RETURN 2;
+    ELSIF a_type = 'app' THEN RETURN 3;
+    ELSIF a_type = 'service' THEN RETURN 4;
+    ELSIF a_type = 'subdomain' THEN RETURN 5;
+    ELSIF a_type = 'ip' THEN RETURN 6;
+    ELSIF a_type = 'root_domain' THEN RETURN 7;
+    END IF;
+    RETURN 8;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+CREATE TABLE IF NOT EXISTS coverage_claims (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id         BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    domain           TEXT NOT NULL REFERENCES coverage_domains(key),
+    status           TEXT NOT NULL CHECK (status IN ('covered','partial','not_applicable','blocked')),
+    outcome          TEXT CHECK (outcome IN ('finding','no_issue')),
+    evidence_node_id BIGINT REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    intent_id        BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    method           TEXT,
+    reason           TEXT,
+    approved_by      TEXT,
+    approved_at      TIMESTAMPTZ,
+    attempt_count    INT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    last_attempt_at  TIMESTAMPTZ,
+    blocked_until    TIMESTAMPTZ,
+    source           TEXT NOT NULL CHECK (source IN ('worker','planner','automatic','human')),
+    created_by       TEXT,
+    evidence_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, asset_id, domain),
+    CONSTRAINT ck_coverage_claims_status_fields CHECK (
+        (status = 'covered' AND outcome IN ('finding','no_issue') AND evidence_node_id IS NOT NULL AND btrim(COALESCE(method,'')) <> '')
+        OR (status = 'partial' AND outcome IS NULL AND btrim(COALESCE(reason,'')) <> '')
+        OR (status = 'not_applicable' AND outcome IS NULL AND btrim(COALESCE(reason,'')) <> '' AND (approved_by IS NULL) = (approved_at IS NULL))
+        OR (status = 'blocked' AND outcome IS NULL AND btrim(COALESCE(reason,'')) <> '' AND blocked_until IS NOT NULL)
+    )
+);
+ALTER TABLE coverage_claims ADD COLUMN IF NOT EXISTS evidence_history JSONB NOT NULL DEFAULT '[]'::jsonb;
+CREATE INDEX IF NOT EXISTS idx_coverage_claims_task_domain_status ON coverage_claims(task_id, domain, status);
+CREATE INDEX IF NOT EXISTS idx_coverage_claims_task_asset ON coverage_claims(task_id, asset_id);
+CREATE INDEX IF NOT EXISTS idx_coverage_claims_asset_domain_covered ON coverage_claims(asset_id, domain, task_id) WHERE status = 'covered';
+CREATE INDEX IF NOT EXISTS idx_coverage_claims_evidence_node ON coverage_claims(evidence_node_id) WHERE evidence_node_id IS NOT NULL;
+DROP TRIGGER IF EXISTS trg_coverage_claims_upd ON coverage_claims;
+CREATE TRIGGER trg_coverage_claims_upd BEFORE UPDATE ON coverage_claims
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS coverage_reservations (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id    BIGINT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+    domain      TEXT NOT NULL REFERENCES coverage_domains(key),
+    intent_id   BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    reserved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    UNIQUE (task_id, asset_id, domain)
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_reservations_intent ON coverage_reservations(intent_id);
+CREATE INDEX IF NOT EXISTS idx_coverage_reservations_task_expires ON coverage_reservations(task_id, expires_at);
+
+CREATE OR REPLACE FUNCTION release_coverage_reservations_on_intent_terminal() RETURNS trigger AS $$
+BEGIN
+    IF NEW.kind = 'intent' AND NEW.state IN ('done','blocked','exhausted','stopped','deleted') THEN
+        DELETE FROM coverage_reservations WHERE intent_id = NEW.id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_release_coverage_reservations ON exploration_nodes;
+CREATE TRIGGER trg_release_coverage_reservations AFTER UPDATE OF state ON exploration_nodes
+    FOR EACH ROW EXECUTE FUNCTION release_coverage_reservations_on_intent_terminal();

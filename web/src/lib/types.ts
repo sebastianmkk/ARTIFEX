@@ -61,6 +61,7 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // Coverage feature switch set at creation, on by default; false disables calculation/display.
+  domain_coverage_enabled?: boolean; // Domain-level coverage opt-in switch; effective only when coverage_enabled is true.
 }
 
 export interface TaskCategory {
@@ -350,6 +351,133 @@ export interface CoverageAssetRefs {
   intents: CoverageAssetRef[];
   facts: CoverageAssetRef[];
   findings: CoverageAssetRef[];
+}
+
+export interface DomainCoverageByDomain {
+  domain: string;
+  label: string;
+  applicable: number;
+  covered: number;
+  partial: number;
+  untested: number;
+  blocked: number;
+  not_applicable: number;
+  pending_not_applicable?: number;
+}
+
+export interface DomainCoverageSummary {
+  enabled: boolean;
+  applicable: number;
+  covered: number;
+  partial: number;
+  untested: number;
+  blocked: number;
+  not_applicable: number;
+  pending_not_applicable: number;
+  in_flight: number;
+  retry_blocked: number;
+  pct: number | null;
+  reason: string;
+  by_domain: DomainCoverageByDomain[];
+}
+
+export interface TaskCoverageResponse {
+  enabled: boolean;
+  scope_rows: number;
+  denominator: number;
+  tested: number;
+  pct: number | null;
+  by_type: { type: string; total: number; tested: number }[];
+  domain_coverage?: DomainCoverageSummary;
+}
+
+export interface CoverageGap {
+  asset_id: number;
+  type: string;
+  label: string;
+  domain: string;
+  status: string;
+  in_flight?: boolean;
+  reserved?: boolean;
+  reserved_intent_id?: number;
+  reserved_intent_summary?: string;
+  reserved_intent_state?: string;
+  blocked_until?: string;
+  retry_after?: string;
+  reason?: string;
+  pending_na_approval?: boolean;
+}
+
+export interface CoverageGapPage {
+  enabled: boolean;
+  gaps: CoverageGap[];
+  retry_blocked_gaps?: CoverageGap[];
+  total: number;
+  page?: number;
+  page_size?: number;
+  has_more: boolean;
+  next_cursor?: string;
+  in_flight: number;
+  retry_blocked: number;
+  blocked: number;
+  partial: number;
+  untested: number;
+  reason: string;
+}
+
+export interface CoverageClaimHistoryEntry {
+  status: string;
+  outcome?: string;
+  evidence_node_id?: number;
+  intent_id?: number;
+  method?: string;
+  reason?: string;
+  source: string;
+  created_by?: string;
+  recorded_at: string;
+}
+
+export interface CoverageClaimRecord {
+  id: number;
+  task_id: number;
+  inherited: boolean;
+  source_task_id?: number;
+  asset_id: number;
+  asset_type: string;
+  asset_label: string;
+  domain: string;
+  status: "covered" | "partial" | "not_applicable" | "blocked" | string;
+  outcome?: "finding" | "no_issue" | string;
+  evidence_node_id?: number;
+  evidence_kind?: string;
+  evidence_summary?: string;
+  evidence_text?: string;
+  evidence_confidence?: string;
+  intent_id?: number;
+  intent_summary?: string;
+  method?: string;
+  reason?: string;
+  approval_state: "approved" | "pending" | "not_required" | string;
+  approved_by?: string;
+  approved_at?: string;
+  attempt_count: number;
+  last_attempt_at?: string;
+  blocked_until?: string;
+  retry_after?: string;
+  source: string;
+  created_by?: string;
+  evidence_history?: CoverageClaimHistoryEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CoverageClaimPage {
+  enabled: boolean;
+  claims: CoverageClaimRecord[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
 }
 
 // ---- Workspace file manager (workDir) ----

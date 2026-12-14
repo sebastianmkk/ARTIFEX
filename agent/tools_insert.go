@@ -685,6 +685,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets supports type-filtered, paginated inspection for additional testing decisions.
 		t.listUntestedAssets(),
+		t.listCoverageGaps(),
 	}
 	// Foothold registry: the chat/main agent can inspect and clean up footholds
 	// after an engagement; write tools stay gated by the setting.

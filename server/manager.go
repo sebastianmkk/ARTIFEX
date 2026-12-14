@@ -60,7 +60,8 @@ type Task struct {
 	// Task wall-clock timeout. DeadlineAt/FirstRunAt are Unix seconds; 0 means unset/not started.
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // Planner heartbeat interval in seconds.
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // Asset-coverage flag, fixed at creation and enabled by default.
+	CoverageEnabled       bool                   `json:"coverage_enabled"`        // Asset-coverage flag, fixed at creation and enabled by default.
+	DomainCoverageEnabled bool                   `json:"domain_coverage_enabled"` // Domain-coverage opt-in switch; effective only when coverage_enabled is also true.
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -93,8 +94,16 @@ type taskLifecycleState struct {
 	DeadlineAt    int64
 	SourceTaskIDs []int64
 	CompanyIDs    []int64
-	CategoryID    *int64
-	CategoryName  string
+	CategoryID            *int64
+	CategoryName          string
+	DomainCoverageEnabled bool
+}
+
+func (t *Task) EffectiveDomainCoverage() bool {
+	if t == nil || !t.CoverageEnabled {
+		return false
+	}
+	return t.lifecycleSnapshot().DomainCoverageEnabled
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -120,8 +129,9 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		DeadlineAt:    t.DeadlineAt,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
+		CategoryID:            cloneInt64Ptr(t.CategoryID),
+		CategoryName:          t.CategoryName,
+		DomainCoverageEnabled: t.DomainCoverageEnabled,
 	}
 }
 
@@ -146,6 +156,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.DomainCoverageEnabled = state.DomainCoverageEnabled
 	t.lifecycleMu.Unlock()
 }
 
@@ -1088,7 +1099,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
+		CoverageEnabled:       pt.CoverageEnabled,
+		DomainCoverageEnabled: pt.DomainCoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
 	}
@@ -1116,6 +1128,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		state.DomainCoverageEnabled = updated.DomainCoverageEnabled
 	})
 	return task, nil
 }

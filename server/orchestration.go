@@ -170,6 +170,11 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator", locale.FromContext(ctx))
+	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+		tsx.SetTaskID(tid)
+	}
+	tsx.SetCoverageEnabled(t.CoverageEnabled)
+	tsx.SetDomainCoverageEnabled(t.EffectiveDomainCoverage())
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
@@ -256,18 +261,22 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 			"llm_profile_id":         map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional LLM profile ID for this child's planner/worker, from list_llm_profiles; otherwise inherit the parent's profile, then the globally active profile")},
 			"timeout_seconds":        map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional task timeout in seconds; triggers graceful settlement and terminal timeout state. Omitted/0 means unlimited.")},
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional planner heartbeat in seconds: if no trigger arrives since the last planning round/task start, wake planning to avoid stalls and supervise workers. Omitted/0 uses the configured default.")},
-			"seed_first_intent":      map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional for simple tasks: create an initial intent from description+goal so a worker starts without waiting for the first planner round. Default false uses the normal plan-then-execute flow.")},
+			"seed_first_intent":       map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional for simple tasks: create an initial intent from description+goal so a worker starts without waiting for the first planner round. Default false uses the normal plan-then-execute flow.")},
+			"coverage_enabled":        map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional: enable asset coverage tracking (default true).")},
+			"domain_coverage_enabled": map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.")},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Description          string          `json:"description"`
-				Goal                 string          `json:"goal"`
-				ParentRef            string          `json:"parent_ref"`
-				SourceTaskIDs        []string        `json:"source_task_ids"`
-				LLMProfileID         json.RawMessage `json:"llm_profile_id"`
-				TimeoutSeconds       int             `json:"timeout_seconds"`
-				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
-				SeedFirstIntent      bool            `json:"seed_first_intent"`
+				Description           string          `json:"description"`
+				Goal                  string          `json:"goal"`
+				ParentRef             string          `json:"parent_ref"`
+				SourceTaskIDs         []string        `json:"source_task_ids"`
+				LLMProfileID          json.RawMessage `json:"llm_profile_id"`
+				TimeoutSeconds        int             `json:"timeout_seconds"`
+				PlanHeartbeatSeconds  int             `json:"plan_heartbeat_seconds"`
+				SeedFirstIntent       bool            `json:"seed_first_intent"`
+				CoverageEnabled       *bool           `json:"coverage_enabled"`
+				DomainCoverageEnabled *bool           `json:"domain_coverage_enabled"`
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Description) == "" {
@@ -313,11 +322,13 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 				llmIDs = []int64{*pin}
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
-				Language:             s.childTaskLanguage(ctx, a.ParentRef),
-				SourceTaskIDs:        sourceIDs,
-				LLMProfileIDs:        llmIDs,
-				TimeoutSeconds:       a.TimeoutSeconds,
-				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
+				Language:              s.childTaskLanguage(ctx, a.ParentRef),
+				SourceTaskIDs:         sourceIDs,
+				LLMProfileIDs:         llmIDs,
+				TimeoutSeconds:        a.TimeoutSeconds,
+				PlanHeartbeatSeconds:  a.PlanHeartbeatSeconds,
+				CoverageEnabled:       a.CoverageEnabled,
+				DomainCoverageEnabled: a.DomainCoverageEnabled,
 			})
 			if err != nil {
 				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
@@ -600,6 +611,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessage() // One-time reporter migration to return evidence_version.
 	s.seedFindingTrafficTools()       // Add optional evidence parameters and read-only evidence tools while preserving user configuration.
 	s.seedFindingWorkflowTools()
+	s.seedDomainCoverageTools()
 	// Pentest default bindings need no migration: fresh BuiltinToolSeeds already includes
 	// list_assets/insert_assets/report_finding/list_findings/list_companies for pentest.
 	// No historical database existed when this binding set was introduced.

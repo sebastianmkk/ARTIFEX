@@ -31,8 +31,9 @@ type integrationRequest struct {
 	Scope                *integrationScope `json:"scope,omitempty"`
 	TimeoutSeconds       int               `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int               `json:"plan_heartbeat_seconds"`
-	CoverageEnabled      *bool             `json:"coverage_enabled,omitempty"`
-	SeedFirstIntent      *bool             `json:"seed_first_intent,omitempty"`
+	CoverageEnabled       *bool             `json:"coverage_enabled,omitempty"`
+	DomainCoverageEnabled *bool             `json:"domain_coverage_enabled,omitempty"`
+	SeedFirstIntent       *bool             `json:"seed_first_intent,omitempty"`
 }
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
@@ -137,6 +138,10 @@ func (s *Server) createIntegrationTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "Exact target scope is required for external submissions")
 		return
 	}
+	if req.DomainCoverageEnabled != nil && *req.DomainCoverageEnabled && req.CoverageEnabled != nil && !*req.CoverageEnabled {
+		writeErr(w, 400, db.ErrDomainCoverageRequiresCoverage.Error())
+		return
+	}
 	payload, _ := json.Marshal(req)
 	hash := apiKeyHash(string(payload))
 	scopeJSON, _ := json.Marshal(req.Scope)
@@ -148,7 +153,7 @@ func (s *Server) createIntegrationTask(w http.ResponseWriter, r *http.Request) {
 	if req.Scope != nil {
 		goal += "\nAuthorized exact targets: " + string(scopeJSON) + ". Do not expand scope. Asset allowlisting is not a network sandbox."
 	}
-	opts := db.TaskCreateOptions{Language: locale.FromRequest(r), Name: req.Name, TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, CoverageEnabled: req.CoverageEnabled, InterceptRules: rules, SubmissionOwner: apiKeyPrincipal(r).Owner, ExternalRequestID: req.ExternalRequestID, RequestHash: hash, IntegrationScope: scopeJSON}
+	opts := db.TaskCreateOptions{Language: locale.FromRequest(r), Name: req.Name, TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, CoverageEnabled: req.CoverageEnabled, DomainCoverageEnabled: req.DomainCoverageEnabled, InterceptRules: rules, SubmissionOwner: apiKeyPrincipal(r).Owner, ExternalRequestID: req.ExternalRequestID, RequestHash: hash, IntegrationScope: scopeJSON}
 	// Keep registry publication serialized with replay lookup in this process.
 	s.m.taskStateMu.Lock()
 	pt, err := s.m.pg.CreateTaskWithOptions(description, goal, opts)

@@ -443,7 +443,11 @@ function TaskDetailInner() {
           <AssetsTab taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
-          <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />
+          <CoverageGraphTab
+            taskId={id}
+            coverageEnabled={task?.coverage_enabled !== false}
+            domainCoverageEnabled={task?.domain_coverage_enabled === true}
+          />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />

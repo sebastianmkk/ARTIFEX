@@ -710,11 +710,25 @@ func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
 // SetFindingStatusWithNotify; direct calls silently bypass status-change notifications.
 // Retained for tests that drive status independently of notifications, such as validation and retest flows.
 func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
-	res, err := d.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		if _, err := SyncFindingCoverageClaimTx(context.Background(), tx, id, 0); err != nil {
+			return 0, err
+		}
+	}
+	return n, tx.Commit()
 }
 
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row

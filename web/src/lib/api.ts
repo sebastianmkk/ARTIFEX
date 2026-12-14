@@ -40,7 +40,10 @@ import type {
   ConversationWorkspaceListing,
   ConvTokenSummary,
   CoverageAssetRefs,
+  CoverageClaimPage,
+  CoverageGapPage,
   CoverageGraphData,
+  TaskCoverageResponse,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -283,6 +286,7 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    domainCoverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -297,10 +301,12 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 is normalized by the backend to 600 seconds (10 minutes).
       coverage_enabled: input.coverageEnabled ?? true, // Enabled by default; false disables asset coverage.
+      ...(input.domainCoverageEnabled !== undefined ? { domain_coverage_enabled: input.domainCoverageEnabled } : {}),
       intercept_rules: input.interceptRules ?? [], // Task-specific asset interception rules.
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
+  updateTask: (id: string, input: { name?: string; pinned?: boolean; domain_coverage_enabled?: boolean }) =>
+    patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -393,15 +399,51 @@ export const api = {
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // Approximate asset coverage: in-scope assets touched by facts, with total/tested counts per type.
-  taskCoverage: (id: string) =>
-    get<{
-      enabled: boolean; // Whether coverage is enabled; remaining fields are zero-valued when false.
-      scope_rows: number;
-      denominator: number;
-      tested: number;
-      pct: number | null;
-      by_type: { type: string; total: number; tested: number }[];
-    }>(`/tasks/${id}/coverage`),
+  taskCoverage: (id: string) => get<TaskCoverageResponse>(`/tasks/${id}/coverage`),
+  taskCoverageGaps: (
+    id: string,
+    params?: {
+      domain?: string;
+      type?: string;
+      status?: string;
+      page?: number;
+      pageSize?: number;
+      cursor?: string;
+      unreservedOnly?: boolean;
+    },
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.domain) q.set("domain", params.domain);
+    if (params?.type) q.set("type", params.type);
+    if (params?.status) q.set("status", params.status);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("page_size", String(params.pageSize));
+    if (params?.cursor) q.set("cursor", params.cursor);
+    if (params?.unreservedOnly) q.set("unreserved_only", "true");
+    const qs = q.toString();
+    return get<CoverageGapPage>(`/tasks/${id}/coverage/gaps${qs ? `?${qs}` : ""}`);
+  },
+  taskCoverageClaims: (
+    id: string,
+    params?: {
+      domain?: string;
+      status?: string;
+      approvalState?: string;
+      assetId?: number;
+      page?: number;
+      pageSize?: number;
+    },
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.domain) q.set("domain", params.domain);
+    if (params?.status) q.set("status", params.status);
+    if (params?.approvalState) q.set("approval_state", params.approvalState);
+    if (params?.assetId) q.set("asset_id", String(params.assetId));
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("page_size", String(params.pageSize));
+    const qs = q.toString();
+    return get<CoverageClaimPage>(`/tasks/${id}/coverage/claims${qs ? `?${qs}` : ""}`);
+  },
   // Coverage graph includes in-scope assets plus connecting root/company nodes, with tested/in_scope flags.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
   // Global llm_usage aggregates for the new dashboard token view: per-profile totals and daily buckets.

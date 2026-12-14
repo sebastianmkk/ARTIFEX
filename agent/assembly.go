@@ -63,6 +63,7 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out = ToolResolve(ctx, agentKey, out)
 	}
 	out = localizeBuiltinTools(out, locale.FromContext(ctx))
+	out = domainCoverageWorkflowTools(RunInfoFrom(ctx).DomainCoverageEnabled, out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out, locale.FromContext(ctx))
 	// Register the sandbox release unconditionally: containment is a live setting,
 	// so a session may be created after the tools were built (or by a custom tool

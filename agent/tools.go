@@ -39,6 +39,9 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		} else if tg, ok := p["target_id"]; ok && tg != nil && tg != "" {
 			m["asset_ids"] = []any{tg}
 		}
+		if ct, ok := p["coverage_targets"]; ok && ct != nil {
+			m["coverage_targets"] = ct
+		}
 		if ps := parentsOf[n.ID]; len(ps) > 0 {
 			m["parents"] = ps // Upstream nodes deriving this intent; multiple facts may jointly motivate it.
 		}
@@ -65,7 +68,11 @@ type ToolSet struct {
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
-	coverageDisabled bool
+	coverageDisabled           bool
+	domainCoverage             bool
+	role                       string
+	coverageIntentsCreated     int
+	maxCoverageIntentsPerRound int
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -186,24 +193,33 @@ func (t *ToolSet) SetCoverageEnabled(enabled bool) { t.coverageDisabled = !enabl
 // CoverageDisabled reports whether the coverage feature is off for this task.
 func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
 
-// coverageOnlyTools are the LLM tools that only make sense when asset coverage is
-// on. When the feature is off they are filtered out of the agent's tool list so
-// they neither pollute the prompt nor let the model build a disabled denominator.
-// add_task_scope is deliberately NOT here: task_scope is the task's range boundary
-// (the filter basis for asset queries), not merely a coverage denominator, so the
-// agents responsible for scope definition retain it, matching insertAssets'
-// auto-scope hook, which also runs regardless of the switch.
-var coverageOnlyTools = map[string]bool{"list_untested_assets": true}
+func (t *ToolSet) SetDomainCoverageEnabled(enabled bool) { t.domainCoverage = enabled }
 
-// DropCoverageTools returns tools with the coverage-only ones removed when this
-// task has the feature disabled; otherwise it returns tools unchanged.
+func (t *ToolSet) DomainCoverageEnabled() bool {
+	return db.EffectiveDomainCoverage(!t.coverageDisabled, t.domainCoverage)
+}
+
+func (t *ToolSet) SetRole(role string) { t.role = role }
+
+func (t *ToolSet) SetMaxCoverageIntentsPerRound(limit int) { t.maxCoverageIntentsPerRound = limit }
+
+var coverageOnlyTools = map[string]bool{
+	"list_untested_assets": true,
+	"list_coverage_gaps":   true,
+}
+
+// DropCoverageTools removes coverage tools that are disabled for this task.
 func (t *ToolSet) DropCoverageTools(tools []actool.CoreTool) []actool.CoreTool {
-	if !t.coverageDisabled {
+	if !t.coverageDisabled && t.domainCoverage {
 		return tools
 	}
 	out := tools[:0:0]
 	for _, tool := range tools {
-		if coverageOnlyTools[tool.Name()] {
+		name := tool.Name()
+		if t.coverageDisabled && coverageOnlyTools[name] {
+			continue
+		}
+		if !t.DomainCoverageEnabled() && name == "list_coverage_gaps" {
 			continue
 		}
 		out = append(out, tool)
@@ -542,6 +558,34 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["status"] = locale.Text(t.language, "Scope is not anchored")
 					} else {
 						m["pct"] = cov.Pct
+					}
+				}
+				if t.DomainCoverageEnabled() {
+					if domCov, err := t.as.TaskDomainCoverage(t.taskID); err == nil && domCov != nil {
+						topGaps := []db.CoverageGap{}
+						reason := domCov.Reason
+						if gapPage, gerr := t.as.ListPlannerCoverageGaps(t.taskID, db.CoverageGapFilter{
+							Limit:          db.DefaultPlannerCoverageGaps,
+							UnreservedOnly: true,
+						}); gerr == nil && gapPage != nil {
+							topGaps = gapPage.Gaps
+							reason = gapPage.Reason
+						}
+						m["domains"] = map[string]any{
+							"applicable":             domCov.Applicable,
+							"covered":                domCov.Covered,
+							"partial":                domCov.Partial,
+							"untested":               domCov.Untested,
+							"blocked":                domCov.Blocked,
+							"not_applicable":         domCov.NotApplicable,
+							"pending_not_applicable": domCov.PendingNotApplicable,
+							"in_flight":              domCov.InFlight,
+							"retry_blocked":          domCov.RetryBlocked,
+							"pct":                    domCov.Pct,
+							"reason":                 reason,
+							"by_domain":              domCov.ByDomain,
+							"top_gaps":               topGaps,
+						}
 					}
 				}
 			}
@@ -1026,10 +1070,11 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // intentItem represents one exploration direction in single or batch add_intent calls.
 type intentItem struct {
-	Summary   string            `json:"summary"`
-	AssetIDs  []json.RawMessage `json:"asset_ids"`
-	ParentIDs []json.RawMessage `json:"parent_ids"`
-	Priority  int               `json:"priority"`
+	Summary   string               `json:"summary"`
+	AssetIDs  []json.RawMessage    `json:"asset_ids"`
+	ParentIDs []json.RawMessage    `json:"parent_ids"`
+	Priority  int                  `json:"priority"`
+	Coverage  []intentCoverageItem `json:"coverage,omitempty"`
 }
 
 // addOneIntent creates an intent, links upstream lineage, and returns its ID.
@@ -1040,8 +1085,45 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, locale.Errorf("summary cannot be empty")
 	}
-	// Validate anchors before node creation to avoid leaving orphan intents.
+	priority := it.Priority
+	if priority == 0 {
+		priority = 5
+	}
+	anchors := pidList(it.AssetIDs)
 	parents := pidList(it.ParentIDs)
+
+	if t.DomainCoverageEnabled() && len(it.Coverage) > 0 {
+		if t.maxCoverageIntentsPerRound > 0 && t.coverageIntentsCreated >= t.maxCoverageIntentsPerRound {
+			return 0, locale.Errorf("per-round coverage intent cap reached (%d); remaining gaps stay in backlog for the next planning round", t.maxCoverageIntentsPerRound)
+		}
+		targets := make([]db.CoverageTarget, 0, len(it.Coverage))
+		for _, item := range it.Coverage {
+			aid := pid(item.AssetID)
+			dom := strings.TrimSpace(item.Domain)
+			if aid <= 0 || dom == "" {
+				return 0, locale.Errorf("each coverage target requires positive asset_id and domain")
+			}
+			targets = append(targets, db.CoverageTarget{AssetID: aid, Domain: dom})
+		}
+		id, err := t.ts.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+			TaskID:          t.taskID,
+			ExplorationID:   t.ts.ID(),
+			Summary:         it.Summary,
+			Priority:        priority,
+			Origin:          "planner",
+			Language:        t.language,
+			AssetIDs:        anchors,
+			ParentIDs:       parents,
+			CoverageTargets: targets,
+		})
+		if err != nil {
+			return 0, err
+		}
+		t.coverageIntentsCreated++
+		return id, nil
+	}
+
+	// Validate anchors before node creation to avoid leaving orphan intents.
 	for _, pidv := range parents {
 		n, err := t.ts.GetNodeWithSources(pidv)
 		if err != nil || n == nil {
@@ -1051,11 +1133,6 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			return 0, locale.Errorf("parent_id %d is a %q node and cannot anchor an intent. Only existing fact/finding nodes may anchor intents, not intents/goals/hints. Leave parent_ids empty for a new top-level direction.", pidv, n.Kind)
 		}
 	}
-	priority := it.Priority
-	if priority == 0 {
-		priority = 5
-	}
-	anchors := pidList(it.AssetIDs)
 	// Reject intents whose bound assets match platform asset-interception rules.
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsInterceptForLanguage(t.language, t.taskID, anchors)
@@ -1096,14 +1173,26 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
+	covSchema := IntentCoverageSchema(t.language)
 	return t.writeExpTool("add_intent", locale.Text(t.language, "Create exploration directions in the frontier and link them into the exploration graph. Intents are open-ended: describe what to explore/verify/exploit in one summary sentence.\n")+
 		locale.Text(t.language, "Prefer batching: submit this round's new directions together in intents. Returned ids match input length/order; failed items have id=0 and details in errors. For one item, omit intents and provide top-level summary."),
 		obj(map[string]any{
-			"intents":    map[string]any{"type": "array", "description": locale.Text(t.language, "Preferred: new directions processed in order. Each item uses summary/asset_ids/parent_ids/priority. Returned ids match input length/order."), "items": map[string]any{"type": "object"}},
+			"intents": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Preferred: new directions processed in order. Each item uses summary/asset_ids/parent_ids/priority/coverage. Returned ids match input length/order."),
+				"items": obj(map[string]any{
+					"summary":    str(locale.Text(t.language, "One sentence describing what to do and why")),
+					"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"priority":   intp(locale.Text(t.language, "Priority 0-10, default 5")),
+					"coverage":   covSchema,
+				}),
+			},
 			"summary":    str(locale.Text(t.language, "Single item: one sentence describing what to do and why. A clear direction does not require an asset ID.")),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Target asset IDs from list_assets, not exploration node IDs (zero/one/many). Include IDs whenever the direction targets concrete sites/endpoints/parameters/hosts: they identify targets, support coverage deduplication, and connect asset lineage. Leave empty only for global reconnaissance with no concrete asset.")},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Optional upstream anchors (zero/one/many): existing confirmed fact/finding node IDs supporting this direction. Never use intent/goal/hint IDs. Include all combined facts. Leave empty for new top-level reconnaissance; it attaches automatically to the task's origin fact.")},
 			"priority":   intp(locale.Text(t.language, "Priority 0-10, default 5")),
+			"coverage":   covSchema,
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1343,12 +1432,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 // must NOT be stuffed into the asset graph via upsert_asset.
 // factItem represents one fact in single or batch record_fact calls.
 type factItem struct {
-	Summary    string            `json:"summary"`
-	Detail     string            `json:"detail"`
-	Evidence   string            `json:"evidence"`   // One concise evidence line: command plus key output, supporting later verification.
-	Confidence string            `json:"confidence"` // observed for direct observation, inferred for deductions.
-	IntentID   json.RawMessage   `json:"intent_id"`
-	AssetIDs   []json.RawMessage `json:"asset_ids"`
+	Summary    string             `json:"summary"`
+	Detail     string             `json:"detail"`
+	Evidence   string             `json:"evidence"`   // One concise evidence line: command plus key output, supporting later verification.
+	Confidence string             `json:"confidence"` // observed for direct observation, inferred for deductions.
+	IntentID   json.RawMessage    `json:"intent_id"`
+	AssetIDs   []json.RawMessage  `json:"asset_ids"`
+	Coverage   []factCoverageItem `json:"coverage,omitempty"`
 }
 
 // recordOneFact writes a fact linked by intent -> yields -> fact. defaultIntent
@@ -1357,6 +1447,63 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, locale.Errorf("summary cannot be empty")
 	}
+	intent := pid(it.IntentID)
+	if intent <= 0 {
+		intent = defaultIntent
+	}
+	anchors := pidList(it.AssetIDs)
+
+	if t.DomainCoverageEnabled() && len(it.Coverage) > 0 {
+		claims := make([]db.FactCoverageClaimInput, 0, len(it.Coverage))
+		for _, c := range it.Coverage {
+			bt, err := parseBlockedUntil(c.BlockedUntil, c.RetryAfter)
+			if err != nil {
+				return 0, err
+			}
+			claims = append(claims, db.FactCoverageClaimInput{
+				AssetID:      pid(c.AssetID),
+				Domain:       strings.TrimSpace(c.Domain),
+				Status:       strings.TrimSpace(c.Status),
+				Outcome:      strings.TrimSpace(c.Outcome),
+				Method:       strings.TrimSpace(c.Method),
+				Reason:       strings.TrimSpace(c.Reason),
+				AttemptCount: c.AttemptCount,
+				BlockedUntil: bt,
+			})
+		}
+		role := t.role
+		if role == "" {
+			switch t.worker {
+			case "planner":
+				role = db.CoverageSourcePlanner
+			case "human":
+				role = db.CoverageSourceHuman
+			default:
+				role = db.CoverageSourceWorker
+			}
+		}
+		id, err := t.ts.RecordFactWithCoverage(db.RecordFactWithCoverageInput{
+			TaskID:        t.taskID,
+			ExplorationID: t.ts.ID(),
+			IntentID:      intent,
+			OwnerNodeID:   t.ownerNode,
+			Role:          role,
+			Worker:        t.worker,
+			Language:      t.language,
+			Summary:       it.Summary,
+			Detail:        it.Detail,
+			Evidence:      it.Evidence,
+			Confidence:    it.Confidence,
+			AssetIDs:      anchors,
+			Claims:        claims,
+		})
+		if err != nil {
+			return 0, err
+		}
+		t.writes.Facts++
+		return id, nil
+	}
+
 	payload := map[string]any{"summary": it.Summary}
 	if it.Detail != "" {
 		payload["detail"] = it.Detail
@@ -1367,10 +1514,6 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
 	}
-	intent := pid(it.IntentID)
-	if intent <= 0 {
-		intent = defaultIntent
-	}
 	if intent > 0 {
 		node, err := t.ts.GetNode(intent)
 		if err != nil || node == nil || node.Kind != db.KindIntent {
@@ -1378,7 +1521,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
+	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
 	if err != nil {
 		return 0, err
 	}
@@ -1390,6 +1533,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
+	covSchema := FactCoverageSchema(t.language)
 	return t.writeExpTool("record_fact", locale.Text(t.language, "Write exploration facts/conclusions to the exploration graph and link them to the producing intent_id. Record positive results such as fingerprints/enumeration and negative observations such as closed ports, non-injectable parameters, or no login entry found.\n")+
 		locale.Text(t.language, "Consolidate one exploration's observations into ONE fact whenever possible. summary is a one-sentence conclusion; detail contains related specifics. For example, record one fact describing the site's stack and response features, with nginx/Vue/status/title/body length in detail, rather than separate facts for each property. One intent normally yields one fact; excessive splitting bloats the graph.\n")+
 		locale.Text(t.language, "Use the facts array for genuinely different conclusions in one call. Each may omit intent_id to use the top-level default. Returned ids match input length/order.\n")+
@@ -1398,13 +1542,26 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		locale.Text(t.language, "  - confidence: observed (directly seen in output) or inferred (deduced from observations).\n")+
 		locale.Text(t.language, "  - Negative conclusions should state actual observations plus a tentative interpretation; the planner decides whether to abandon the direction using the full situation. Always provide evidence. Incomplete methods or weak evidence (one attempt, apparent similarity) require inferred; use observed only when methods are exhausted and the result is directly seen."),
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": locale.Text(t.language, "Use for multiple distinct conclusions. Each fact has summary/detail/evidence/confidence/intent_id/asset_ids; omitted intent_id uses the top-level value. Returned ids match input length/order."), "items": map[string]any{"type": "object"}},
+			"facts": map[string]any{
+				"type":        "array",
+				"description": locale.Text(t.language, "Use for multiple distinct conclusions. Each fact has summary/detail/evidence/confidence/intent_id/asset_ids/coverage; omitted intent_id uses the top-level value. Returned ids match input length/order."),
+				"items": obj(map[string]any{
+					"summary":    str(locale.Text(t.language, "One-sentence conclusion summarizing detail")),
+					"detail":     str(locale.Text(t.language, "Related details")),
+					"evidence":   str(locale.Text(t.language, "Concise evidence line")),
+					"confidence": str(locale.Text(t.language, "observed or inferred")),
+					"intent_id":  idp(locale.Text(t.language, "Producing intent ID")),
+					"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+					"coverage":   covSchema,
+				}),
+			},
 			"summary":    str(locale.Text(t.language, "One-sentence conclusion summarizing detail")),
 			"intent_id":  idp(locale.Text(t.language, "Producing intent ID: your assigned intent, used as the default for batch items")),
 			"detail":     str(locale.Text(t.language, "Related details: consolidate this exploration's observations here")),
 			"evidence":   str(locale.Text(t.language, "ONE concise evidence line: command plus the one or two strongest output lines. Put large output/details in detail.")),
 			"confidence": str(locale.Text(t.language, "observed means directly seen in output; inferred means deduced. Label negative conclusions honestly.")),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": locale.Text(t.language, "Optional related asset IDs (zero/one/many)")},
+			"coverage":   covSchema,
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -2089,6 +2246,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets supports type-filtered, paginated inspection to decide on further testing.
 		t.listUntestedAssets(),
+		t.listCoverageGaps(),
 	}
 	// Foothold registry lets the planner choose an existing exit node instead of
 	// building new infrastructure; write tools stay gated by the setting.

@@ -325,7 +325,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	covEnabled := as == nil || as.CoverageEnabled(taskID)
+	domCovEnabled := covEnabled && as != nil && as.DomainCoverageEnabled(taskID)
+	tsx.SetCoverageEnabled(covEnabled)
+	tsx.SetDomainCoverageEnabled(domCovEnabled)
+	tsx.SetRole(db.CoverageSourcePlanner)
+	tsx.SetMaxCoverageIntentsPerRound(DefaultMaxCoverageIntentsPerRound)
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {
@@ -334,7 +339,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// Domain tools plus Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash defaults.
 	// When coverage is disabled, omit add_task_scope/list_untested_assets from the prompt.
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), DomainCoverageEnabled: domCovEnabled})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// Put changing situation data (completed intents and prefetched graph) in this
@@ -355,6 +360,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	sysBody := plannerSystem(goal, p.workDir, taskDir, locale.FromContext(ctx))
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts, locale.FromContext(ctx)) // Inject operating constraints to bound exploration.
+	}
+	if domCovEnabled {
+		sysBody += CoveragePlanningBlock(locale.FromContext(ctx))
 	}
 	system, boundary := deferredSystem(sysBody, def)
 	// Foothold registry summary: volatile (heartbeats change), so it lands after

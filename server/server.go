@@ -778,6 +778,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/task-archives/{id}", s.queueTaskArchiveDelete)
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage/gaps", s.taskCoverageGaps)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage/claims", s.taskCoverageClaims)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
@@ -1357,6 +1359,10 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	reopened, err := t.Store.ReopenIntent(iid)
 	if err != nil {
+		if errors.Is(err, db.ErrCoverageReservationConflict) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
@@ -1599,7 +1605,8 @@ type createTaskReq struct {
 	TimeoutSeconds       int      `json:"timeout_seconds"`             // Task timeout in seconds; zero/omitted means unlimited.
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // Planner heartbeat seconds; zero/omitted defaults to 600 (10 minutes), also the enforced minimum.
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // Explicit true seeds one intent from description/goals so a worker can start before planning. Omitted/null defaults false; useful for simple CTF tasks needing one work item.
-	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // Asset coverage defaults true. False disables calculation/display/automatic scope accumulation and hides add_task_scope/list_untested_assets; company associations remain available.
+	CoverageEnabled       *bool    `json:"coverage_enabled,omitempty"`        // Asset coverage defaults true. False disables calculation/display/automatic scope accumulation and hides add_task_scope/list_untested_assets; company associations remain available.
+	DomainCoverageEnabled *bool    `json:"domain_coverage_enabled,omitempty"` // Domain coverage defaults false; requires coverage_enabled=true.
 	// InterceptRules stores task-local asset interception/allow rules in task_intercept_rules, never the global table.
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1662,10 +1669,15 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name:     strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
+		CoverageEnabled:       req.CoverageEnabled,
+		DomainCoverageEnabled: req.DomainCoverageEnabled,
+		InterceptRules:        interceptRules,
 	})
 	if err != nil {
+		if errors.Is(err, db.ErrDomainCoverageRequiresCoverage) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
 			writeErr(w, 400, locale.Text(responseLanguage(w), "Task category does not exist or is invalid"))
 			return
@@ -1920,6 +1932,14 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cov.Enabled = true
+	if t.EffectiveDomainCoverage() {
+		domCov, derr := as.TaskDomainCoverage(taskID)
+		if derr != nil {
+			writeError(w, 500, derr)
+			return
+		}
+		cov.DomainCoverage = domCov
+	}
 	writeJSON(w, 200, cov)
 }
 

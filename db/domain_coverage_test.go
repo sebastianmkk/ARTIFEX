@@ -1,0 +1,845 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
+
+func openDomainCovTestDB(t *testing.T) *DB {
+	t.Helper()
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		d.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
+func mustCreateDomainCovTask(t *testing.T, d *DB, name string, covOn, domOn bool, sources ...int64) *Task {
+	t.Helper()
+	tk, err := d.CreateTaskWithOptions(name, "goal "+name, TaskCreateOptions{
+		Name:                  name,
+		CoverageEnabled:       boolPtr(covOn),
+		DomainCoverageEnabled: boolPtr(domOn),
+		SourceTaskIDs:         sources,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions(%s): %v", name, err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(tk.ID) })
+	return tk
+}
+
+func mustInsertTestAsset(t *testing.T, d *DB, typ, domain, rootDomain, ip, rawURL, svcType, svcName, method string, port *int, extra map[string]any, auth []map[string]any, params []map[string]any, techs []string, category string) int64 {
+	t.Helper()
+	extraJSON, _ := json.Marshal(extra)
+	if len(extraJSON) == 0 || string(extraJSON) == "null" {
+		extraJSON = []byte("{}")
+	}
+	var authArr []string
+	for _, a := range auth {
+		b, _ := json.Marshal(a)
+		authArr = append(authArr, string(b))
+	}
+	var paramArr []string
+	for _, p := range params {
+		b, _ := json.Marshal(p)
+		paramArr = append(paramArr, string(b))
+	}
+	var id int64
+	err := d.QueryRow(`
+INSERT INTO assets(type, domain, root_domain, ip, url, service_type, service_name, method, port, category, technologies, auth, params, extra)
+VALUES ($1, NULLIF($2,''), NULLIF($3,''), NULLIF($4,''), NULLIF($5,''), NULLIF($6,''), NULLIF($7,''), NULLIF($8,''), $9, NULLIF($10,''), COALESCE($11::text[],'{}'), COALESCE($12::jsonb[],'{}'), COALESCE($13::jsonb[],'{}'), $14::jsonb)
+RETURNING id`,
+		typ, domain, rootDomain, ip, rawURL, svcType, svcName, method, port, category, techs, authArr, paramArr, string(extraJSON),
+	).Scan(&id)
+	if err != nil {
+		t.Fatalf("insert test asset (%s): %v", typ, err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM assets WHERE id=$1`, id) })
+	return id
+}
+
+func TestDomainCoverageCapabilityMatrixParity(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	cases := []struct {
+		name       string
+		asset      Asset
+		wantBucket string
+		wantCount  int
+	}{
+		{"endpoint", Asset{Type: "endpoint", URL: "https://ex.test/login", Method: "POST"}, "endpoint8", 8},
+		{"http_service", Asset{Type: "service", ServiceType: "http", URL: "https://ex.test"}, "all9", 9},
+		{"non_http_plain", Asset{Type: "service", ServiceType: "other", ServiceName: "ntp", Port: intPtr(123)}, "base2", 2},
+		{"non_http_ssh_name", Asset{Type: "service", ServiceType: "other", ServiceName: "ssh", Port: intPtr(2222)}, "auth4", 4},
+		{"non_http_port_5432", Asset{Type: "service", ServiceType: "other", ServiceName: "custom", Port: intPtr(5432)}, "auth4", 4},
+		{"non_http_auth_meta", Asset{Type: "service", ServiceType: "other", ServiceName: "custom", Port: intPtr(9999), Auth: []map[string]any{{"type": "basic"}}}, "auth4", 4},
+		{"non_http_tech", Asset{Type: "service", ServiceType: "other", ServiceName: "custom", Port: intPtr(9998), Technologies: []string{"OpenSSH 9.0"}}, "auth4", 4},
+		{"app_plain_mobile", Asset{Type: "app", AppName: "DemoApp", Category: "mobile"}, "base2", 2},
+		{"app_auth_only", Asset{Type: "app", AppName: "AuthApp", Auth: []map[string]any{{"type": "oauth"}}}, "auth4", 4},
+		{"app_web_url", Asset{Type: "app", AppName: "WebApp", URL: "https://app.ex.test"}, "all9", 9},
+		{"app_web_category", Asset{Type: "app", AppName: "SPA", Category: "webapp"}, "all9", 9},
+		{"root_domain", Asset{Type: "root_domain", Domain: "ex.test"}, "base2", 2},
+		{"subdomain", Asset{Type: "subdomain", Domain: "api.ex.test", RootDomain: "ex.test"}, "base2", 2},
+		{"ip", Asset{Type: "ip", IP: "198.51.100.10"}, "base2", 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goBucket := AssetCoverageBucket(&tc.asset)
+			goDomains := ApplicableDomainsForAsset(&tc.asset)
+			if goBucket != tc.wantBucket || len(goDomains) != tc.wantCount {
+				t.Fatalf("Go matrix mismatch: bucket=%s (want %s), len=%d (want %d)", goBucket, tc.wantBucket, len(goDomains), tc.wantCount)
+			}
+
+			extraJSON, _ := json.Marshal(tc.asset.Extra)
+			if len(extraJSON) == 0 || string(extraJSON) == "null" {
+				extraJSON = []byte("{}")
+			}
+			var authArr, paramArr []string
+			for _, a := range tc.asset.Auth {
+				b, _ := json.Marshal(a)
+				authArr = append(authArr, string(b))
+			}
+			for _, p := range tc.asset.Params {
+				b, _ := json.Marshal(p)
+				paramArr = append(paramArr, string(b))
+			}
+			var sqlBucket string
+			var sqlDomainsJSON string
+			err := d.QueryRow(`
+SELECT coverage_asset_bucket($1,$2,$3,$4,$5,$6,$7,$8::text[],$9::jsonb[],$10::jsonb[],$11::jsonb),
+       array_to_json(coverage_applicable_domains($1,$2,$3,$4,$5,$6,$7,$8::text[],$9::jsonb[],$10::jsonb[],$11::jsonb))::text`,
+				tc.asset.Type, tc.asset.ServiceType, tc.asset.ServiceName, tc.asset.URL, tc.asset.Method,
+				tc.asset.Port, tc.asset.Category, tc.asset.Technologies, authArr, paramArr, string(extraJSON),
+			).Scan(&sqlBucket, &sqlDomainsJSON)
+			if err != nil {
+				t.Fatalf("SQL matrix query: %v", err)
+			}
+			var sqlDomains []string
+			_ = json.Unmarshal([]byte(sqlDomainsJSON), &sqlDomains)
+			sort.Strings(goDomains)
+			sort.Strings(sqlDomains)
+			if sqlBucket != goBucket || !reflect.DeepEqual(sqlDomains, goDomains) {
+				t.Fatalf("SQL/Go parity mismatch: sql=(%s,%v) go=(%s,%v)", sqlBucket, sqlDomains, goBucket, goDomains)
+			}
+		})
+	}
+}
+
+func TestDomainCoveragePairFoldingPropertyAndInheritance(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("fold-%d.test", time.Now().UnixNano())
+
+	grandparent := mustCreateDomainCovTask(t, d, "grandparent", true, true)
+	sourceA := mustCreateDomainCovTask(t, d, "sourceA", true, true, grandparent.ID)
+	sourceB := mustCreateDomainCovTask(t, d, "sourceB", true, true)
+	child := mustCreateDomainCovTask(t, d, "child", true, true, sourceA.ID, sourceB.ID)
+
+	epID := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/api", "", "", "POST", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(sourceA.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.AddAgentScope(sourceB.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.AddAgentScope(grandparent.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grandparent covers injection — must NOT be inherited by child (non-recursive).
+	gpFact, err := d.Exploration(grandparent.ExplorationID).AddNode(KindFact, map[string]any{"summary": "gp", "evidence": "curl ok", "confidence": "observed"}, 5, "confirmed", "worker", []int64{epID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: grandparent.ID, AssetID: epID, Domain: "injection", Status: CoverageStatusCovered,
+		Outcome: CoverageOutcomeNoIssue, EvidenceNodeID: &gpFact, Method: "SQLi probe on POST /api",
+		Source: CoverageSourceWorker, EvidenceText: "curl ok", Confidence: "observed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// SourceA covers authentication, blocks xss, marks ssrf partial, approves N/A on business_logic, and reserves exposure.
+	srcAFact, _ := d.Exploration(sourceA.ExplorationID).AddNode(KindFact, map[string]any{"summary": "sa", "evidence": "curl auth", "confidence": "observed"}, 5, "confirmed", "worker", []int64{epID})
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: sourceA.ID, AssetID: epID, Domain: "authentication", Status: CoverageStatusCovered,
+		Outcome: CoverageOutcomeNoIssue, EvidenceNodeID: &srcAFact, Method: "POST /api invalid creds",
+		Source: CoverageSourceWorker, EvidenceText: "curl auth", Confidence: "observed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().UTC().Add(1 * time.Hour)
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: sourceA.ID, AssetID: epID, Domain: "xss", Status: CoverageStatusBlocked,
+		Reason: "source WAF block", BlockedUntil: &future, Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: sourceA.ID, AssetID: epID, Domain: "ssrf", Status: CoverageStatusPartial,
+		Reason: "source partial probe", Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: sourceA.ID, AssetID: epID, Domain: "business_logic", Status: CoverageStatusNotApplicable,
+		EvidenceNodeID: &srcAFact, Reason: "stateless endpoint", EvidenceText: "curl auth",
+		Source: CoverageSourcePlanner, ApprovedBy: "planner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exploration(sourceA.ExplorationID).CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: sourceA.ID, ExplorationID: sourceA.ExplorationID, Summary: "source active reservation",
+		CoverageTargets: []CoverageTarget{{AssetID: epID, Domain: "exposure"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// SourceB ALSO covers authentication (same pair as SourceA — must fold, never double-count!).
+	srcBFact, _ := d.Exploration(sourceB.ExplorationID).AddNode(KindFact, map[string]any{"summary": "sb", "evidence": "curl auth b", "confidence": "observed"}, 5, "confirmed", "worker", []int64{epID})
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: sourceB.ID, AssetID: epID, Domain: "authentication", Status: CoverageStatusCovered,
+		Outcome: CoverageOutcomeFinding, EvidenceNodeID: &srcBFact, Method: "auth bypass replay",
+		Source: CoverageSourceWorker, EvidenceText: "curl auth b", Confidence: "observed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Child writes local blocked on authentication (source covered must win!), partial on access_control,
+	// pending N/A on file_deserialization, approved N/A on exposure, and local blocked on xss.
+	childFact, _ := d.Exploration(child.ExplorationID).AddNode(KindFact, map[string]any{"summary": "child", "evidence": "observed headers", "confidence": "observed"}, 5, "confirmed", "worker", []int64{epID})
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: child.ID, AssetID: epID, Domain: "authentication", Status: CoverageStatusBlocked,
+		Reason: "child rate limited", BlockedUntil: &future, Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: child.ID, AssetID: epID, Domain: "access_control", Status: CoverageStatusPartial,
+		Reason: "checked user role only", Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: child.ID, AssetID: epID, Domain: "file_deserialization", Status: CoverageStatusNotApplicable,
+		EvidenceNodeID: &childFact, Reason: "worker proposal only", EvidenceText: "observed headers",
+		Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: child.ID, AssetID: epID, Domain: "exposure", Status: CoverageStatusNotApplicable,
+		EvidenceNodeID: &childFact, Reason: "approved N/A", EvidenceText: "observed headers",
+		Source: CoverageSourcePlanner, ApprovedBy: "planner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().UTC().Add(-10 * time.Minute)
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: child.ID, AssetID: epID, Domain: "xss", Status: CoverageStatusBlocked,
+		Reason: "transient 429", BlockedUntil: &past, Source: CoverageSourceWorker,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := as.TaskDomainCoverage(child.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Endpoint has 8 domains:
+	// authentication -> covered (inherited from sourceA/sourceB wins over child blocked; NOT double counted!)
+	// access_control -> partial (child)
+	// exposure -> not_applicable (child approved; sourceA reservation does NOT suppress child!)
+	// xss -> blocked (child, retryable)
+	// injection -> untested (grandparent NOT inherited)
+	// ssrf -> untested (sourceA partial NOT inherited)
+	// business_logic -> untested (sourceA N/A NOT inherited)
+	// file_deserialization -> untested (child worker N/A is pending approval -> does NOT reduce denominator!)
+	if sum.Applicable != 8 || sum.Covered != 1 || sum.Partial != 1 || sum.Blocked != 1 || sum.NotApplicable != 1 || sum.Untested != 4 || sum.PendingNotApplicable != 1 || sum.RetryBlocked != 1 || sum.InFlight != 0 {
+		t.Fatalf("unexpected folded summary: %+v", sum)
+	}
+	if sum.Covered+sum.Partial+sum.Blocked+sum.NotApplicable+sum.Untested != sum.Applicable {
+		t.Fatalf("invariant violated: %+v", sum)
+	}
+	wantPct := 1.0 / 7.0
+	if sum.Pct == nil || *sum.Pct < wantPct-1e-6 || *sum.Pct > wantPct+1e-6 {
+		t.Fatalf("pct=%v, want %f", sum.Pct, wantPct)
+	}
+
+	// Child claims did not mutate sourceA; sourceA still has its own counts.
+	srcASum, err := as.TaskDomainCoverage(sourceA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srcASum.Covered != 2 { // sourceA covered authentication + inherited grandparent injection
+		t.Fatalf("sourceA covered=%d, want 2 (auth + grandparent injection)", srcASum.Covered)
+	}
+
+	// Child planner gaps include untested + partial, exclude covered/approved N/A/blocked, and expose retry_blocked_gaps.
+	gaps, err := as.ListPlannerCoverageGaps(child.ID, CoverageGapFilter{Limit: 20, IncludeRetryBlocked: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gaps.Gaps) != 5 { // 4 untested + 1 partial (access_control)
+		t.Fatalf("child planner gaps=%d, want 5: %+v", len(gaps.Gaps), gaps.Gaps)
+	}
+	if len(gaps.RetryBlockedGaps) != 1 || gaps.RetryBlockedGaps[0].Domain != "xss" {
+		t.Fatalf("retry blocked gaps=%+v, want [xss]", gaps.RetryBlockedGaps)
+	}
+}
+
+func TestDomainCoverageCanonicalTargetAndInterceptionParity(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	task := mustCreateDomainCovTask(t, d, "scope-parity", true, true)
+
+	// IP/CIDR scope must match IP-literal hostname stored in assets.domain as well as assets.ip.
+	if _, err := as.AddAgentScope(task.ID, "cidr", "203.0.113.240/28", "net scope", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	ipLiteralEp := mustInsertTestAsset(t, d, "endpoint", "203.0.113.242", "", "", "http://203.0.113.242/admin", "", "", "GET", nil, nil, nil, nil, nil, "")
+	outOfScopeEp := mustInsertTestAsset(t, d, "endpoint", "outside.example.test", "example.test", "", "https://outside.example.test/x", "", "", "GET", nil, nil, nil, nil, nil, "")
+	// Anchor outOfScopeEp to a fact node — it enters contextCoverageCTE (asset coverage) but MUST NOT enter domainCoverageTargetCTE!
+	anchorFact, err := d.Exploration(task.ExplorationID).AddNode(KindFact, map[string]any{"summary": "anchored out of scope", "evidence": "seen", "confidence": "observed"}, 5, "confirmed", "worker", []int64{outOfScopeEp})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := as.TaskDomainCoverage(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Applicable != 8 { // ONLY ipLiteralEp (8 domains); anchor-only outOfScopeEp excluded!
+		t.Fatalf("applicable=%d, want 8 (anchor-only asset must not enter domain targets)", sum.Applicable)
+	}
+
+	// Claim on anchor-only out-of-scope asset must fail with ErrCoverageScopeDenied.
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: outOfScopeEp, Domain: "xss", Status: CoverageStatusCovered,
+		Outcome: CoverageOutcomeNoIssue, EvidenceNodeID: &anchorFact, Method: "GET /x reflected check",
+		Source: CoverageSourceWorker, EvidenceText: "seen", Confidence: "observed",
+	}); !errors.Is(err, ErrCoverageScopeDenied) {
+		t.Fatalf("expected ErrCoverageScopeDenied for anchor-only out-of-scope asset, got %v", err)
+	}
+
+	// Add task block interception rule blocking 203.0.113.242 -> blocks both claims and coverage intents!
+	if _, err := d.Exec(`INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note) VALUES ($1, true, 'block', 'exact_domain', '203.0.113.242', 'deny test')`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exploration(task.ExplorationID).CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "blocked by intercept",
+		CoverageTargets: []CoverageTarget{{AssetID: ipLiteralEp, Domain: "xss"}},
+	}); !errors.Is(err, ErrCoverageScopeDenied) {
+		t.Fatalf("expected ErrCoverageScopeDenied on intercepted coverage target, got %v", err)
+	}
+}
+
+func TestDomainCoverageLifecycleTransitionsAndAdversarialWorkerClaims(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("life-%d.test", time.Now().UnixNano())
+	task := mustCreateDomainCovTask(t, d, "lifecycle", true, true)
+	ep := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/pay", "", "", "POST", nil, nil, nil, nil, nil, "")
+	epOther := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/other", "", "", "GET", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(task.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	es := d.Exploration(task.ExplorationID)
+	intentA, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "Test auth and logic",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "authentication"}, {AssetID: ep, Domain: "business_logic"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentB, err := es.AddIntent(map[string]any{"summary": "untagged intent", "asset_ids": []int64{ep}}, 5, []int64{ep}, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Adversarial cases: every single one must fail AND persist zero facts/claims.
+	adversarial := []struct {
+		name string
+		in   RecordFactWithCoverageInput
+	}{
+		{"wrong_owner_intent", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentB, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "spoofed intent", Evidence: "curl /pay -> 200", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay auth check"}},
+		}},
+		{"pair_outside_coverage_targets", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "unrelated domain", Evidence: "curl /pay -> 200", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "xss", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay xss check"}},
+		}},
+		{"generic_fact_9_claims_on_untagged_intent", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentB, OwnerNodeID: intentB, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "nginx 1.24", Evidence: "Server: nginx", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{
+				{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "banner read"},
+				{AssetID: ep, Domain: "access_control", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "banner read"},
+				{AssetID: ep, Domain: "injection", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "banner read"},
+				{AssetID: ep, Domain: "xss", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "banner read"},
+			},
+		}},
+		{"empty_evidence", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "no ev", Evidence: "  ", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay auth check"}},
+		}},
+		{"weak_method", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "weak method", Evidence: "HTTP 401", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "tested"}},
+		}},
+		{"inferred_no_issue", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "inferred neg", Evidence: "HTTP 401", Confidence: "inferred", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay invalid token"}},
+		}},
+		{"asset_not_anchored_in_fact", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "wrong anchor", Evidence: "HTTP 401", Confidence: "observed", AssetIDs: []int64{epOther},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay invalid token"}},
+		}},
+		{"inapplicable_service_surface_on_endpoint", RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentB, OwnerNodeID: intentB, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "bad domain", Evidence: "nmap", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "service_surface", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "nmap -sV port scan"}},
+		}},
+	}
+
+	var beforeFacts int
+	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact'`, task.ExplorationID).Scan(&beforeFacts)
+	for _, tc := range adversarial {
+		if _, err := es.RecordFactWithCoverage(tc.in); err == nil {
+			t.Fatalf("adversarial case %s unexpectedly succeeded", tc.name)
+		}
+	}
+	var afterFacts, claimCount int
+	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact'`, task.ExplorationID).Scan(&afterFacts)
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1`, task.ID).Scan(&claimCount)
+	if afterFacts != beforeFacts || claimCount != 0 {
+		t.Fatalf("failed adversarial writes leaked rows: facts %d->%d claims=%d", beforeFacts, afterFacts, claimCount)
+	}
+
+	// Fault injection at every tx stage must roll back atomically.
+	for _, stage := range []string{"after_node", "after_anchor", "after_yields", "after_claim"} {
+		testFactCoverageFaultHook = func(s string) error {
+			if s == stage {
+				return fmt.Errorf("injected fault at %s", s)
+			}
+			return nil
+		}
+		_, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+			Summary: "fault test", Evidence: "HTTP 401 on invalid token", Confidence: "observed", AssetIDs: []int64{ep},
+			Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay with forged bearer token"}},
+		})
+		testFactCoverageFaultHook = nil
+		if err == nil {
+			t.Fatalf("expected fault injection error at %s", stage)
+		}
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact'`, task.ExplorationID).Scan(&afterFacts)
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1`, task.ID).Scan(&claimCount)
+	if afterFacts != beforeFacts || claimCount != 0 {
+		t.Fatalf("fault injection leaked rows: facts %d->%d claims=%d", beforeFacts, afterFacts, claimCount)
+	}
+
+	// Valid covered/no_issue write -> then reject downgrade to blocked/partial/N/A -> then allow upgrade to covered/finding with newer evidence!
+	f1, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+		Summary: "auth tested negative", Evidence: "POST /pay without token -> 401", Confidence: "observed", AssetIDs: []int64{ep},
+		Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue, Method: "POST /pay with missing and expired JWT"}},
+	})
+	if err != nil {
+		t.Fatalf("valid covered/no_issue failed: %v", err)
+	}
+	// Idempotent retry with same evidence succeeds without bumping attempt_count.
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue,
+		EvidenceNodeID: &f1, IntentID: &intentA, Method: "POST /pay with missing and expired JWT",
+		Source: CoverageSourceWorker, EvidenceText: "POST /pay without token -> 401", Confidence: "observed",
+	}); err != nil {
+		t.Fatalf("idempotent retry failed: %v", err)
+	}
+	var attempts int
+	_ = d.QueryRow(`SELECT attempt_count FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='authentication'`, task.ID, ep).Scan(&attempts)
+	if attempts != 1 {
+		t.Fatalf("idempotent retry bumped attempt_count to %d", attempts)
+	}
+
+	// Downgrade to blocked, partial, or not_applicable must fail with ErrCoverageClaimDowngrade.
+	future := time.Now().UTC().Add(time.Hour)
+	for _, badStatus := range []CoverageClaimInput{
+		{TaskID: task.ID, AssetID: ep, Domain: "authentication", Status: CoverageStatusBlocked, Reason: "waf", BlockedUntil: &future, Source: CoverageSourceWorker},
+		{TaskID: task.ID, AssetID: ep, Domain: "authentication", Status: CoverageStatusPartial, Reason: "partial", Source: CoverageSourceWorker},
+		{TaskID: task.ID, AssetID: ep, Domain: "authentication", Status: CoverageStatusNotApplicable, EvidenceNodeID: &f1, EvidenceText: "ev", Reason: "na", Source: CoverageSourcePlanner, ApprovedBy: "planner"},
+	} {
+		if _, err := as.UpsertCoverageClaim(badStatus); !errors.Is(err, ErrCoverageClaimDowngrade) {
+			t.Fatalf("expected ErrCoverageClaimDowngrade for %s, got %v", badStatus.Status, err)
+		}
+	}
+
+	// Upgrade covered/no_issue -> covered/finding with newer fact preserves history!
+	f2, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+		Summary: "auth bypass found", Evidence: "alg=none accepted with 200", Confidence: "observed", AssetIDs: []int64{ep},
+		Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeFinding, Method: "JWT alg=none replay on POST /pay"}},
+	})
+	if err != nil || f2 <= f1 {
+		t.Fatalf("upgrade to covered/finding failed: f2=%d err=%v", f2, err)
+	}
+	// Downgrading covered/finding back to covered/no_issue must fail.
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep, Domain: "authentication", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue,
+		EvidenceNodeID: &f1, Method: "older negative test", Source: CoverageSourceWorker, EvidenceText: "401", Confidence: "observed",
+	}); !errors.Is(err, ErrCoverageClaimDowngrade) {
+		t.Fatalf("expected ErrCoverageClaimDowngrade for finding->no_issue, got %v", err)
+	}
+	claimsPage, err := as.ListCoverageClaims(task.ID, CoverageClaimFilter{Domain: "authentication"})
+	if err != nil || len(claimsPage.Claims) != 1 || len(claimsPage.Claims[0].EvidenceHistory) != 1 || claimsPage.Claims[0].AttemptCount != 2 {
+		t.Fatalf("expected preserved evidence history and attempt_count=2, got %+v err=%v", claimsPage, err)
+	}
+
+	// Worker N/A proposal -> ApproveCoverageClaim approves and reduces denominator.
+	if _, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA, Role: CoverageSourceWorker, Worker: "w1",
+		Summary: "no workflow state", Evidence: "GET only static json", Confidence: "observed", AssetIDs: []int64{ep},
+		Claims: []FactCoverageClaimInput{{AssetID: ep, Domain: "business_logic", Status: CoverageStatusNotApplicable, Reason: "stateless read endpoint"}},
+	}); err != nil {
+		t.Fatalf("worker N/A proposal failed: %v", err)
+	}
+	var naClaimID int64
+	_ = d.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='business_logic'`, task.ID, ep).Scan(&naClaimID)
+	sumBefore, _ := as.TaskDomainCoverage(task.ID)
+	if sumBefore.NotApplicable != 0 || sumBefore.PendingNotApplicable != 1 {
+		t.Fatalf("unapproved N/A should not reduce denominator: %+v", sumBefore)
+	}
+	if err := as.ApproveCoverageClaim(task.ID, naClaimID, "reviewer"); err != nil {
+		t.Fatalf("ApproveCoverageClaim failed: %v", err)
+	}
+	sumAfter, _ := as.TaskDomainCoverage(task.ID)
+	if sumAfter.NotApplicable != 1 || sumAfter.PendingNotApplicable != 0 {
+		t.Fatalf("approved N/A should reduce denominator: %+v", sumAfter)
+	}
+}
+
+func TestDomainCoverageFindingAutoMapDispositionAndFaultInjection(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("find-%d.test", time.Now().UnixNano())
+	task := mustCreateDomainCovTask(t, d, "findings-cov", true, true)
+	ep1 := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/q", "", "", "GET", nil, nil, nil, nil, nil, "")
+	ep2 := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/r", "", "", "GET", nil, nil, nil, nil, nil, "")
+	ipAsset := mustInsertTestAsset(t, d, "ip", "", "", "198.51.100.77", "", "", "", "", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(task.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.AddAgentScope(task.ID, "ip", "198.51.100.77", "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	es := d.Exploration(task.ExplorationID)
+	ctx := context.Background()
+
+	// 1. Pending finding does NOT auto-map.
+	fPending, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "SQLi", Name: "SQLi pending", Severity: "high",
+		Summary: "possible sqli", Evidence: "sleep(5) delayed 5.1s", Worker: "w1", AssetIDs: []int64{ep1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fPending.CoverageStatus != "skipped_unconfirmed" {
+		t.Fatalf("pending finding coverage_status=%q, want skipped_unconfirmed", fPending.CoverageStatus)
+	}
+	var cnt int
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1`, task.ID).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("pending finding created %d claims, want 0", cnt)
+	}
+
+	// 2. Confirming the finding via SetFindingStatusWithNotify auto-maps covered/finding!
+	if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fPending.FindingID, FindingConfirmed); err != nil || !found {
+		t.Fatalf("confirm finding failed: found=%v err=%v", found, err)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='injection' AND status='covered' AND outcome='finding' AND source='automatic'`, task.ID, ep1).Scan(&cnt)
+	if cnt != 1 {
+		t.Fatalf("confirmed finding should auto-map 1 injection claim, got %d", cnt)
+	}
+
+	// 3. Marking false_positive / ignored / duplicate revokes the automatic claim!
+	if _, found, _, err := d.SetFindingStatusWithNotify(ctx, fPending.FindingID, FindingFalsePositive); err != nil || !found {
+		t.Fatalf("mark false_positive failed: %v", err)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='injection'`, task.ID, ep1).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("false_positive should revoke automatic claim, still have %d", cnt)
+	}
+
+	// 4. Multi-asset confirmed finding must NOT fan out to every supplied asset!
+	fMulti, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "XSS", Name: "multi", Severity: "medium", Status: FindingConfirmed,
+		Summary: "reflected xss", Evidence: "<script>alert(1)</script> echoed", Worker: "w1", AssetIDs: []int64{ep1, ep2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fMulti.CoverageStatus != "skipped_multi_asset" {
+		t.Fatalf("multi-asset finding coverage_status=%q, want skipped_multi_asset", fMulti.CoverageStatus)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_claims WHERE task_id=$1 AND domain='xss'`, task.ID).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("multi-asset finding fanned out to %d claims, want 0", cnt)
+	}
+
+	// 5. Unknown vulnclass and inapplicable domain (XSS on IP) remain unclaimed.
+	fUnknown, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "custom_weird_issue", Name: "unknown", Severity: "low", Status: FindingConfirmed,
+		Summary: "weird", Evidence: "raw output", Worker: "w1", AssetIDs: []int64{ep1},
+	})
+	if err != nil || fUnknown.CoverageStatus != "skipped_unknown_vulnclass" {
+		t.Fatalf("unknown vulnclass got status=%q err=%v", fUnknown.CoverageStatus, err)
+	}
+	fInapp, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "reflected-xss", Name: "xss on ip", Severity: "low", Status: FindingConfirmed,
+		Summary: "bad mapping", Evidence: "raw output", Worker: "w1", AssetIDs: []int64{ipAsset},
+	})
+	if err != nil || fInapp.CoverageStatus != "skipped_inapplicable" {
+		t.Fatalf("inapplicable domain got status=%q err=%v", fInapp.CoverageStatus, err)
+	}
+
+	// 6. Prior covered/no_issue claim upgraded by confirmed finding is restored when finding is dismissed!
+	negFact, _ := es.AddNode(KindFact, map[string]any{"summary": "initial neg", "evidence": "no xss on param a", "confidence": "observed"}, 5, "confirmed", "worker", []int64{ep1})
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep1, Domain: "xss", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue,
+		EvidenceNodeID: &negFact, Method: "tested param a with payloads", Source: CoverageSourceWorker,
+		EvidenceText: "no xss on param a", Confidence: "observed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fConf, err := es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "reflected_xss", Name: "real xss", Severity: "high", Status: FindingConfirmed,
+		Summary: "param b reflected", Evidence: "GET /q?b=<img> -> reflected unescaped", Worker: "w1", AssetIDs: []int64{ep1},
+	})
+	if err != nil || fConf.CoverageStatus != "mapped" {
+		t.Fatalf("confirmed xss should map, got status=%q err=%v", fConf.CoverageStatus, err)
+	}
+	if err := es.SetNodeState(fConf.NodeID, "dismissed"); err != nil {
+		t.Fatal(err)
+	}
+	var outcome string
+	var evID int64
+	if err := d.QueryRow(`SELECT outcome, evidence_node_id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='xss'`, task.ID, ep1).Scan(&outcome, &evID); err != nil {
+		t.Fatal(err)
+	}
+	if outcome != CoverageOutcomeNoIssue || evID != negFact {
+		t.Fatalf("dismissed finding should restore prior covered/no_issue claim, got outcome=%q evID=%d", outcome, evID)
+	}
+
+	// 7. Fault injection during finding coverage claim rolls back finding + notification + claim atomically.
+	var beforeFindings, beforeEvents int
+	_ = d.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1`, task.ID).Scan(&beforeFindings)
+	_ = d.QueryRow(`SELECT count(*) FROM notification_events`).Scan(&beforeEvents)
+	testFindingCoverageFaultHook = func(stage string) error { return fmt.Errorf("injected %s", stage) }
+	_, err = es.RecordFinding(ctx, RecordFindingInput{
+		TaskID: task.ID, VulnClass: "ssrf", Name: "ssrf", Severity: "high", Status: FindingConfirmed,
+		Summary: "ssrf", Evidence: "metadata response", Worker: "w1", AssetIDs: []int64{ep1},
+	})
+	testFindingCoverageFaultHook = nil
+	if err == nil {
+		t.Fatal("expected fault injection error in RecordFinding")
+	}
+	var afterFindings, afterEvents int
+	_ = d.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1`, task.ID).Scan(&afterFindings)
+	_ = d.QueryRow(`SELECT count(*) FROM notification_events`).Scan(&afterEvents)
+	if afterFindings != beforeFindings || afterEvents != beforeEvents {
+		t.Fatalf("finding fault injection leaked: findings %d->%d events %d->%d", beforeFindings, afterFindings, beforeEvents, afterEvents)
+	}
+}
+
+func TestDomainCoverageReservationsConcurrencyAndTransitions(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("res-%d.test", time.Now().UnixNano())
+	task := mustCreateDomainCovTask(t, d, "reservations", true, true)
+	ep := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/u", "", "", "POST", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(task.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+
+	// Per-intent cap (>3 targets rejected) and duplicate within same intent rejected.
+	if _, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "too many",
+		CoverageTargets: []CoverageTarget{
+			{AssetID: ep, Domain: "authentication"},
+			{AssetID: ep, Domain: "access_control"},
+			{AssetID: ep, Domain: "injection"},
+			{AssetID: ep, Domain: "xss"},
+		},
+	}); !errors.Is(err, ErrCoverageClaimInvalid) {
+		t.Fatalf("expected cap rejection, got %v", err)
+	}
+	if _, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "dup pair",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "xss"}, {AssetID: ep, Domain: "xss"}},
+	}); !errors.Is(err, ErrCoverageClaimInvalid) {
+		t.Fatalf("expected duplicate pair rejection, got %v", err)
+	}
+
+	// Concurrent race: 8 goroutines attempt to reserve the exact same (ep, xss) pair -> strictly 1 winner!
+	const racers = 8
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	var conflicts atomic.Int32
+	var winnerIntent atomic.Int64
+	start := make(chan struct{})
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			id, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+				TaskID: task.ID, ExplorationID: task.ExplorationID,
+				Summary:         fmt.Sprintf("racer %d", idx),
+				CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "xss"}},
+			})
+			if err == nil {
+				wins.Add(1)
+				winnerIntent.Store(id)
+			} else if errors.Is(err, ErrCoverageReservationConflict) {
+				conflicts.Add(1)
+			} else {
+				t.Errorf("unexpected racer error: %v", err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if wins.Load() != 1 || conflicts.Load() != racers-1 {
+		t.Fatalf("race result wins=%d conflicts=%d, want 1 and %d", wins.Load(), conflicts.Load(), racers-1)
+	}
+
+	// Verify asset_ids union & exploration_anchors created even though AssetIDs was omitted!
+	winNode, err := es.GetNode(winnerIntent.Load())
+	if err != nil || winNode == nil {
+		t.Fatalf("winning intent missing: err=%v", err)
+	}
+	var anchorExists bool
+	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_anchors WHERE node_id=$1 AND asset_id=$2)`, winnerIntent.Load(), ep).Scan(&anchorExists); err != nil || !anchorExists {
+		t.Fatalf("coverage_targets asset should union into exploration_anchors: exists=%v err=%v", anchorExists, err)
+	}
+
+	// Verify open -> running -> paused keeps reservation; blocked releases it; reopen re-acquires it!
+	for _, activeState := range []string{"running", "paused"} {
+		if err := es.SetIntentState(winnerIntent.Load(), activeState); err != nil {
+			t.Fatal(err)
+		}
+		var rcnt int
+		_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, winnerIntent.Load()).Scan(&rcnt)
+		if rcnt != 1 {
+			t.Fatalf("state %s should keep reservation, got %d", activeState, rcnt)
+		}
+	}
+	if err := es.SetIntentState(winnerIntent.Load(), "blocked"); err != nil {
+		t.Fatal(err)
+	}
+	var rcnt int
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, winnerIntent.Load()).Scan(&rcnt)
+	if rcnt != 0 {
+		t.Fatalf("terminal state blocked should release reservation, got %d", rcnt)
+	}
+
+	// Reopen re-acquires reservation when free.
+	reopened, err := es.ReopenIntent(winnerIntent.Load())
+	if err != nil || !reopened {
+		t.Fatalf("ReopenIntent failed: reopened=%v err=%v", reopened, err)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, winnerIntent.Load()).Scan(&rcnt)
+	if rcnt != 1 {
+		t.Fatalf("ReopenIntent should re-acquire reservation, got %d", rcnt)
+	}
+
+	// Soft-delete releases reservation; done/exhausted/stopped/cancel release too!
+	if _, err := es.SoftDeleteIntent(winnerIntent.Load(), "operator cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, winnerIntent.Load()).Scan(&rcnt)
+	if rcnt != 0 {
+		t.Fatalf("SoftDeleteIntent should release reservation, got %d", rcnt)
+	}
+
+	// Expired reservation allows a new intent to reserve cleanly.
+	expIntent, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "short ttl",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "xss"}},
+		ReservationTTL:  1 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = d.Exec(`UPDATE coverage_reservations SET expires_at = now() - interval '1 minute' WHERE intent_id=$1`, expIntent)
+	if _, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "takes over expired",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "xss"}},
+	}); err != nil {
+		t.Fatalf("expired reservation should not block new intent: %v", err)
+	}
+
+	// Test remaining terminal transitions: done, exhausted, stopped, and CancelIntent.
+	for _, termState := range []string{"done", "exhausted", "stopped"} {
+		iid, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "term " + termState,
+			CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "ssrf"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := es.SetIntentState(iid, termState); err != nil {
+			t.Fatal(err)
+		}
+		_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, iid).Scan(&rcnt)
+		if rcnt != 0 {
+			t.Fatalf("state %s should release reservation, got %d", termState, rcnt)
+		}
+	}
+	cancelID, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "cancel me",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "ssrf"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.CancelIntent(cancelID); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, cancelID).Scan(&rcnt)
+	if rcnt != 0 {
+		t.Fatalf("CancelIntent should cascade delete reservation, got %d", rcnt)
+	}
+}

@@ -26,6 +26,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { DomainCoveragePanel } from "./domain-coverage-panel";
 import { api } from "@/lib/api";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -720,17 +721,28 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   );
 }
 
-export function CoverageGraphTab({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
+export function CoverageGraphTab({
+  taskId,
+  coverageEnabled = true,
+  domainCoverageEnabled = false,
+}: {
+  taskId: string;
+  coverageEnabled?: boolean;
+  domainCoverageEnabled?: boolean;
+}) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
 
   return (
-    <Card>
-      <CardContent className="p-0">
-        <div className="h-[72vh] w-full overflow-hidden rounded-xl">
-          <GraphInner taskId={taskId} coverageEnabled={coverageEnabled} />
-        </div>
-      </CardContent>
-    </Card>
+    <div className="flex flex-col">
+      {coverageEnabled && domainCoverageEnabled && <DomainCoveragePanel taskId={taskId} />}
+      <Card>
+        <CardContent className="p-0">
+          <div className="h-[72vh] w-full overflow-hidden rounded-xl">
+            <GraphInner taskId={taskId} coverageEnabled={coverageEnabled} />
+          </div>
+        </CardContent>
+      </Card>
+    </div>
   );
 }

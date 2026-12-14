@@ -305,6 +305,9 @@ func apiKeyRouteScopes(method, path string) []string {
 	if len(parts) == 2 && parts[1] == "coverage" {
 		return []string{scopeMCPRead}
 	}
+	if len(parts) == 3 && parts[1] == "coverage" && (parts[2] == "gaps" || parts[2] == "claims") {
+		return []string{scopeMCPRead}
+	}
 	if len(parts) == 1 || (len(parts) == 2 && (parts[1] == "status" || parts[1] == "report" || parts[1] == "findings")) {
 		return []string{scopeTasksRead, scopeMCPRead}
 	}

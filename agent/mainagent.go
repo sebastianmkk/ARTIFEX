@@ -103,7 +103,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		tsx.SetAssetStore(as, as.Companies())
 	}
 	tsx.SetTaskID(taskID)
-	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
+	covEnabled := as == nil || as.CoverageEnabled(taskID)
+	domCovEnabled := covEnabled && as != nil && as.DomainCoverageEnabled(taskID)
+	tsx.SetCoverageEnabled(covEnabled)
+	tsx.SetDomainCoverageEnabled(domCovEnabled)
+	tsx.SetRole(db.CoverageSourceHuman)
 	tsx.SetNotify(notify)         // Debounced general wake for writes without a dedicated callback.
 	tsx.SetResumeTask(resume)     // set_goals revives completed/paused tasks to running.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals records a planner trigger for newly added human objectives.
@@ -112,7 +116,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// Domain tools plus Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash defaults.
 	// When coverage is disabled, omit add_task_scope/list_untested_assets from the prompt.
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), DomainCoverageEnabled: domCovEnabled})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// Create this task's working directory: <workDir>/tasks/<taskID>.

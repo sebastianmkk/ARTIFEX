@@ -1,0 +1,299 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/sebastianmkk/artifex/agent"
+	"github.com/sebastianmkk/artifex/db"
+	"github.com/sebastianmkk/artifex/locale"
+)
+
+// seedDomainCoverageTools upgrades already-seeded databases once with the domain-coverage
+// schema fields on record_fact, add_intent, and spawn_task while preserving custom prompts,
+// descriptions, agent bindings, and enabled flags.
+func (s *Server) seedDomainCoverageTools() {
+	const flag = "domain_coverage_tools_v1"
+	if value, _, _ := s.m.pg.GetSetting(flag); value == "true" {
+		return
+	}
+
+	// Ensure list_coverage_gaps exists in databases seeded before this feature.
+	for _, seed := range agent.BuiltinToolSeeds() {
+		if seed.Key != "list_coverage_gaps" {
+			continue
+		}
+		schema, _ := json.Marshal(seed.Schema)
+		agents, _ := json.Marshal(seed.Agents)
+		if err := s.m.pg.SeedTool(seed.Key, seed.Desc, schema, agents); err != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] seed list_coverage_gaps: %v"), err)
+			return
+		}
+	}
+
+	// Merge coverage properties into record_fact and add_intent without overwriting edits.
+	factCov := agent.FactCoverageSchema(locale.En)
+	intentCov := agent.IntentCoverageSchema(locale.En)
+	for _, spec := range []struct {
+		key       string
+		arrayProp string
+		covSchema map[string]any
+	}{
+		{key: "record_fact", arrayProp: "facts", covSchema: factCov},
+		{key: "add_intent", arrayProp: "intents", covSchema: intentCov},
+	} {
+		row, err := s.m.pg.GetTool(spec.key)
+		if err != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] load %s: %v"), spec.key, err)
+			return
+		}
+		if row == nil || !row.System {
+			continue
+		}
+		var schema map[string]any
+		if err := json.Unmarshal(row.Schema, &schema); err != nil || schema == nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] invalid schema for %s: %v"), spec.key, err)
+			return
+		}
+		props := objectProperty(schema, "properties")
+		changed := false
+		if _, exists := props["coverage"]; !exists {
+			props["coverage"] = spec.covSchema
+			changed = true
+		}
+		if arr, ok := props[spec.arrayProp].(map[string]any); ok {
+			items := objectProperty(arr, "items")
+			if _, ok := items["type"]; !ok {
+				items["type"] = "object"
+			}
+			itemProps := objectProperty(items, "properties")
+			if _, exists := itemProps["coverage"]; !exists {
+				itemProps["coverage"] = spec.covSchema
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		raw, _ := json.Marshal(schema)
+		res, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, spec.key, string(raw), string(row.Schema))
+		if err != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] upgrade %s: %v"), spec.key, err)
+			return
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return
+		}
+	}
+
+	// Merge optional coverage_enabled and domain_coverage_enabled parameters into spawn_task.
+	if row, err := s.m.pg.GetTool("spawn_task"); err == nil && row != nil && row.System {
+		var schema map[string]any
+		if json.Unmarshal(row.Schema, &schema) == nil && schema != nil {
+			props := objectProperty(schema, "properties")
+			changed := false
+			if _, exists := props["coverage_enabled"]; !exists {
+				props["coverage_enabled"] = map[string]any{
+					"type":        "boolean",
+					"description": "Optional: enable asset coverage tracking (default true).",
+				}
+				changed = true
+			}
+			if _, exists := props["domain_coverage_enabled"]; !exists {
+				props["domain_coverage_enabled"] = map[string]any{
+					"type":        "boolean",
+					"description": "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.",
+				}
+				changed = true
+			}
+			if changed {
+				raw, _ := json.Marshal(schema)
+				_, _ = s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key='spawn_task' AND system AND schema=$3::jsonb`, string(raw), string(row.Schema))
+			}
+		}
+	}
+
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+func parseCoveragePagination(r *http.Request) (int, int, error) {
+	page := 1
+	pageSize := db.DefaultAPICoveragePageSize
+	if raw := strings.TrimSpace(r.URL.Query().Get("page")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 || v > db.MaxAPICoveragePage {
+			return 0, 0, locale.Errorf("%w: page must be between 1 and %d", db.ErrCoverageInvalidFilter, db.MaxAPICoveragePage)
+		}
+		page = v
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("page_size")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return 0, 0, locale.Errorf("%w: page_size must be a positive integer", db.ErrCoverageInvalidFilter)
+		}
+		if v > db.MaxAPICoveragePageSize {
+			v = db.MaxAPICoveragePageSize
+		}
+		pageSize = v
+	}
+	return page, pageSize, nil
+}
+
+// taskCoverageGaps returns paginated/keyset domain coverage gaps for a task.
+func (s *Server) taskCoverageGaps(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, http.StatusServiceUnavailable, locale.Text(responseLanguage(w), "Asset store is unavailable"))
+		return
+	}
+	pageNum, pageSize, err := parseCoveragePagination(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	if domain != "" && !db.ValidCoverageDomain(domain) {
+		writeErr(w, http.StatusBadRequest, "invalid domain filter")
+		return
+	}
+	assetType := strings.TrimSpace(r.URL.Query().Get("type"))
+	if assetType != "" && !db.ValidCoverageAssetType(assetType) {
+		writeErr(w, http.StatusBadRequest, "invalid asset type filter")
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status != "" {
+		switch status {
+		case db.CoverageStatusUntested, db.CoverageStatusPartial, db.CoverageStatusBlocked, "retry_blocked", "all_open":
+		default:
+			writeErr(w, http.StatusBadRequest, "invalid status filter")
+			return
+		}
+	}
+	unreservedOnly := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("unreserved_only")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid unreserved_only filter")
+			return
+		}
+		unreservedOnly = v
+	}
+	cursor := strings.TrimSpace(r.URL.Query().Get("cursor"))
+
+	// Disabled mode returns immediately without evaluating any domain cross-product.
+	if !t.EffectiveDomainCoverage() {
+		writeJSON(w, http.StatusOK, &db.CoverageGapPage{
+			Enabled:  false,
+			Gaps:     []db.CoverageGap{},
+			Total:    0,
+			Page:     pageNum,
+			PageSize: pageSize,
+			HasMore:  false,
+		})
+		return
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	res, err := as.ListCoverageGapsUI(taskID, db.CoverageGapFilter{
+		Domain:         domain,
+		AssetType:      assetType,
+		Status:         status,
+		UnreservedOnly: unreservedOnly,
+		Page:           pageNum,
+		PageSize:       pageSize,
+		Cursor:         cursor,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrCoverageInvalidFilter) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// taskCoverageClaims returns the read-only claim list with evidence, provenance, and approval state.
+func (s *Server) taskCoverageClaims(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, http.StatusServiceUnavailable, locale.Text(responseLanguage(w), "Asset store is unavailable"))
+		return
+	}
+	pageNum, pageSize, err := parseCoveragePagination(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	if domain != "" && !db.ValidCoverageDomain(domain) {
+		writeErr(w, http.StatusBadRequest, "invalid domain filter")
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status != "" && !db.ValidCoverageStatus(status) {
+		writeErr(w, http.StatusBadRequest, "invalid status filter")
+		return
+	}
+	approvalState := strings.TrimSpace(r.URL.Query().Get("approval_state"))
+	if approvalState != "" && approvalState != db.CoverageApprovalApproved && approvalState != db.CoverageApprovalPending && approvalState != db.CoverageApprovalNotRequired {
+		writeErr(w, http.StatusBadRequest, "invalid approval_state filter")
+		return
+	}
+	var assetID int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("asset_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid asset_id filter")
+			return
+		}
+		assetID = v
+	}
+
+	if !t.EffectiveDomainCoverage() {
+		writeJSON(w, http.StatusOK, &db.CoverageClaimPage{
+			Enabled:  false,
+			Claims:   []db.CoverageClaimRecord{},
+			Total:    0,
+			Page:     pageNum,
+			PageSize: pageSize,
+			HasMore:  false,
+		})
+		return
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	res, err := as.ListCoverageClaims(taskID, db.CoverageClaimFilter{
+		Domain:        domain,
+		Status:        status,
+		ApprovalState: approvalState,
+		AssetID:       assetID,
+		Page:          pageNum,
+		PageSize:      pageSize,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrCoverageInvalidFilter) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

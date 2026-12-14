@@ -5,6 +5,7 @@
 - [LLM provider templates](llm-providers.md)
 - [Claude Code, Codex and Pi adapter](../adapters/agent/README.md)
 - [Traffic evidence](traffic-evidence.md)
+- [Domain-level coverage planning](domain-coverage.md)
 - [Side questions](../sidequestion/README.md)
 - [Side-question context budgets](../sidequestion/CONTEXT_BUDGET.md)
 - [Historical side-question validation](../sidequestion/VALIDATION.md)
