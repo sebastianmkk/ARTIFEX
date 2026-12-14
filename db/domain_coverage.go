@@ -21,6 +21,7 @@ const (
 	MaxAPICoveragePage            = 10000
 	MaxCoverageTargetsPerIntent   = 3
 	DefaultCoverageReservationTTL = 2 * time.Hour
+	MaxCoverageReservationTTL     = 6 * time.Hour
 )
 
 const (
@@ -50,12 +51,30 @@ const (
 
 var (
 	ErrDomainCoverageRequiresCoverage = locale.NewError("domain_coverage_enabled requires coverage_enabled")
+	ErrCoverageDomainDisabled         = locale.NewError("domain coverage is disabled")
 	ErrCoverageClaimInvalid           = locale.NewError("invalid coverage claim")
+	ErrCoverageClaimNotFound          = locale.NewError("coverage claim not found")
+	ErrCoverageClaimAlreadyApproved   = locale.NewError("coverage claim is already approved")
 	ErrCoverageClaimDowngrade         = locale.NewError("confirmed covered claim cannot be downgraded")
 	ErrCoverageReservationConflict    = locale.NewError("coverage target is already reserved by an active intent")
 	ErrCoverageScopeDenied            = locale.NewError("asset is outside declared task scope or blocked by interception rules")
 	ErrCoverageInvalidFilter          = locale.NewError("invalid coverage filter")
 )
+
+func EffectiveCoverageReservationTTL(workerTimeout, taskRemaining time.Duration) time.Duration {
+	effective := workerTimeout
+	if taskRemaining > 0 && (effective <= 0 || taskRemaining < effective) {
+		effective = taskRemaining
+	}
+	ttl := DefaultCoverageReservationTTL
+	if effective > ttl {
+		ttl = effective + 15*time.Minute
+		if ttl > MaxCoverageReservationTTL {
+			ttl = MaxCoverageReservationTTL
+		}
+	}
+	return ttl
+}
 
 type CoverageDomainMeta struct {
 	Key       string `json:"key"`
@@ -335,21 +354,23 @@ type CoverageTarget struct {
 }
 
 type CoverageGap struct {
-	AssetID               int64      `json:"asset_id"`
-	Type                  string     `json:"type"`
-	Label                 string     `json:"label"`
-	Domain                string     `json:"domain"`
-	Status                string     `json:"status"`
-	Priority              int        `json:"-"`
-	InFlight              bool       `json:"in_flight,omitempty"`
-	Reserved              bool       `json:"reserved,omitempty"`
-	ReservedIntentID      *int64     `json:"reserved_intent_id,omitempty"`
-	ReservedIntentSummary string     `json:"reserved_intent_summary,omitempty"`
-	ReservedIntentState   string     `json:"reserved_intent_state,omitempty"`
-	BlockedUntil          *time.Time `json:"blocked_until,omitempty"`
-	RetryAfter            *time.Time `json:"retry_after,omitempty"`
-	Reason                string     `json:"reason,omitempty"`
-	PendingNAApproval     bool       `json:"pending_na_approval,omitempty"`
+	AssetID                 int64      `json:"asset_id"`
+	Type                    string     `json:"type"`
+	Label                   string     `json:"label"`
+	Domain                  string     `json:"domain"`
+	Status                  string     `json:"status"`
+	Priority                int        `json:"-"`
+	InFlight                bool       `json:"in_flight,omitempty"`
+	Reserved                bool       `json:"reserved,omitempty"`
+	ReservedIntentID        *int64     `json:"reserved_intent_id,omitempty"`
+	ReservedIntentSummary   string     `json:"reserved_intent_summary,omitempty"`
+	ReservedIntentState     string     `json:"reserved_intent_state,omitempty"`
+	BlockedUntil            *time.Time `json:"blocked_until,omitempty"`
+	RetryAfter              *time.Time `json:"retry_after,omitempty"`
+	Reason                  string     `json:"reason,omitempty"`
+	PendingNAApproval       bool       `json:"pending_na_approval,omitempty"`
+	PendingNAClaimID        *int64     `json:"pending_na_claim_id,omitempty"`
+	PendingNAEvidenceNodeID *int64     `json:"pending_na_evidence_node_id,omitempty"`
 }
 
 type CoverageGapFilter struct {
@@ -1194,6 +1215,8 @@ matched AS (
            'untested'
          ) AS effective_status,
          (lc.status = 'not_applicable' AND (lc.approved_by IS NULL OR lc.approved_at IS NULL)) AS pending_na,
+         CASE WHEN lc.status = 'not_applicable' AND (lc.approved_by IS NULL OR lc.approved_at IS NULL) THEN lc.id ELSE NULL END AS pending_na_claim_id,
+         CASE WHEN lc.status = 'not_applicable' AND (lc.approved_by IS NULL OR lc.approved_at IS NULL) THEN lc.evidence_node_id ELSE NULL END AS pending_na_evidence_node_id,
          COALESCE(lc.reason, '') AS reason,
          lc.blocked_until,
          res.intent_id,
@@ -1225,7 +1248,8 @@ matched AS (
   LIMIT $5
 )
 SELECT cs.asset_count, cs.max_asset_id,
-       m.id, m.type, m.label, m.key, m.effective_status, m.pending_na, m.reason,
+       m.id, m.type, m.label, m.key, m.effective_status, m.pending_na,
+       m.pending_na_claim_id, m.pending_na_evidence_node_id, m.reason,
        m.blocked_until, m.intent_id, m.intent_summary, m.intent_state
 FROM chunk_stats cs
 LEFT JOIN matched m ON true
@@ -1239,22 +1263,24 @@ ORDER BY m.id ASC NULLS LAST, m.key ASC NULLS LAST`
 			var chunkMaxID int64
 			for rows.Next() {
 				var (
-					assetID       sql.NullInt64
-					assetType     sql.NullString
-					assetLabel    sql.NullString
-					domKey        sql.NullString
-					effStatus     sql.NullString
-					pendingNA     sql.NullBool
-					reason        sql.NullString
-					blockedUntil  sql.NullTime
-					intentID      sql.NullInt64
-					intentSummary sql.NullString
-					intentState   sql.NullString
+					assetID          sql.NullInt64
+					assetType        sql.NullString
+					assetLabel       sql.NullString
+					domKey           sql.NullString
+					effStatus        sql.NullString
+					pendingNA        sql.NullBool
+					pendingNAClaimID sql.NullInt64
+					pendingNAEvID    sql.NullInt64
+					reason           sql.NullString
+					blockedUntil     sql.NullTime
+					intentID         sql.NullInt64
+					intentSummary    sql.NullString
+					intentState      sql.NullString
 				)
 				if err := rows.Scan(
 					&chunkCount, &chunkMaxID,
 					&assetID, &assetType, &assetLabel, &domKey,
-					&effStatus, &pendingNA, &reason, &blockedUntil,
+					&effStatus, &pendingNA, &pendingNAClaimID, &pendingNAEvID, &reason, &blockedUntil,
 					&intentID, &intentSummary, &intentState,
 				); err != nil {
 					rows.Close()
@@ -1274,6 +1300,14 @@ ORDER BY m.id ASC NULLS LAST, m.key ASC NULLS LAST`
 					Reason:                reason.String,
 					ReservedIntentSummary: intentSummary.String,
 					ReservedIntentState:   intentState.String,
+				}
+				if pendingNAClaimID.Valid {
+					id := pendingNAClaimID.Int64
+					g.PendingNAClaimID = &id
+				}
+				if pendingNAEvID.Valid {
+					id := pendingNAEvID.Int64
+					g.PendingNAEvidenceNodeID = &id
 				}
 				if blockedUntil.Valid {
 					bt := blockedUntil.Time

@@ -1790,8 +1790,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       reason: "no_applicable_pairs",
     };
   }
-  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims") {
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims" && seg.length === 4) {
     return { enabled: false, claims: [], total: 0, page: 1, page_size: 20, has_more: false };
+  }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims" && seg[5] === "approve" && m === "POST") {
+    return {
+      id: Number(seg[4] ?? 0),
+      task_id: Number(seg[1] ?? 0),
+      inherited: false,
+      asset_id: 0,
+      asset_type: "endpoint",
+      asset_label: "",
+      domain: "business_logic",
+      status: "not_applicable",
+      reason: String(b.reason ?? "approved"),
+      approval_state: "approved",
+      approved_by: "ARTIFEX",
+      approved_at: new Date().toISOString(),
+      attempt_count: 1,
+      source: "worker",
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
   }
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));

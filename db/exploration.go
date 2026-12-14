@@ -280,6 +280,11 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 	if err != nil {
 		return err
 	}
+	if kind == KindIntent && isActiveIntentState(state) {
+		if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+			return err
+		}
+	}
 	if kind == KindFinding {
 		var findingID int64
 		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, id).Scan(&findingID); err == nil && findingID > 0 {
@@ -427,10 +432,29 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' RETURNING id`, s.e
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	_, err := s.db.Exec(`UPDATE exploration_nodes
+	if !isActiveIntentState(state) {
+		_, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
-	return err
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CompareAndSetIntentState transitions one local intent only when its current
@@ -438,14 +462,41 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 // worker settlement, so a stale API read cannot overwrite a concurrent finish.
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
-	res, err := s.db.Exec(`UPDATE exploration_nodes
+	if !isActiveIntentState(state) {
+		res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n == 1, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	if err != nil || n != 1 {
+		return false, err
+	}
+	renewed, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL)
+	if err != nil {
+		return false, err
+	}
+	if renewed == 0 && expected == "paused" {
+		if err := ReacquireIntentReservationsTx(tx, s.expID, id, false); err != nil {
+			return false, err
+		}
+	}
+	return true, tx.Commit()
 }
 
 // IntentCleanup summarizes the blackboard records removed when a user cancels
@@ -1247,13 +1298,24 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // Stats returns node counts grouped by kind (for dashboard).

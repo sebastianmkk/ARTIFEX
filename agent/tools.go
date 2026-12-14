@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"time"
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -73,6 +74,7 @@ type ToolSet struct {
 	role                       string
 	coverageIntentsCreated     int
 	maxCoverageIntentsPerRound int
+	reservationTTL             time.Duration
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -203,9 +205,12 @@ func (t *ToolSet) SetRole(role string) { t.role = role }
 
 func (t *ToolSet) SetMaxCoverageIntentsPerRound(limit int) { t.maxCoverageIntentsPerRound = limit }
 
+func (t *ToolSet) SetReservationTTL(ttl time.Duration) { t.reservationTTL = ttl }
+
 var coverageOnlyTools = map[string]bool{
-	"list_untested_assets": true,
-	"list_coverage_gaps":   true,
+	"list_untested_assets":   true,
+	"list_coverage_gaps":     true,
+	"approve_coverage_claim": true,
 }
 
 // DropCoverageTools removes coverage tools that are disabled for this task.
@@ -219,7 +224,7 @@ func (t *ToolSet) DropCoverageTools(tools []actool.CoreTool) []actool.CoreTool {
 		if t.coverageDisabled && coverageOnlyTools[name] {
 			continue
 		}
-		if !t.DomainCoverageEnabled() && name == "list_coverage_gaps" {
+		if !t.DomainCoverageEnabled() && (name == "list_coverage_gaps" || name == "approve_coverage_claim") {
 			continue
 		}
 		out = append(out, tool)
@@ -571,7 +576,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 							topGaps = gapPage.Gaps
 							reason = gapPage.Reason
 						}
-						m["domains"] = map[string]any{
+						domMap := map[string]any{
 							"applicable":             domCov.Applicable,
 							"covered":                domCov.Covered,
 							"partial":                domCov.Partial,
@@ -586,6 +591,37 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 							"by_domain":              domCov.ByDomain,
 							"top_gaps":               topGaps,
 						}
+						if domCov.PendingNotApplicable > 0 {
+							if pPage, perr := t.as.ListCoverageClaims(t.taskID, db.CoverageClaimFilter{
+								Status:        db.CoverageStatusNotApplicable,
+								ApprovalState: db.CoverageApprovalPending,
+								Page:          1,
+								PageSize:      db.DefaultPlannerCoverageGaps,
+							}); perr == nil && pPage != nil && len(pPage.Claims) > 0 {
+								pendingList := make([]map[string]any, 0, len(pPage.Claims))
+								for _, cl := range pPage.Claims {
+									item := map[string]any{
+										"claim_id":    cl.ID,
+										"asset_id":    cl.AssetID,
+										"asset_label": cl.AssetLabel,
+										"domain":      cl.Domain,
+										"reason":      cl.Reason,
+									}
+									if cl.EvidenceNodeID != nil {
+										item["evidence_node_id"] = *cl.EvidenceNodeID
+									}
+									if cl.EvidenceSummary != "" {
+										item["evidence_summary"] = cl.EvidenceSummary
+									}
+									if cl.IntentID != nil {
+										item["intent_id"] = *cl.IntentID
+									}
+									pendingList = append(pendingList, item)
+								}
+								domMap["pending_na_claims"] = pendingList
+							}
+						}
+						m["domains"] = domMap
 					}
 				}
 			}
@@ -1115,6 +1151,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			AssetIDs:        anchors,
 			ParentIDs:       parents,
 			CoverageTargets: targets,
+			ReservationTTL:  t.reservationTTL,
 		})
 		if err != nil {
 			return 0, err
@@ -2247,6 +2284,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets supports type-filtered, paginated inspection to decide on further testing.
 		t.listUntestedAssets(),
 		t.listCoverageGaps(),
+		t.approveCoverageClaim(),
 	}
 	// Foothold registry lets the planner choose an existing exit node instead of
 	// building new infrastructure; write tools stay gated by the setting.

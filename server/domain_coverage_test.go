@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/sebastianmkk/artifex/agent"
@@ -42,10 +45,10 @@ func TestDomainCoverageToolSchemaMigrationPreservesCustomizations(t *testing.T) 
 	if _, err := pg.Exec(`UPDATE tools SET description='CUSTOM INTENT TOOL DESC', schema=$1::jsonb, agents='["planner"]'::jsonb WHERE key='add_intent'`, legacyIntentSchema); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.Exec(`DELETE FROM tools WHERE key='list_coverage_gaps'`); err != nil {
+	if _, err := pg.Exec(`DELETE FROM tools WHERE key IN ('list_coverage_gaps','approve_coverage_claim')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.Exec(`DELETE FROM settings WHERE key='domain_coverage_tools_v1'`); err != nil {
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key IN ('domain_coverage_tools_v1','domain_coverage_tools_v2')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,13 +95,30 @@ func TestDomainCoverageToolSchemaMigrationPreservesCustomizations(t *testing.T) 
 		t.Fatal("add_intent missing migrated coverage property")
 	}
 
-	// list_coverage_gaps must now be seeded and bound to planner/mainagent.
+	// list_coverage_gaps and approve_coverage_claim must now be seeded and bound to planner/mainagent (never worker).
 	gapTool, _ := pg.GetTool("list_coverage_gaps")
 	if gapTool == nil || !gapTool.Enabled || !contains(gapTool.Agents, "planner") {
 		t.Fatalf("list_coverage_gaps not properly seeded: %+v", gapTool)
 	}
+	apprTool, _ := pg.GetTool("approve_coverage_claim")
+	if apprTool == nil || !apprTool.Enabled || !contains(apprTool.Agents, "planner") || !contains(apprTool.Agents, "mainagent") || contains(apprTool.Agents, "worker") {
+		t.Fatalf("approve_coverage_claim not properly seeded: %+v", apprTool)
+	}
 
-	// Runtime ToolResolve + AugmentTools with DomainCoverageEnabled=false strips coverage & list_coverage_gaps.
+	// Simulate an already-v1-upgraded DB getting v2 upgrade for approve_coverage_claim.
+	if _, err := pg.Exec(`DELETE FROM tools WHERE key='approve_coverage_claim'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='domain_coverage_tools_v2'`); err != nil {
+		t.Fatal(err)
+	}
+	s.seedDomainCoverageTools()
+	apprToolV2, _ := pg.GetTool("approve_coverage_claim")
+	if apprToolV2 == nil || !contains(apprToolV2.Agents, "planner") {
+		t.Fatalf("v2 migration failed to seed approve_coverage_claim on v1 DB: %+v", apprToolV2)
+	}
+
+	// Runtime ToolResolve + AugmentTools with DomainCoverageEnabled=false strips coverage, list_coverage_gaps, and approve_coverage_claim.
 	ts := agent.NewToolSet(nil, "planner")
 	base := []actool.CoreTool{ts.AddHintTool(), ts.GraphOverviewTool()}
 	_ = base
@@ -106,8 +126,8 @@ func TestDomainCoverageToolSchemaMigrationPreservesCustomizations(t *testing.T) 
 	offTools, _, cleanup := agent.AugmentTools(offCtx, "planner", ts.PlannerTools())
 	defer cleanup()
 	for _, tl := range offTools {
-		if tl.Name() == "list_coverage_gaps" {
-			t.Fatal("flag-off planner must not receive list_coverage_gaps")
+		if tl.Name() == "list_coverage_gaps" || tl.Name() == "approve_coverage_claim" {
+			t.Fatalf("flag-off planner must not receive %s", tl.Name())
 		}
 		if tl.Name() == "add_intent" {
 			if _, ok := tl.InputSchema()["properties"].(map[string]any)["coverage"]; ok {
@@ -392,4 +412,428 @@ func createTestAPIKey(t *testing.T, h http.Handler, adminJWT, name string, scope
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &out)
 	return out.Key
+}
+
+func TestDomainCoverageApproveClaimAPIAuthAndValidation(t *testing.T) {
+	s := keyTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.ctx = ctx
+	h := s.Handler()
+	jwtToken := mintTestAdminJWT(t, s.jwtKey)
+
+	rec := keyRequest(t, h, "POST", "/api/tasks", jwtToken, `{"name":"approve-api","description":"d","goal":"g","coverage_enabled":true,"domain_coverage_enabled":true}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create task got %d: %s", rec.Code, rec.Body.String())
+	}
+	var taskDTO TaskDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &taskDTO)
+	taskObj, _ := s.m.Task(taskDTO.ID)
+	tid, _ := strconv.ParseInt(taskDTO.ID, 10, 64)
+
+	as := s.m.Assets()
+	suffix := fmt.Sprintf("appr-api-%d.test", time.Now().UnixNano())
+	if _, err := as.AddAgentScope(tid, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	var epID, blockedEpID int64
+	if err := s.m.pg.QueryRow(`INSERT INTO assets(type, domain, root_domain, url, method) VALUES ('endpoint', $1, $1, $2, 'GET') RETURNING id`,
+		suffix, "https://"+suffix+"/health").Scan(&epID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.QueryRow(`INSERT INTO assets(type, domain, root_domain, url, method) VALUES ('endpoint', $1, $2, $3, 'GET') RETURNING id`,
+		"deny."+suffix, suffix, "https://deny."+suffix+"/health").Scan(&blockedEpID); err != nil {
+		t.Fatal(err)
+	}
+
+	intentID, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "check health endpoint",
+		CoverageTargets: []db.CoverageTarget{
+			{AssetID: epID, Domain: "business_logic"},
+			{AssetID: epID, Domain: "file_deserialization"},
+			{AssetID: epID, Domain: "authentication"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	factID, err := taskObj.Store.RecordFactWithCoverage(db.RecordFactWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, IntentID: intentID, OwnerNodeID: intentID,
+		Role: db.CoverageSourceWorker, Worker: "work#1",
+		Summary: "health returns static ok", Evidence: "GET /health -> 200 {\"ok\":true}", Confidence: "observed",
+		AssetIDs: []int64{epID},
+		Claims: []db.FactCoverageClaimInput{
+			{AssetID: epID, Domain: "business_logic", Status: db.CoverageStatusNotApplicable, Reason: "stateless liveness check"},
+			{AssetID: epID, Domain: "file_deserialization", Status: db.CoverageStatusNotApplicable, Reason: "no file or body parser"},
+			{AssetID: epID, Domain: "authentication", Status: db.CoverageStatusCovered, Outcome: db.CoverageOutcomeNoIssue, Method: "GET /health unauthenticated probe"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := taskObj.Store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	var blClaimID, fileClaimID, authClaimID int64
+	_ = s.m.pg.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='business_logic'`, tid, epID).Scan(&blClaimID)
+	_ = s.m.pg.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='file_deserialization'`, tid, epID).Scan(&fileClaimID)
+	_ = s.m.pg.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='authentication'`, tid, epID).Scan(&authClaimID)
+
+	// Blocked asset pending N/A claim (later blocked by task intercept rule).
+	denyFact, _ := taskObj.Store.AddNode(db.KindFact, map[string]any{"summary": "deny", "evidence": "GET /health -> 200", "confidence": "observed"}, 5, "confirmed", "work#1", []int64{blockedEpID})
+	denyClaimID, err := as.UpsertCoverageClaim(db.CoverageClaimInput{
+		TaskID: tid, AssetID: blockedEpID, Domain: "business_logic", Status: db.CoverageStatusNotApplicable,
+		EvidenceNodeID: &denyFact, Reason: "static check", Source: db.CoverageSourceWorker, CreatedBy: "work#1", EvidenceText: "GET /health -> 200",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note) VALUES ($1, true, 'block', 'exact_domain', $2, 'deny')`, tid, "deny."+suffix); err != nil {
+		t.Fatal(err)
+	}
+
+	approvePath := fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, blClaimID)
+
+	// Unauthenticated request -> 401.
+	if r := keyRequest(t, h, "POST", approvePath, "", `{}`); r.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated approve expected 401, got %d", r.Code)
+	}
+
+	// API key scopes: tasks:read, tasks:write, mcp:read-only -> 403; mcp:write -> 200.
+	tasksReadKey := createTestAPIKey(t, h, jwtToken, "tr-appr", []string{scopeTasksRead})
+	tasksWriteKey := createTestAPIKey(t, h, jwtToken, "tw-appr", []string{scopeTasksWrite})
+	mcpReadOnlyKey := createTestAPIKey(t, h, jwtToken, "mr-appr", []string{scopeMCPRead})
+	mcpWriteKey := createTestAPIKey(t, h, jwtToken, "mw-appr", []string{scopeMCPRead, scopeMCPWrite})
+	for name, key := range map[string]string{"tasks:read": tasksReadKey, "tasks:write": tasksWriteKey, "mcp:read": mcpReadOnlyKey} {
+		if r := keyRequest(t, h, "POST", approvePath, key, `{}`); r.Code != http.StatusForbidden {
+			t.Fatalf("%s key expected 403 on approve, got %d: %s", name, r.Code, r.Body.String())
+		}
+	}
+
+	// Spoofed/unknown fields and weak reason -> 400.
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{"approved_by":"spoofed"}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field approved_by expected 400, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{"reason":"ok"}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("weak approval reason expected 400, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Disabled flag -> 409 Conflict; re-enable restores approval.
+	if r := keyRequest(t, h, "PATCH", "/api/tasks/"+taskDTO.ID, jwtToken, `{"domain_coverage_enabled":false}`); r.Code != http.StatusOK {
+		t.Fatalf("disable flag failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{}`); r.Code != http.StatusConflict {
+		t.Fatalf("disabled flag expected 409, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "PATCH", "/api/tasks/"+taskDTO.ID, jwtToken, `{"domain_coverage_enabled":true}`); r.Code != http.StatusOK {
+		t.Fatalf("re-enable flag failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Non-N/A claim -> 400; missing claim -> 404; intercepted asset -> 403.
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, authClaimID), jwtToken, `{}`); r.Code != http.StatusBadRequest {
+		t.Fatalf("covered claim approval expected 400, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/99999999/approve", taskDTO.ID), jwtToken, `{}`); r.Code != http.StatusNotFound {
+		t.Fatalf("missing claim expected 404, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, denyClaimID), jwtToken, `{}`); r.Code != http.StatusForbidden {
+		t.Fatalf("intercepted asset approval expected 403, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// Admin JWT approval succeeds, preserves proposal evidence & history, and reduces denominator.
+	okRec := keyRequest(t, h, "POST", approvePath, jwtToken, `{"reason":"Verified static JSON liveness response"}`)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("admin JWT approve expected 200, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+	var approved db.CoverageClaimRecord
+	if err := json.Unmarshal(okRec.Body.Bytes(), &approved); err != nil {
+		t.Fatal(err)
+	}
+	if approved.Status != db.CoverageStatusNotApplicable || approved.ApprovalState != db.CoverageApprovalApproved ||
+		approved.ApprovedBy != "ARTIFEX" || approved.ApprovedAt == nil ||
+		approved.EvidenceNodeID == nil || *approved.EvidenceNodeID != factID || len(approved.EvidenceHistory) != 1 {
+		t.Fatalf("unexpected approved record: %+v", approved)
+	}
+
+	// Second approval on already-approved claim -> 409 Conflict.
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{}`); r.Code != http.StatusConflict {
+		t.Fatalf("duplicate approval expected 409, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// mcp:write API key approves second pending N/A claim and records key principal.
+	mcpApprovePath := fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, fileClaimID)
+	mcpRec := keyRequest(t, h, "POST", mcpApprovePath, mcpWriteKey, `{"reason":"Confirmed no file upload or body parsing"}`)
+	if mcpRec.Code != http.StatusOK {
+		t.Fatalf("mcp:write approve expected 200, got %d: %s", mcpRec.Code, mcpRec.Body.String())
+	}
+	var mcpApproved db.CoverageClaimRecord
+	_ = json.Unmarshal(mcpRec.Body.Bytes(), &mcpApproved)
+	if !strings.HasPrefix(mcpApproved.ApprovedBy, "ARTIFEX (api_key:") || mcpApproved.ApprovalState != db.CoverageApprovalApproved {
+		t.Fatalf("unexpected mcp:write approver: %+v", mcpApproved)
+	}
+
+	// Verify /coverage reflects reduced denominator and /coverage/gaps no longer surfaces approved N/A pairs.
+	covRec := keyRequest(t, h, "GET", "/api/tasks/"+taskDTO.ID+"/coverage", jwtToken, "")
+	var covResp db.Coverage
+	_ = json.Unmarshal(covRec.Body.Bytes(), &covResp)
+	if covResp.DomainCoverage == nil || covResp.DomainCoverage.NotApplicable != 2 {
+		t.Fatalf("expected not_applicable=2 after two approvals, got %+v", covResp.DomainCoverage)
+	}
+	gapsRec := keyRequest(t, h, "GET", "/api/tasks/"+taskDTO.ID+"/coverage/gaps?domain=business_logic", jwtToken, "")
+	var gapPage db.CoverageGapPage
+	_ = json.Unmarshal(gapsRec.Body.Bytes(), &gapPage)
+	for _, g := range gapPage.Gaps {
+		if g.AssetID == epID && g.Domain == "business_logic" {
+			t.Fatalf("approved N/A pair still appeared in /coverage/gaps: %+v", g)
+		}
+	}
+}
+
+type blockingCoverageProvider struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingCoverageProvider) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(y func(llm.StreamEvent, error) bool) {
+		select {
+		case p.started <- struct{}{}:
+		default:
+		}
+		if !y(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+			return
+		}
+		if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "working on long intent"}, nil) {
+			return
+		}
+		select {
+		case <-p.release:
+			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		case <-ctx.Done():
+			y(llm.StreamEvent{}, ctx.Err())
+		}
+	}
+}
+
+func (p *blockingCoverageProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	select {
+	case p.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-p.release:
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("done")}}, "end_turn", llm.Usage{}, nil
+	case <-ctx.Done():
+		return llm.Message{}, "", llm.Usage{}, ctx.Err()
+	}
+}
+
+func TestDomainCoverageEngineLongRunningReservationRenewalAndConcurrentStop(t *testing.T) {
+	s := keyTestServer(t)
+	setupCtx, setupCancel := context.WithCancel(context.Background())
+	setupCancel()
+	s.ctx = setupCtx
+	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		runCancel()
+		s.engine.StopAll()
+	})
+	s.engine.reservationTTL = 160 * time.Millisecond
+	s.engine.reservationRenewInterval = 40 * time.Millisecond
+
+	h := s.Handler()
+	jwtToken := mintTestAdminJWT(t, s.jwtKey)
+	rec := keyRequest(t, h, "POST", "/api/tasks", jwtToken, `{"name":"long-worker-lease","description":"d","goal":"g","coverage_enabled":true,"domain_coverage_enabled":true}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create task got %d: %s", rec.Code, rec.Body.String())
+	}
+	var dto TaskDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &dto)
+	taskObj, _ := s.m.Task(dto.ID)
+	tid, _ := strconv.ParseInt(dto.ID, 10, 64)
+
+	as := s.m.Assets()
+	suffix := fmt.Sprintf("lease-%d.test", time.Now().UnixNano())
+	if _, err := as.AddAgentScope(tid, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	var epID int64
+	if err := s.m.pg.QueryRow(`INSERT INTO assets(type, domain, root_domain, url, method) VALUES ('endpoint', $1, $1, $2, 'POST') RETURNING id`,
+		suffix, "https://"+suffix+"/slow").Scan(&epID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create active intent A and unworked stale intent B, both with short 160ms initial TTL.
+	activeIntentID, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "unlimited long-running worker",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "xss"}},
+		ReservationTTL:  160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleIntentID, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "stale unworked intent",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "injection"}},
+		ReservationTTL:  160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initialExpiresAt time.Time
+	if err := s.m.pg.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&initialExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Claim activeIntent (verifying ClaimIntent renews to default 2h TTL), then pin a short 160ms lease
+	// right before runIntent so the test genuinely exercises periodic worker heartbeat renewal past TTL!
+	if ok, err := taskObj.Store.ClaimIntent(activeIntentID, "work#1"); err != nil || !ok {
+		t.Fatalf("ClaimIntent failed: ok=%v err=%v", ok, err)
+	}
+	var claimedExpiresAt time.Time
+	if err := s.m.pg.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&claimedExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	if time.Until(claimedExpiresAt) < time.Hour+50*time.Minute {
+		t.Fatalf("ClaimIntent did not renew reservation to default TTL: remaining=%v", time.Until(claimedExpiresAt))
+	}
+	if _, err := s.m.pg.Exec(`UPDATE coverage_reservations SET expires_at = now() + interval '160 milliseconds' WHERE intent_id=$1`, activeIntentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&initialExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	activeNode, err := taskObj.Store.GetNode(activeIntentID)
+	if err != nil || activeNode == nil {
+		t.Fatalf("GetNode active intent failed: %v", err)
+	}
+	prov := &blockingCoverageProvider{started: make(chan struct{}, 1), release: make(chan struct{})}
+	worker := agent.NewWorker(prov, "mock", t.TempDir(), nil, 128000, 0)
+	worker.SetRunTimeout(0) // Unlimited worker budget.
+
+	if !s.engine.beginTaskOperation(taskObj.ID) {
+		t.Fatal("beginTaskOperation failed")
+	}
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		defer s.engine.decInflight(taskObj.ID)
+		s.engine.runIntent(runCtx, taskObj, "work#1", worker, activeNode, "", "")
+	}()
+
+	select {
+	case <-prov.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start provider call")
+	}
+
+	// Wait past initial 160ms TTL in two ticks to verify continuous periodic renewal (equivalent to >2h unlimited run).
+	time.Sleep(110 * time.Millisecond)
+	var midExpiresAt time.Time
+	if err := s.m.pg.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&midExpiresAt); err != nil {
+		t.Fatalf("active worker reservation missing mid-run: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	var renewedExpiresAt time.Time
+	var activeStillValid bool
+	if err := s.m.pg.QueryRow(`SELECT expires_at, expires_at > now() FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&renewedExpiresAt, &activeStillValid); err != nil {
+		t.Fatalf("active worker reservation vanished while still running: %v", err)
+	}
+	if !activeStillValid || !renewedExpiresAt.After(initialExpiresAt) || !renewedExpiresAt.After(midExpiresAt) {
+		t.Fatalf("active worker reservation did not continuously renew past initial TTL: initial=%v mid=%v renewed=%v valid=%v", initialExpiresAt, midExpiresAt, renewedExpiresAt, activeStillValid)
+	}
+
+	// Active pair stays excluded from planner gaps and rejects duplicate reservation; stale pair IS expired and re-reservable.
+	gapPage, err := as.ListPlannerCoverageGaps(tid, db.CoverageGapFilter{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawStaleInjection bool
+	for _, g := range gapPage.Gaps {
+		if g.AssetID == epID && g.Domain == "xss" {
+			t.Fatalf("running worker pair (ep, xss) leaked into unreserved gaps past initial TTL")
+		}
+		if g.AssetID == epID && g.Domain == "injection" {
+			sawStaleInjection = true
+		}
+	}
+	if !sawStaleInjection {
+		t.Fatalf("stale unworked intent #%d pair (ep, injection) should expire and reappear in gaps", staleIntentID)
+	}
+	if _, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "dup active xss",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "xss"}},
+	}); !errors.Is(err, db.ErrCoverageReservationConflict) {
+		t.Fatalf("duplicate reservation against active long-running worker must fail, got %v", err)
+	}
+	if _, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "takeover stale injection",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "injection"}},
+	}); err != nil {
+		t.Fatalf("expired stale pair should be re-reservable while active worker keeps its reservation: %v", err)
+	}
+
+	// Finish active worker cleanly and verify reservation is released with zero post-finish resurrection.
+	close(prov.release)
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not finish after release")
+	}
+	time.Sleep(80 * time.Millisecond)
+	var afterDoneCount int
+	_ = s.m.pg.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, activeIntentID).Scan(&afterDoneCount)
+	if afterDoneCount != 0 {
+		t.Fatalf("completed intent retained %d reservations, want 0", afterDoneCount)
+	}
+
+	// Concurrent renewal + KillWork stop releases reservation cleanly without leaking goroutines or rows.
+	killIntentID, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "kill while renewing",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "ssrf"}},
+		ReservationTTL:  160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := taskObj.Store.ClaimIntent(killIntentID, "work#2"); err != nil || !ok {
+		t.Fatalf("ClaimIntent killIntent failed: ok=%v err=%v", ok, err)
+	}
+	killNode, _ := taskObj.Store.GetNode(killIntentID)
+	killProv := &blockingCoverageProvider{started: make(chan struct{}, 1), release: make(chan struct{})}
+	killWorker := agent.NewWorker(killProv, "mock", t.TempDir(), nil, 128000, 0)
+	if !s.engine.beginTaskOperation(taskObj.ID) {
+		t.Fatal("beginTaskOperation failed")
+	}
+	killDone := make(chan struct{})
+	go func() {
+		defer close(killDone)
+		defer s.engine.decInflight(taskObj.ID)
+		s.engine.runIntent(runCtx, taskObj, "work#2", killWorker, killNode, "", "")
+	}()
+	select {
+	case <-killProv.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("kill worker did not start")
+	}
+	time.Sleep(90 * time.Millisecond)
+	if err := s.engine.KillWork(killIntentID); err != nil {
+		t.Fatalf("KillWork failed: %v", err)
+	}
+	select {
+	case <-killDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("killed worker did not exit")
+	}
+	time.Sleep(90 * time.Millisecond)
+	var afterKillCount int
+	_ = s.m.pg.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, killIntentID).Scan(&afterKillCount)
+	if afterKillCount != 0 {
+		t.Fatalf("killed intent retained %d reservations, want 0", afterKillCount)
+	}
+	if killedNode, _ := taskObj.Store.GetNode(killIntentID); killedNode == nil || killedNode.State != "stopped" {
+		t.Fatalf("killed intent expected state=stopped, got %+v", killedNode)
+	}
 }

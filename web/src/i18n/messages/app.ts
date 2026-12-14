@@ -56,7 +56,7 @@ export const en = {
   dcAllCovered: "All applicable pairs are covered",
   dcNoApplicablePairs: "No applicable domain pairs in scope",
   dcTabGaps: "Gaps",
-  dcTabClaims: "Claims (Read-only)",
+  dcTabClaims: "Claims",
   dcFilterAll: "All",
   dcFilterAllOpen: "All open",
   dcFilterDomain: "Domain",
@@ -94,7 +94,13 @@ export const en = {
   dcPageSummary: "Page {page} · {shown} of {total}",
   dcPrev: "Previous",
   dcNext: "Next",
-  dcReadOnlyHint: "Read-only evidence view. Coverage is a planning signal rather than proof of security.",
+  dcReadOnlyHint: "Evidence-backed coverage view. Pending not_applicable proposals require explicit approval to reduce the denominator.",
+  dcReviewApprove: "Review",
+  dcApproveNA: "Approve N/A",
+  dcApprovingNA: "Approving…",
+  dcApprovalNoteLabel: "Approval rationale (optional)",
+  dcApprovalNotePlaceholder: "Optional verification note confirming why the evidence supports not_applicable",
+  dcApproveFailed: "Failed to approve claim",
 };
 
 export const zh: Record<keyof typeof en, string> = {
@@ -153,7 +159,7 @@ export const zh: Record<keyof typeof en, string> = {
   dcAllCovered: "所有適用領域均已覆蓋",
   dcNoApplicablePairs: "目前範圍內無適用的領域項目",
   dcTabGaps: "待測缺口",
-  dcTabClaims: "覆蓋聲明（唯讀）",
+  dcTabClaims: "覆蓋聲明",
   dcFilterAll: "全部",
   dcFilterAllOpen: "全部未完成",
   dcFilterDomain: "領域",
@@ -191,6 +197,12 @@ export const zh: Record<keyof typeof en, string> = {
   dcPageSummary: "第 {page} 頁 · 顯示 {shown} / 共 {total}",
   dcPrev: "上一頁",
   dcNext: "下一頁",
-  dcReadOnlyHint: "唯讀證據檢視。覆蓋率為規劃訊號，而非安全性證明。",
+  dcReadOnlyHint: "具證據支持之覆蓋率檢視。待審核的不適用提案須經明確核准才會扣減分母。",
+  dcReviewApprove: "審核",
+  dcApproveNA: "核准不適用",
+  dcApprovingNA: "核准中…",
+  dcApprovalNoteLabel: "核准說明（選填）",
+  dcApprovalNotePlaceholder: "選填：說明證據為何支持標記為不適用",
+  dcApproveFailed: "核准聲明失敗",
 };
 

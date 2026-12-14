@@ -41,6 +41,7 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageClaimPage,
+  CoverageClaimRecord,
   CoverageGapPage,
   CoverageGraphData,
   TaskCoverageResponse,
@@ -444,6 +445,11 @@ export const api = {
     const qs = q.toString();
     return get<CoverageClaimPage>(`/tasks/${id}/coverage/claims${qs ? `?${qs}` : ""}`);
   },
+  approveTaskCoverageClaim: (id: string, claimId: number, reason?: string) =>
+    post<CoverageClaimRecord>(
+      `/tasks/${id}/coverage/claims/${claimId}/approve`,
+      reason?.trim() ? { reason: reason.trim() } : {},
+    ),
   // Coverage graph includes in-scope assets plus connecting root/company nodes, with tested/in_scope flags.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
   // Global llm_usage aggregates for the new dashboard token view: per-profile totals and daily buckets.

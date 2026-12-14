@@ -299,6 +299,12 @@ func apiKeyRouteScopes(method, path string) []string {
 		}
 		return nil
 	}
+	if method == "POST" && len(parts) == 5 && parts[1] == "coverage" && parts[2] == "claims" && parts[4] == "approve" {
+		if cid, err := strconv.ParseInt(parts[3], 10, 64); err == nil && cid > 0 && strconv.FormatInt(cid, 10) == parts[3] {
+			return []string{scopeMCPWrite}
+		}
+		return nil
+	}
 	if method != "GET" {
 		return nil
 	}

@@ -27,12 +27,12 @@ ARTIFEX supports an opt-in `(asset × domain)` coverage model alongside its exis
 
 ## Claim & Reservation Semantics
 
-- Aggregation folds by `(asset_id, domain)`: any valid `covered` claim (local or direct source) wins; `partial`, `blocked`, and `not_applicable` are task-local only; worker-authored `not_applicable` remains pending until planner/human approval (`approved_by`/`approved_at`).
+- Aggregation folds by `(asset_id, domain)`: any valid `covered` claim (local or direct source) wins; `partial`, `blocked`, and `not_applicable` are task-local only; worker-authored `not_applicable` remains pending until explicitly approved by a planner/main-agent (`approve_coverage_claim`) or authenticated operator (`POST /api/tasks/{id}/coverage/claims/{claimId}/approve`). Approval validates pending state, declared scope/interception, domain applicability, and non-dismissed anchored evidence, preserves proposal provenance/evidence in `evidence_history`, and only then reduces the denominator.
 - Invariant: `applicable = covered + partial + blocked + not_applicable + untested` and `0 <= pct <= 1` (`pct = covered / (applicable - not_applicable)`).
 - Confirmed `covered` claims cannot be downgraded; upgrades/supplements require newer evidence and append prior snapshots to `evidence_history`.
 - Worker claims via `record_fact` execute in one task-locked transaction, require `intent_id == ownerNode`, bind to the intent's `coverage_targets` (or authorized asset set for untagged intents), and require non-empty evidence, concrete method, same-asset anchoring, and `confidence = observed` for `covered`/`no_issue`. Model-authored evidence is self-reported unless linked to immutable traffic/execution evidence.
 - Automatic finding mapping in `RecordFindingTx` and finding status transitions applies only to confirmed/reproduced findings with valid evidence, recognized normalized `vulnclass`, and a single validated affected asset (no multi-asset fan-out). Marking a finding `false_positive`, `ignored`, `duplicate`, or `dismissed` revokes its automatic claim.
-- Durable reservations are created atomically with tagged intents (`add_intent.coverage`, up to 3 pairs per intent), released automatically on terminal intent transitions (`done`, `blocked`, `exhausted`, `stopped`, `deleted`), and expire safely at `expires_at`. Untagged legacy intents are not duplicate-proof against tagged reservations.
+- Durable reservations are created atomically with tagged intents (`add_intent.coverage`, up to 3 pairs per intent), sized from effective timeout (`EffectiveCoverageReservationTTL`, default 2h, capped at 6h), renewed automatically on intent claim, non-terminal state transitions, periodic worker lease heartbeats, tool/activity heartbeats, and active planner rounds (for queued open intents), released automatically on terminal intent transitions (`done`, `blocked`, `exhausted`, `stopped`, `deleted`), and expire only when stale/dead. Untagged legacy intents are not duplicate-proof against tagged reservations.
 
 ## Archive & Restore (Format v4)
 
@@ -45,4 +45,5 @@ ARTIFEX supports an opt-in `(asset × domain)` coverage model alongside its exis
 
 - `GET /api/tasks/{id}/coverage`: preserves asset coverage fields; attaches `domain_coverage` only when effective domain coverage is enabled.
 - `GET /api/tasks/{id}/coverage/gaps`: paginated/keyset gap query (`domain`, `type`, `status`, `unreserved_only`, `page`, `page_size` capped at 100, `cursor`) exposing `in_flight`, `retry_blocked`, and `reason` (`no_unreserved_gaps` when open pairs are reserved/blocked).
-- `GET /api/tasks/{id}/coverage/claims`: read-only claims view exposing pair, status, outcome, method, reason, source task provenance, intent, evidence node/text, approval state, and history.
+- `GET /api/tasks/{id}/coverage/claims`: claims view exposing pair, status, outcome, method, reason, source task provenance, intent, evidence node/text, approval state, and history.
+- `POST /api/tasks/{id}/coverage/claims/{claimId}/approve`: authenticated operator approval (admin JWT or `mcp:write` API key) for a local pending `not_applicable` claim; optional `{"reason": "..."}` body, rejects disabled domain coverage, preserves proposal evidence/history, and reduces denominator.

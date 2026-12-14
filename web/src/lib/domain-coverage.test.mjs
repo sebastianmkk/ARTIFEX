@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canApproveCoverageClaim,
   claimApprovalKind,
   clampCoveragePageSize,
   domainCoverageBannerState,
@@ -84,4 +85,68 @@ test("approval states and page size bounds are normalized", () => {
   assert.equal(clampCoveragePageSize(-5), 20);
   assert.equal(clampCoveragePageSize(500), 100);
   assert.equal(clampCoveragePageSize(25), 25);
+});
+
+test("canApproveCoverageClaim gates approval strictly to local pending N/A claims with reason and evidence", () => {
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "pending",
+      inherited: false,
+      reason: "stateless read endpoint",
+      evidence_node_id: 42,
+    }),
+    true,
+  );
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "approved",
+      approved_by: "ARTIFEX",
+      inherited: false,
+      reason: "stateless read endpoint",
+      evidence_node_id: 42,
+    }),
+    false,
+  );
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "pending",
+      inherited: true,
+      reason: "stateless read endpoint",
+      evidence_node_id: 42,
+    }),
+    false,
+  );
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "pending",
+      inherited: false,
+      reason: "   ",
+      evidence_node_id: 42,
+    }),
+    false,
+  );
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "pending",
+      inherited: false,
+      reason: "stateless read endpoint",
+      evidence_node_id: undefined,
+    }),
+    false,
+  );
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "covered",
+      approval_state: "not_required",
+      inherited: false,
+      reason: "tested",
+      evidence_node_id: 42,
+    }),
+    false,
+  );
 });

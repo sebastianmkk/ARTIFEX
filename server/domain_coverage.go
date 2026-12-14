@@ -3,6 +3,8 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -13,111 +15,124 @@ import (
 	"github.com/sebastianmkk/artifex/locale"
 )
 
-// seedDomainCoverageTools upgrades already-seeded databases once with the domain-coverage
-// schema fields on record_fact, add_intent, and spawn_task while preserving custom prompts,
-// descriptions, agent bindings, and enabled flags.
-func (s *Server) seedDomainCoverageTools() {
-	const flag = "domain_coverage_tools_v1"
-	if value, _, _ := s.m.pg.GetSetting(flag); value == "true" {
-		return
-	}
-
-	// Ensure list_coverage_gaps exists in databases seeded before this feature.
+func (s *Server) seedBuiltinToolByKey(key string) bool {
 	for _, seed := range agent.BuiltinToolSeeds() {
-		if seed.Key != "list_coverage_gaps" {
+		if seed.Key != key {
 			continue
 		}
 		schema, _ := json.Marshal(seed.Schema)
 		agents, _ := json.Marshal(seed.Agents)
 		if err := s.m.pg.SeedTool(seed.Key, seed.Desc, schema, agents); err != nil {
-			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] seed list_coverage_gaps: %v"), err)
-			return
+			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] seed %s: %v"), key, err)
+			return false
 		}
+		return true
 	}
+	return false
+}
 
-	// Merge coverage properties into record_fact and add_intent without overwriting edits.
-	factCov := agent.FactCoverageSchema(locale.En)
-	intentCov := agent.IntentCoverageSchema(locale.En)
-	for _, spec := range []struct {
-		key       string
-		arrayProp string
-		covSchema map[string]any
-	}{
-		{key: "record_fact", arrayProp: "facts", covSchema: factCov},
-		{key: "add_intent", arrayProp: "intents", covSchema: intentCov},
-	} {
-		row, err := s.m.pg.GetTool(spec.key)
-		if err != nil {
-			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] load %s: %v"), spec.key, err)
+// seedDomainCoverageTools upgrades already-seeded databases once with the domain-coverage
+// schema fields on record_fact, add_intent, and spawn_task while preserving custom prompts,
+// descriptions, agent bindings, and enabled flags.
+func (s *Server) seedDomainCoverageTools() {
+	const flagV1 = "domain_coverage_tools_v1"
+	const flagV2 = "domain_coverage_tools_v2"
+	if value, _, _ := s.m.pg.GetSetting(flagV1); value != "true" {
+		if !s.seedBuiltinToolByKey("list_coverage_gaps") {
 			return
 		}
-		if row == nil || !row.System {
-			continue
-		}
-		var schema map[string]any
-		if err := json.Unmarshal(row.Schema, &schema); err != nil || schema == nil {
-			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] invalid schema for %s: %v"), spec.key, err)
-			return
-		}
-		props := objectProperty(schema, "properties")
-		changed := false
-		if _, exists := props["coverage"]; !exists {
-			props["coverage"] = spec.covSchema
-			changed = true
-		}
-		if arr, ok := props[spec.arrayProp].(map[string]any); ok {
-			items := objectProperty(arr, "items")
-			if _, ok := items["type"]; !ok {
-				items["type"] = "object"
-			}
-			itemProps := objectProperty(items, "properties")
-			if _, exists := itemProps["coverage"]; !exists {
-				itemProps["coverage"] = spec.covSchema
-				changed = true
-			}
-		}
-		if !changed {
-			continue
-		}
-		raw, _ := json.Marshal(schema)
-		res, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, spec.key, string(raw), string(row.Schema))
-		if err != nil {
-			log.Printf(locale.Text(locale.ServerDefault(), "[coverage] upgrade %s: %v"), spec.key, err)
-			return
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return
-		}
-	}
 
-	// Merge optional coverage_enabled and domain_coverage_enabled parameters into spawn_task.
-	if row, err := s.m.pg.GetTool("spawn_task"); err == nil && row != nil && row.System {
-		var schema map[string]any
-		if json.Unmarshal(row.Schema, &schema) == nil && schema != nil {
+		// Merge coverage properties into record_fact and add_intent without overwriting edits.
+		factCov := agent.FactCoverageSchema(locale.En)
+		intentCov := agent.IntentCoverageSchema(locale.En)
+		for _, spec := range []struct {
+			key       string
+			arrayProp string
+			covSchema map[string]any
+		}{
+			{key: "record_fact", arrayProp: "facts", covSchema: factCov},
+			{key: "add_intent", arrayProp: "intents", covSchema: intentCov},
+		} {
+			row, err := s.m.pg.GetTool(spec.key)
+			if err != nil {
+				log.Printf(locale.Text(locale.ServerDefault(), "[coverage] load %s: %v"), spec.key, err)
+				return
+			}
+			if row == nil || !row.System {
+				continue
+			}
+			var schema map[string]any
+			if err := json.Unmarshal(row.Schema, &schema); err != nil || schema == nil {
+				log.Printf(locale.Text(locale.ServerDefault(), "[coverage] invalid schema for %s: %v"), spec.key, err)
+				return
+			}
 			props := objectProperty(schema, "properties")
 			changed := false
-			if _, exists := props["coverage_enabled"]; !exists {
-				props["coverage_enabled"] = map[string]any{
-					"type":        "boolean",
-					"description": "Optional: enable asset coverage tracking (default true).",
-				}
+			if _, exists := props["coverage"]; !exists {
+				props["coverage"] = spec.covSchema
 				changed = true
 			}
-			if _, exists := props["domain_coverage_enabled"]; !exists {
-				props["domain_coverage_enabled"] = map[string]any{
-					"type":        "boolean",
-					"description": "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.",
+			if arr, ok := props[spec.arrayProp].(map[string]any); ok {
+				items := objectProperty(arr, "items")
+				if _, ok := items["type"]; !ok {
+					items["type"] = "object"
 				}
-				changed = true
+				itemProps := objectProperty(items, "properties")
+				if _, exists := itemProps["coverage"]; !exists {
+					itemProps["coverage"] = spec.covSchema
+					changed = true
+				}
 			}
-			if changed {
-				raw, _ := json.Marshal(schema)
-				_, _ = s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key='spawn_task' AND system AND schema=$3::jsonb`, string(raw), string(row.Schema))
+			if !changed {
+				continue
+			}
+			raw, _ := json.Marshal(schema)
+			res, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key=$1 AND system AND schema=$3::jsonb`, spec.key, string(raw), string(row.Schema))
+			if err != nil {
+				log.Printf(locale.Text(locale.ServerDefault(), "[coverage] upgrade %s: %v"), spec.key, err)
+				return
+			}
+			if n, _ := res.RowsAffected(); n != 1 {
+				return
 			}
 		}
+
+		// Merge optional coverage_enabled and domain_coverage_enabled parameters into spawn_task.
+		if row, err := s.m.pg.GetTool("spawn_task"); err == nil && row != nil && row.System {
+			var schema map[string]any
+			if json.Unmarshal(row.Schema, &schema) == nil && schema != nil {
+				props := objectProperty(schema, "properties")
+				changed := false
+				if _, exists := props["coverage_enabled"]; !exists {
+					props["coverage_enabled"] = map[string]any{
+						"type":        "boolean",
+						"description": "Optional: enable asset coverage tracking (default true).",
+					}
+					changed = true
+				}
+				if _, exists := props["domain_coverage_enabled"]; !exists {
+					props["domain_coverage_enabled"] = map[string]any{
+						"type":        "boolean",
+						"description": "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.",
+					}
+					changed = true
+				}
+				if changed {
+					raw, _ := json.Marshal(schema)
+					_, _ = s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb,updated_at=now() WHERE key='spawn_task' AND system AND schema=$3::jsonb`, string(raw), string(row.Schema))
+				}
+			}
+		}
+
+		_ = s.m.pg.SetSetting(flagV1, "true")
 	}
 
-	_ = s.m.pg.SetSetting(flag, "true")
+	if value, _, _ := s.m.pg.GetSetting(flagV2); value != "true" {
+		if !s.seedBuiltinToolByKey("approve_coverage_claim") {
+			return
+		}
+		_ = s.m.pg.SetSetting(flagV2, "true")
+	}
 }
 
 func parseCoveragePagination(r *http.Request) (int, int, error) {
@@ -296,4 +311,92 @@ func (s *Server) taskCoverageClaims(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) authenticatedCoverageApprover(r *http.Request) (string, bool) {
+	if key := apiKeyPrincipal(r); key != nil {
+		return fmt.Sprintf("%s (api_key:%d)", key.Owner, key.ID), true
+	}
+	owner, ok := jwtOwner(extractToken(r), s.jwtKey)
+	if !ok {
+		return "", false
+	}
+	return owner, true
+}
+
+// approveTaskCoverageClaim approves a pending not_applicable coverage claim for a task.
+func (s *Server) approveTaskCoverageClaim(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.authenticatedCoverageApprover(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+	t, found := s.m.Task(r.PathValue("id"))
+	if !found {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, http.StatusServiceUnavailable, locale.Text(responseLanguage(w), "Asset store is unavailable"))
+		return
+	}
+	claimID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("claimId")), 10, 64)
+	if err != nil || claimID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid claim id")
+		return
+	}
+	if !t.EffectiveDomainCoverage() {
+		writeErr(w, http.StatusConflict, "domain coverage is disabled for this task")
+		return
+	}
+
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil {
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "invalid approval request body")
+			return
+		} else if err == nil {
+			var extra any
+			if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+				writeErr(w, http.StatusBadRequest, "invalid approval request body")
+				return
+			}
+		}
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	rec, err := as.ApproveCoverageClaimRecord(db.ApproveCoverageClaimInput{
+		TaskID:     taskID,
+		ClaimID:    claimID,
+		ApprovedBy: actor,
+		ActorRole:  db.CoverageSourceHuman,
+		Reason:     strings.TrimSpace(req.Reason),
+		Language:   responseLanguage(w),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrCoverageDomainDisabled):
+			writeError(w, http.StatusConflict, err)
+		case errors.Is(err, db.ErrCoverageClaimNotFound):
+			writeError(w, http.StatusNotFound, err)
+		case errors.Is(err, db.ErrCoverageClaimAlreadyApproved), errors.Is(err, db.ErrCoverageClaimDowngrade):
+			writeError(w, http.StatusConflict, err)
+		case errors.Is(err, db.ErrCoverageScopeDenied):
+			writeError(w, http.StatusForbidden, err)
+		case errors.Is(err, db.ErrCoverageClaimInvalid):
+			writeError(w, http.StatusBadRequest, err)
+		default:
+			writeError(w, http.StatusInternalServerError, err)
+		}
+		return
+	}
+	if !isTerminalStatus(t.lifecycleSnapshot().Status) {
+		t.Notify()
+	}
+	writeJSON(w, http.StatusOK, rec)
 }

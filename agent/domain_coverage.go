@@ -73,7 +73,7 @@ func CoveragePlanningBlock(langs ...locale.Lang) string {
 		"- Unscheduled gaps stay in the backlog for subsequent planning rounds; keep each round within the per-round intent budget.\n"+
 		"- Record a covered claim only after the probe, concrete evidence, and method exist; keep partial pairs actionable until testing finishes.\n"+
 		"- Track blocked pairs separately from untested pairs and retry blocked after its retry interval (blocked_until / retry_after) or once environment or authorization conditions change.\n"+
-		"- Approve not_applicable proposals only with concrete evidence and a specific reason so the denominator reflects verified applicability.\n"+
+		"- Review pending not_applicable proposals from graph_overview.coverage.domains.pending_na_claims or list_coverage_gaps via node_detail, and call approve_coverage_claim with a specific rationale when the evidence confirms the domain is inapplicable so the denominator reflects verified applicability.\n"+
 		"- When top_gaps is empty, inspect in_flight, retry_blocked, and reason (such as no_unreserved_gaps) to distinguish reserved or blocked pairs from completed coverage.\n"+
 		"- Treat coverage as a planning signal rather than proof of security; use prove_goal only when objective evidence satisfies the objective.")
 }
@@ -163,8 +163,81 @@ func (t *ToolSet) listCoverageGaps() actool.CoreTool {
 	)
 }
 
+func (t *ToolSet) approveCoverageClaim() actool.CoreTool {
+	return writeTool(
+		"approve_coverage_claim",
+		locale.Text(t.language, "Approve a pending not_applicable domain-coverage proposal after reviewing its evidence node. Supply claim_id (or asset_id + domain) and a specific approval reason. Available to planner and main agent only; preserves original proposal evidence and history and reduces the domain coverage denominator once approved."),
+		obj(map[string]any{
+			"claim_id": idp(locale.Text(t.language, "Pending not_applicable claim ID from graph_overview.coverage.domains.pending_na_claims or list_coverage_gaps")),
+			"asset_id": idp(locale.Text(t.language, "In-scope asset ID (required when claim_id is omitted; cross-checked when both are provided)")),
+			"domain":   str(locale.Text(t.language, "Applicable coverage domain key (required when claim_id is omitted; cross-checked when both are provided)")),
+			"reason":   str(locale.Text(t.language, "Required specific rationale explaining how the verified evidence supports marking this pair not_applicable")),
+		}, "reason"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			lang := locale.FromContext(ctx)
+			if t.as == nil {
+				return actool.Errorf(locale.Text(lang, "approve_coverage_claim unavailable: AssetStore is not initialized")), nil
+			}
+			if t.taskID <= 0 || t.ts == nil {
+				return actool.Errorf(locale.Text(lang, "approve_coverage_claim requires task context")), nil
+			}
+			if !t.DomainCoverageEnabled() {
+				return actool.Errorf(locale.Text(lang, "domain coverage is disabled for this task")), nil
+			}
+			role := t.role
+			if role == "" {
+				switch t.worker {
+				case "planner":
+					role = db.CoverageSourcePlanner
+				case "human":
+					role = db.CoverageSourceHuman
+				default:
+					role = db.CoverageSourceWorker
+				}
+			}
+			if role != db.CoverageSourcePlanner && role != db.CoverageSourceHuman {
+				return actool.Errorf(locale.Text(lang, "only planner or human actors can approve not_applicable claims")), nil
+			}
+			var a struct {
+				ClaimID json.RawMessage `json:"claim_id"`
+				AssetID json.RawMessage `json:"asset_id"`
+				Domain  string          `json:"domain"`
+				Reason  string          `json:"reason"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(locale.ErrorMessage(lang, err)), nil
+			}
+			reason := strings.TrimSpace(a.Reason)
+			if !db.IsValidCoverageRationale(reason) {
+				return actool.Errorf(locale.Text(lang, "approve_coverage_claim requires a concrete reason explaining why the evidence confirms not_applicable")), nil
+			}
+			approvedBy := strings.TrimSpace(t.worker)
+			if approvedBy == "" || strings.EqualFold(approvedBy, db.CoverageSourceWorker) || strings.HasPrefix(strings.ToLower(approvedBy), "work#") {
+				approvedBy = role
+			}
+			rec, err := t.as.ApproveCoverageClaimRecord(db.ApproveCoverageClaimInput{
+				TaskID:     t.taskID,
+				ClaimID:    pid(a.ClaimID),
+				AssetID:    pid(a.AssetID),
+				Domain:     strings.TrimSpace(a.Domain),
+				ApprovedBy: approvedBy,
+				ActorRole:  role,
+				Reason:     reason,
+				Language:   lang,
+			})
+			if err != nil {
+				return actool.Errorf(locale.ErrorMessage(lang, err)), nil
+			}
+			if t.notify != nil {
+				t.notify()
+			}
+			return jsonResult(rec)
+		},
+	)
+}
+
 // domainCoverageWorkflowTools enforces effective flag gating after ToolResolve:
-// when domain coverage is off for this run, drop list_coverage_gaps and strip
+// when domain coverage is off for this run, drop domain-coverage tools and strip
 // coverage parameters from record_fact and add_intent on a copy of their schemas.
 func domainCoverageWorkflowTools(domainEnabled bool, tools []actool.CoreTool) []actool.CoreTool {
 	if domainEnabled {
@@ -172,7 +245,7 @@ func domainCoverageWorkflowTools(domainEnabled bool, tools []actool.CoreTool) []
 	}
 	out := make([]actool.CoreTool, 0, len(tools))
 	for _, tool := range tools {
-		if tool.Name() == "list_coverage_gaps" {
+		if tool.Name() == "list_coverage_gaps" || tool.Name() == "approve_coverage_claim" {
 			continue
 		}
 		if tool.Name() == "record_fact" || tool.Name() == "add_intent" {

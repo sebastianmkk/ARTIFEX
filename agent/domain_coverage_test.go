@@ -57,14 +57,32 @@ func TestDomainCoveragePromptBlocksAndSchemaStripping(t *testing.T) {
 	ToolResolve = func(_ context.Context, _ string, base []actool.CoreTool) []actool.CoreTool { return base }
 
 	ts := NewToolSet(nil, "planner", locale.En)
-	base := []actool.CoreTool{ts.recordFact(), ts.addIntent(), ts.listCoverageGaps()}
+	base := []actool.CoreTool{ts.recordFact(), ts.addIntent(), ts.listCoverageGaps(), ts.approveCoverageClaim()}
+
+	// Workers must never receive approve_coverage_claim; planner and mainagent do.
+	for _, wtool := range ts.WorkerTools() {
+		if wtool.Name() == "approve_coverage_claim" {
+			t.Fatal("WorkerTools must not expose approve_coverage_claim")
+		}
+	}
+	hasTool := func(list []actool.CoreTool, name string) bool {
+		for _, item := range list {
+			if item.Name() == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasTool(ts.PlannerTools(), "approve_coverage_claim") || !hasTool(ts.MainAgentTools(), "approve_coverage_claim") {
+		t.Fatal("planner and mainagent must expose approve_coverage_claim")
+	}
 
 	offCtx := WithRunInfo(context.Background(), RunInfo{DomainCoverageEnabled: false})
 	offTools, _, offCleanup := AugmentTools(offCtx, "planner", base)
 	defer offCleanup()
 	for _, tool := range offTools {
-		if tool.Name() == "list_coverage_gaps" {
-			t.Fatal("list_coverage_gaps must be stripped when DomainCoverageEnabled=false")
+		if tool.Name() == "list_coverage_gaps" || tool.Name() == "approve_coverage_claim" {
+			t.Fatalf("%s must be stripped when DomainCoverageEnabled=false", tool.Name())
 		}
 		if tool.Name() == "record_fact" || tool.Name() == "add_intent" {
 			props, _ := tool.InputSchema()["properties"].(map[string]any)
@@ -100,8 +118,8 @@ func TestDomainCoveragePromptBlocksAndSchemaStripping(t *testing.T) {
 			}
 		}
 	}
-	if !found["list_coverage_gaps"] {
-		t.Fatal("list_coverage_gaps missing when DomainCoverageEnabled=true")
+	if !found["list_coverage_gaps"] || !found["approve_coverage_claim"] {
+		t.Fatalf("domain coverage tools missing when DomainCoverageEnabled=true: %+v", found)
 	}
 }
 
@@ -310,6 +328,131 @@ func TestAgentDomainCoverageToolsEndToEnd(t *testing.T) {
 	}
 	if worker.Writes().Findings != 0 || notified {
 		t.Fatalf("rolled-back finding must not bump writes or notify: writes=%+v notified=%v", worker.Writes(), notified)
+	}
+
+	// 7. Bounded approve_coverage_claim flow: worker proposes N/A -> surfaced in graph_overview & list_coverage_gaps ->
+	// worker/disabled/weak calls rejected -> planner & mainagent approve -> denominator drops & gap disappears!
+	naIntentID, err := es.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "check logic and file surface",
+		CoverageTargets: []db.CoverageTarget{
+			{AssetID: epID, Domain: "business_logic"},
+			{AssetID: epID, Domain: "file_deserialization"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.SetOwnerNode(naIntentID)
+	naFactRes, err := worker.recordFact().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{
+		"intent_id": %d,
+		"summary": "Login endpoint accepts JSON credentials only",
+		"evidence": "POST /login Content-Type application/json -> 401; no upload or multi-step flow",
+		"confidence": "observed",
+		"asset_ids": [%d],
+		"coverage": [
+			{"asset_id": %d, "domain": "business_logic", "status": "not_applicable", "reason": "single-step stateless login check"},
+			{"asset_id": %d, "domain": "file_deserialization", "status": "not_applicable", "reason": "no file upload or binary deserialization"}
+		]
+	}`, naIntentID, epID, epID, epID)), nil)
+	if err != nil || naFactRes.IsError {
+		t.Fatalf("worker N/A proposal failed: err=%v res=%s", err, naFactRes.Flatten())
+	}
+	if err := es.SetIntentState(naIntentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+
+	ovPending := planner.graphOverviewData()
+	domPending := ovPending["coverage"].(map[string]any)["domains"].(map[string]any)
+	if domPending["pending_not_applicable"] != 2 || domPending["not_applicable"] != 0 {
+		t.Fatalf("expected pending_not_applicable=2 not_applicable=0, got %+v", domPending)
+	}
+	pendingClaims, _ := domPending["pending_na_claims"].([]map[string]any)
+	if len(pendingClaims) != 2 {
+		t.Fatalf("expected 2 pending_na_claims in graph_overview, got %+v", domPending["pending_na_claims"])
+	}
+	var blClaimID int64
+	for _, item := range pendingClaims {
+		if item["domain"] == "business_logic" {
+			blClaimID = item["claim_id"].(int64)
+		}
+	}
+	if blClaimID <= 0 {
+		t.Fatalf("missing business_logic claim_id in pending_na_claims: %+v", pendingClaims)
+	}
+
+	// Worker cannot call approve_coverage_claim even directly; weak rationale and disabled flag are rejected.
+	if wRes, err := worker.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"claim_id":%d,"reason":"worker self approve attempt"}`, blClaimID)), nil); err != nil || !wRes.IsError {
+		t.Fatalf("worker approve_coverage_claim must fail: err=%v res=%s", err, wRes.Flatten())
+	}
+	if weakRes, err := planner.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"claim_id":%d,"reason":"ok"}`, blClaimID)), nil); err != nil || !weakRes.IsError {
+		t.Fatalf("weak approval reason must fail: err=%v res=%s", err, weakRes.Flatten())
+	}
+	if offApprRes, err := offPlanner.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"claim_id":%d,"reason":"disabled task check"}`, blClaimID)), nil); err != nil || !offApprRes.IsError {
+		t.Fatalf("disabled flag approve_coverage_claim must fail: err=%v res=%s", err, offApprRes.Flatten())
+	}
+	for _, tool := range offPlanner.DropCoverageTools(offPlanner.PlannerTools()) {
+		if tool.Name() == "approve_coverage_claim" {
+			t.Fatal("DropCoverageTools must drop approve_coverage_claim when domain coverage is off")
+		}
+	}
+
+	// Planner approves business_logic by claim_id.
+	apprRes, err := planner.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{
+		"claim_id": %d,
+		"reason": "Evidence confirms single-step JSON login with no multi-step workflow"
+	}`, blClaimID)), nil)
+	if err != nil || apprRes.IsError {
+		t.Fatalf("planner approve_coverage_claim failed: err=%v res=%s", err, apprRes.Flatten())
+	}
+	var apprClaim db.CoverageClaimRecord
+	if err := json.Unmarshal([]byte(apprRes.Flatten()), &apprClaim); err != nil {
+		t.Fatalf("decode approved claim: %v raw=%s", err, apprRes.Flatten())
+	}
+	if apprClaim.Status != db.CoverageStatusNotApplicable || apprClaim.ApprovalState != db.CoverageApprovalApproved ||
+		apprClaim.ApprovedBy != "planner" || apprClaim.EvidenceNodeID == nil || len(apprClaim.EvidenceHistory) != 1 {
+		t.Fatalf("unexpected planner approved claim: %+v", apprClaim)
+	}
+	// Duplicate approval must fail.
+	if dupRes, err := planner.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"claim_id":%d,"reason":"duplicate approval attempt"}`, blClaimID)), nil); err != nil || !dupRes.IsError {
+		t.Fatalf("duplicate approval must fail: err=%v res=%s", err, dupRes.Flatten())
+	}
+
+	// MainAgent approves file_deserialization by (asset_id, domain).
+	mainAgent := NewToolSet(es, "human", locale.En)
+	mainAgent.SetAssetStore(as, as.Companies())
+	mainAgent.SetTaskID(task.ID)
+	mainAgent.SetCoverageEnabled(true)
+	mainAgent.SetDomainCoverageEnabled(true)
+	mainAgent.SetRole(db.CoverageSourceHuman)
+	mainApprRes, err := mainAgent.approveCoverageClaim().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{
+		"asset_id": %d,
+		"domain": "file_deserialization",
+		"reason": "Verified login accepts only flat JSON credentials without upload or deserialization"
+	}`, epID)), nil)
+	if err != nil || mainApprRes.IsError {
+		t.Fatalf("mainagent approve_coverage_claim failed: err=%v res=%s", err, mainApprRes.Flatten())
+	}
+	var mainClaim db.CoverageClaimRecord
+	_ = json.Unmarshal([]byte(mainApprRes.Flatten()), &mainClaim)
+	if mainClaim.ApprovedBy != "human" || mainClaim.ApprovalState != db.CoverageApprovalApproved {
+		t.Fatalf("unexpected mainagent approved claim: %+v", mainClaim)
+	}
+
+	// Both approved N/A pairs reduce denominator and disappear from list_coverage_gaps and pending_na_claims.
+	ovAfter := planner.graphOverviewData()
+	domAfter := ovAfter["coverage"].(map[string]any)["domains"].(map[string]any)
+	if domAfter["not_applicable"] != 2 || domAfter["pending_not_applicable"] != 0 {
+		t.Fatalf("expected not_applicable=2 pending=0 after approvals, got %+v", domAfter)
+	}
+	if _, stillPending := domAfter["pending_na_claims"]; stillPending {
+		t.Fatalf("pending_na_claims should be omitted once all N/A claims are approved: %+v", domAfter["pending_na_claims"])
+	}
+	gapsAfter := callReadJSON(t, planner.listCoverageGaps(), `{"limit": 20}`).(map[string]any)["gaps"].([]any)
+	for _, raw := range gapsAfter {
+		g := raw.(map[string]any)
+		if g["domain"] == "business_logic" || g["domain"] == "file_deserialization" {
+			t.Fatalf("approved N/A domain leaked back into list_coverage_gaps: %+v", g)
+		}
 	}
 }
 

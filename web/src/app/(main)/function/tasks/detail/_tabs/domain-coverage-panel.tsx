@@ -12,6 +12,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
 import {
+  canApproveCoverageClaim,
   claimApprovalKind,
   DEFAULT_UI_COVERAGE_PAGE_SIZE,
   domainCoverageBannerState,
@@ -64,6 +65,9 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
   const [loading, setLoading] = React.useState<boolean>(true);
   const [selectedGap, setSelectedGap] = React.useState<CoverageGap | null>(null);
   const [selectedClaim, setSelectedClaim] = React.useState<CoverageClaimRecord | null>(null);
+  const [approvalNote, setApprovalNote] = React.useState<string>("");
+  const [approvingClaimId, setApprovingClaimId] = React.useState<number | null>(null);
+  const [approveError, setApproveError] = React.useState<string>("");
 
   const loadSummary = React.useCallback(async () => {
     try {
@@ -134,6 +138,30 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
     if (tab === "gaps") void loadGaps();
     else void loadClaims();
   }, [tab, loadSummary, loadGaps, loadClaims]);
+
+  const openClaimDetail = React.useCallback((claim: CoverageClaimRecord) => {
+    setSelectedClaim(claim);
+    setApprovalNote("");
+    setApproveError("");
+  }, []);
+
+  const handleApproveClaim = React.useCallback(async () => {
+    if (!selectedClaim || !canApproveCoverageClaim(selectedClaim)) return;
+    setApprovingClaimId(selectedClaim.id);
+    setApproveError("");
+    try {
+      const updated = await api.approveTaskCoverageClaim(taskId, selectedClaim.id, approvalNote);
+      setSelectedClaim(updated);
+      setApprovalNote("");
+      void loadSummary();
+      void loadClaims();
+      void loadGaps();
+    } catch (err) {
+      setApproveError(err instanceof Error && err.message ? err.message : t("app.dcApproveFailed"));
+    } finally {
+      setApprovingClaimId(null);
+    }
+  }, [selectedClaim, taskId, approvalNote, loadSummary, loadClaims, loadGaps, t]);
 
   const dom = coverage?.domain_coverage;
   if (!dom || !dom.enabled) {
@@ -540,7 +568,22 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                                 {c.approved_by ? ` (${c.approved_by})` : ""}
                               </Badge>
                             )}
-                            {appr === "pending" && <Badge variant="secondary">{t("app.dcApprovalPending")}</Badge>}
+                            {appr === "pending" && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <Badge variant="secondary">{t("app.dcApprovalPending")}</Badge>
+                                {canApproveCoverageClaim(c) && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="default"
+                                    className="h-6 px-2 text-xs"
+                                    onClick={() => openClaimDetail(c)}
+                                  >
+                                    {t("app.dcReviewApprove")}
+                                  </Button>
+                                )}
+                              </div>
+                            )}
                             {appr === "not_required" && (
                               <span className="text-muted-foreground">{t("app.dcApprovalNotRequired")}</span>
                             )}
@@ -551,7 +594,7 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                               size="sm"
                               variant="outline"
                               className="h-6 px-2 text-xs"
-                              onClick={() => setSelectedClaim(c)}
+                              onClick={() => openClaimDetail(c)}
                             >
                               {c.evidence_node_id ? `#${c.evidence_node_id} ${t("app.dcViewEvidence")}` : t("app.dcViewEvidence")}
                             </Button>
@@ -735,13 +778,41 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                     </pre>
                   )}
                   {selectedClaim.status === "not_applicable" && (
-                    <div>
-                      <div className="text-muted-foreground font-medium">{t("app.dcApprovedBy")}</div>
+                    <div className="flex flex-col gap-2">
                       <div>
-                        {selectedClaim.approved_by
-                          ? `${selectedClaim.approved_by} (${selectedClaim.approved_at || ""})`
-                          : t("app.dcApprovalPending")}
+                        <div className="text-muted-foreground font-medium">{t("app.dcApprovedBy")}</div>
+                        <div>
+                          {selectedClaim.approved_by
+                            ? `${selectedClaim.approved_by} (${selectedClaim.approved_at || ""})`
+                            : t("app.dcApprovalPending")}
+                        </div>
                       </div>
+                      {canApproveCoverageClaim(selectedClaim) && (
+                        <div className="bg-muted/40 flex flex-col gap-2 rounded-md border p-3">
+                          <label htmlFor="dc-approval-note" className="text-muted-foreground font-medium">
+                            {t("app.dcApprovalNoteLabel")}
+                          </label>
+                          <textarea
+                            id="dc-approval-note"
+                            rows={2}
+                            value={approvalNote}
+                            onChange={(e) => setApprovalNote(e.target.value)}
+                            placeholder={t("app.dcApprovalNotePlaceholder")}
+                            className="bg-background rounded-md border px-2.5 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2"
+                          />
+                          {approveError && <p className="text-destructive text-xs break-words">{approveError}</p>}
+                          <div className="flex justify-end">
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={approvingClaimId === selectedClaim.id}
+                              onClick={() => void handleApproveClaim()}
+                            >
+                              {approvingClaimId === selectedClaim.id ? t("app.dcApprovingNA") : t("app.dcApproveNA")}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                   {selectedClaim.blocked_until && (

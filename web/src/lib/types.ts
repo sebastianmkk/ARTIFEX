@@ -406,6 +406,8 @@ export interface CoverageGap {
   retry_after?: string;
   reason?: string;
   pending_na_approval?: boolean;
+  pending_na_claim_id?: number;
+  pending_na_evidence_node_id?: number;
 }
 
 export interface CoverageGapPage {

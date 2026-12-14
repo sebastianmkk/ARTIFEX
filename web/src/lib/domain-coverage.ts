@@ -45,6 +45,14 @@ export function claimApprovalKind(claim: Pick<CoverageClaimRecord, "status" | "a
   return "pending";
 }
 
+export function canApproveCoverageClaim(
+  claim: Pick<CoverageClaimRecord, "status" | "approval_state" | "approved_by" | "inherited" | "reason" | "evidence_node_id">,
+): boolean {
+  if (claim.inherited) return false;
+  if (claimApprovalKind(claim) !== "pending") return false;
+  return Boolean(claim.reason && claim.reason.trim().length > 0 && claim.evidence_node_id && claim.evidence_node_id > 0);
+}
+
 export function hasDomainCoverageInvariant(summary: DomainCoverageSummary): boolean {
   const sum = summary.covered + summary.partial + summary.blocked + summary.not_applicable + summary.untested;
   const pctOk = summary.pct === null || (summary.pct >= 0 && summary.pct <= 1);

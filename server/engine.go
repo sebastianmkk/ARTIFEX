@@ -160,6 +160,10 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+
+	// Optional overrides for deterministic reservation-renewal tests; 0 uses production defaults.
+	reservationTTL           time.Duration
+	reservationRenewInterval time.Duration
 }
 
 type taskRuntime struct {
@@ -561,6 +565,8 @@ type steerHooks struct {
 	limit int
 	// label resembles "worker-1 · #42" and is used only for logging.
 	label string
+	// onHeartbeat optionally renews active coverage reservations on tool activity.
+	onHeartbeat func()
 }
 
 // Default continuation count for thinking-only turns without text or tool calls, matching the SDK's
@@ -598,6 +604,9 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
+	if h.onHeartbeat != nil {
+		h.onHeartbeat()
+	}
 	if msg, ok := h.drain(); ok {
 		return true, locale.Text(locale.FromContext(ctx), "[Live planner correction]") + msg +
 			locale.Text(locale.FromContext(ctx), "\n(This is the planner's immediate instruction for this intent. The current tool call was not executed. Adjust the next action; this takes precedence over your current plan.)"), nil
@@ -609,6 +618,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.onHeartbeat != nil {
+		h.onHeartbeat()
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -902,6 +914,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// coalesces a burst; empty for time/heartbeat wakes).
 		triggers := t.drainTriggers()
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+		if taskIDInt > 0 && t.EffectiveDomainCoverage() {
+			_, _ = t.Store.RenewOpenIntentReservations(taskIDInt, e.coverageReservationTTL(t, nil))
+		}
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
@@ -1026,24 +1041,32 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
+	resTTL := e.coverageReservationTTL(t, worker)
+	stopLease, touchReservation := e.startIntentReservationLease(workCtx, t, intent.ID, resTTL, e.coverageReservationRenewInterval(resTTL))
+	defer stopLease()
+	emitWithLease := func(r db.Activity) {
+		emit(r)
+		touchReservation()
+	}
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
 	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
 	taskEmit := func(a db.Activity) {
 		nid := iid
 		a.NodeID, a.Worker = &nid, name
-		emit(a)
+		emitWithLease(a)
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
 	// Keep nudges outside the model_error retry loop: the continuation quota belongs to the whole intent,
 	// and another execution attempt must not reset it.
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
+		inner:       t.Guard.Hooks(),
+		drain:       func() (string, bool) { return e.drainSteer(iid) },
+		nudges:      &atomic.Int64{},
+		limit:       e.emptyTurnNudgeLimit(),
+		label:       label,
+		onHeartbeat: touchReservation,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
@@ -1051,9 +1074,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var wrote agent.WriteCounts
 	var err error
 	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emitWithLease, e.m.enrich, t.NotifyFinding, requestID, message)
 	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emitWithLease, e.m.enrich, t.NotifyFinding)
 	}
 	e.EndLLMCall(t.ID)
 	// Retry model_error outcomes with backoff only while this work still owns the intent and the task
@@ -1068,14 +1091,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if sleepCtx(workCtx, retryBackoff) {
 			break // Cancellation during backoff from termination/pause is handled by the branches below.
 		}
+		touchReservation()
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emitWithLease, e.m.enrich, t.NotifyFinding, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emitWithLease, e.m.enrich, t.NotifyFinding)
 		}
 		e.EndLLMCall(t.ID)
 	}
+	stopLease()
 	// Capture kill state before detachWork cancels workCtx. kill = this work's
 	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
 	// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER
@@ -1325,4 +1350,93 @@ func (e *Engine) claimNext(t *Task, name string) *db.Node {
 		}
 	}
 	return nil
+}
+
+func (e *Engine) coverageReservationTTL(t *Task, worker *agent.Worker) time.Duration {
+	if e.reservationTTL > 0 {
+		return e.reservationTTL
+	}
+	var workerTimeout, taskRemaining time.Duration
+	if worker != nil {
+		workerTimeout = worker.RunTimeout()
+	}
+	if dl := e.taskDeadline(t); dl > 0 {
+		if rem := time.Until(time.Unix(dl, 0)); rem > 0 {
+			taskRemaining = rem
+		}
+	}
+	return db.EffectiveCoverageReservationTTL(workerTimeout, taskRemaining)
+}
+
+func (e *Engine) coverageReservationRenewInterval(ttl time.Duration) time.Duration {
+	if e.reservationRenewInterval > 0 {
+		return e.reservationRenewInterval
+	}
+	interval := ttl / 4
+	if interval > 30*time.Minute {
+		interval = 30 * time.Minute
+	}
+	if interval <= 0 {
+		interval = 30 * time.Minute
+	}
+	return interval
+}
+
+func (e *Engine) startIntentReservationLease(parent context.Context, t *Task, intentID int64, ttl, interval time.Duration) (stop func(), touch func()) {
+	if t == nil || t.Store == nil || intentID <= 0 || !t.EffectiveDomainCoverage() {
+		return func() {}, func() {}
+	}
+	if ttl <= 0 {
+		ttl = db.DefaultCoverageReservationTTL
+	}
+	if interval <= 0 {
+		interval = e.coverageReservationRenewInterval(ttl)
+	}
+	_, _ = t.Store.RenewIntentReservations(intentID, ttl)
+
+	var lastRenew atomic.Int64
+	lastRenew.Store(time.Now().UnixNano())
+	throttle := interval / 2
+	if throttle > time.Minute {
+		throttle = time.Minute
+	}
+	touch = func() {
+		now := time.Now().UnixNano()
+		prev := lastRenew.Load()
+		if throttle > 0 && now-prev < throttle.Nanoseconds() {
+			return
+		}
+		if lastRenew.CompareAndSwap(prev, now) {
+			_, _ = t.Store.RenewIntentReservations(intentID, ttl)
+		}
+	}
+
+	leaseCtx, leaseCancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				if _, err := t.Store.RenewIntentReservations(intentID, ttl); err != nil {
+					log.Printf("[coverage] task %s intent #%d reservation renewal failed: %v", t.ID, intentID, err)
+				} else {
+					lastRenew.Store(time.Now().UnixNano())
+				}
+			}
+		}
+	}()
+
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			leaseCancel()
+			<-done
+		})
+	}
+	return stop, touch
 }

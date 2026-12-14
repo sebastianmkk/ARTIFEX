@@ -780,6 +780,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage/gaps", s.taskCoverageGaps)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage/claims", s.taskCoverageClaims)
+	mux.HandleFunc("POST /api/tasks/{id}/coverage/claims/{claimId}/approve", s.approveTaskCoverageClaim)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)

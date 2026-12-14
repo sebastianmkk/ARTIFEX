@@ -7,6 +7,7 @@ import (
 	"github.com/sebastianmkk/artifex/locale"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -331,6 +332,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetDomainCoverageEnabled(domCovEnabled)
 	tsx.SetRole(db.CoverageSourcePlanner)
 	tsx.SetMaxCoverageIntentsPerRound(DefaultMaxCoverageIntentsPerRound)
+	if tc := taskClockFrom(ctx); tc.DeadlineUnix > 0 {
+		if rem := time.Until(time.Unix(tc.DeadlineUnix, 0)); rem > 0 {
+			tsx.SetReservationTTL(db.EffectiveCoverageReservationTTL(0, rem))
+		}
+	}
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
 	if origin, _ := ts.OriginFactID(); origin > 0 {

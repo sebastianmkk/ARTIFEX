@@ -99,6 +99,10 @@ func isValidCoverageMethod(method string) bool {
 	return !weakMethodPlaceholders[strings.ToLower(m)]
 }
 
+func IsValidCoverageRationale(reason string) bool {
+	return isValidCoverageMethod(reason)
+}
+
 func normalizeVulnClassKey(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
@@ -688,46 +692,291 @@ WHERE id = $1`,
 	return existingID, err
 }
 
+type ApproveCoverageClaimInput struct {
+	TaskID     int64
+	ClaimID    int64
+	AssetID    int64
+	Domain     string
+	ApprovedBy string
+	ActorRole  string // planner | human
+	Reason     string
+	Language   locale.Lang
+}
+
+func isWorkerActorName(actor string) bool {
+	s := strings.ToLower(strings.TrimSpace(actor))
+	return s == CoverageSourceWorker || s == CoverageSourceAutomatic || strings.HasPrefix(s, "work#")
+}
+
 // ApproveCoverageClaim approves a pending not_applicable proposal for planner/human actors.
 func (s *AssetStore) ApproveCoverageClaim(taskID, claimID int64, approvedBy string) error {
-	approvedBy = strings.TrimSpace(approvedBy)
-	if taskID <= 0 || claimID <= 0 || approvedBy == "" {
-		return locale.Errorf("%w: task_id, claim_id, and approved_by are required", ErrCoverageClaimInvalid)
+	role := CoverageSourceHuman
+	if strings.EqualFold(strings.TrimSpace(approvedBy), CoverageSourcePlanner) {
+		role = CoverageSourcePlanner
+	} else if isWorkerActorName(approvedBy) {
+		role = CoverageSourceWorker
 	}
+	_, err := s.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
+		TaskID:     taskID,
+		ClaimID:    claimID,
+		ApprovedBy: approvedBy,
+		ActorRole:  role,
+	})
+	return err
+}
+
+// ApproveCoverageClaimRecord validates and approves a pending not_applicable claim,
+// preserving proposal evidence and appending the pre-approval snapshot to evidence_history.
+func (s *AssetStore) ApproveCoverageClaimRecord(in ApproveCoverageClaimInput) (*CoverageClaimRecord, error) {
+	approvedBy := strings.TrimSpace(in.ApprovedBy)
+	actorRole := strings.TrimSpace(in.ActorRole)
+	approvalNote := strings.TrimSpace(in.Reason)
+	inDomain := strings.TrimSpace(in.Domain)
+
+	if in.TaskID <= 0 || approvedBy == "" {
+		return nil, locale.Errorf("%w: task_id, claim_id, and approved_by are required", ErrCoverageClaimInvalid)
+	}
+	if in.ClaimID <= 0 && (in.AssetID <= 0 || !ValidCoverageDomain(inDomain)) {
+		return nil, locale.Errorf("%w: claim_id or (asset_id, domain) is required", ErrCoverageClaimInvalid)
+	}
+	if inDomain != "" && !ValidCoverageDomain(inDomain) {
+		return nil, locale.Errorf("%w: unknown domain %q", ErrCoverageClaimInvalid, inDomain)
+	}
+	if (actorRole != CoverageSourcePlanner && actorRole != CoverageSourceHuman) || isWorkerActorName(approvedBy) {
+		return nil, locale.Errorf("%w: only planner or human actors can approve not_applicable claims", ErrCoverageClaimInvalid)
+	}
+	if approvalNote != "" && !IsValidCoverageRationale(approvalNote) {
+		return nil, locale.Errorf("%w: approval reason must be concrete", ErrCoverageClaimInvalid)
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
-	if err := LockTaskEvidenceTx(tx, taskID); err != nil {
-		return err
+	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
+		return nil, err
 	}
-	enabled, err := DomainCoverageEnabledTx(tx, taskID)
+	enabled, err := DomainCoverageEnabledTx(tx, in.TaskID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !enabled {
-		return locale.Errorf("%w: domain coverage is disabled", ErrCoverageClaimInvalid)
+		return nil, locale.Errorf("%w: domain coverage is disabled for task %d", ErrCoverageDomainDisabled, in.TaskID)
 	}
-	var status, reason string
-	var evID sql.NullInt64
-	err = tx.QueryRow(`SELECT status, COALESCE(reason,''), evidence_node_id FROM coverage_claims WHERE id=$1 AND task_id=$2 FOR UPDATE`, claimID, taskID).Scan(&status, &reason, &evID)
+
+	var (
+		claimID          int64
+		assetID          int64
+		domain           string
+		status           string
+		existingOutcome  sql.NullString
+		existingEvID     sql.NullInt64
+		existingIntentID sql.NullInt64
+		existingMethod   sql.NullString
+		existingReason   sql.NullString
+		existingApprBy   sql.NullString
+		existingApprAt   sql.NullTime
+		existingSource   string
+		existingCreated  sql.NullString
+		existingHistory  []byte
+		existingUpdated  time.Time
+	)
+	const selectCols = `SELECT id, asset_id, domain, status, outcome, evidence_node_id, intent_id,
+       method, reason, approved_by, approved_at, source, created_by, evidence_history, updated_at
+FROM coverage_claims`
+	if in.ClaimID > 0 {
+		err = tx.QueryRow(selectCols+` WHERE id=$1 AND task_id=$2 FOR UPDATE`, in.ClaimID, in.TaskID).Scan(
+			&claimID, &assetID, &domain, &status, &existingOutcome, &existingEvID, &existingIntentID,
+			&existingMethod, &existingReason, &existingApprBy, &existingApprAt,
+			&existingSource, &existingCreated, &existingHistory, &existingUpdated,
+		)
+	} else {
+		err = tx.QueryRow(selectCols+` WHERE task_id=$1 AND asset_id=$2 AND domain=$3 FOR UPDATE`, in.TaskID, in.AssetID, inDomain).Scan(
+			&claimID, &assetID, &domain, &status, &existingOutcome, &existingEvID, &existingIntentID,
+			&existingMethod, &existingReason, &existingApprBy, &existingApprAt,
+			&existingSource, &existingCreated, &existingHistory, &existingUpdated,
+		)
+	}
 	if err == sql.ErrNoRows {
-		return locale.Errorf("%w: claim %d not found", ErrCoverageClaimInvalid, claimID)
+		if in.ClaimID > 0 {
+			return nil, locale.Errorf("%w: claim %d not found", ErrCoverageClaimNotFound, in.ClaimID)
+		}
+		return nil, locale.Errorf("%w: claim for (%d, %s) not found", ErrCoverageClaimNotFound, in.AssetID, inDomain)
 	}
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if (in.AssetID > 0 && assetID != in.AssetID) || (inDomain != "" && domain != inDomain) {
+		return nil, locale.Errorf("%w: claim %d does not match requested asset/domain", ErrCoverageClaimInvalid, claimID)
 	}
 	if status != CoverageStatusNotApplicable {
-		return locale.Errorf("%w: only not_applicable claims require approval", ErrCoverageClaimInvalid)
+		return nil, locale.Errorf("%w: only not_applicable claims require approval", ErrCoverageClaimInvalid)
 	}
-	if strings.TrimSpace(reason) == "" || !evID.Valid {
-		return locale.Errorf("%w: not_applicable approval requires concrete reason and evidence", ErrCoverageClaimInvalid)
+	if existingApprBy.Valid || existingApprAt.Valid {
+		return nil, locale.Errorf("%w: claim %d is already approved", ErrCoverageClaimAlreadyApproved, claimID)
 	}
-	if _, err := tx.Exec(`UPDATE coverage_claims SET approved_by=$2, approved_at=now(), updated_at=now() WHERE id=$1`, claimID, approvedBy); err != nil {
-		return err
+
+	var alreadyCovered bool
+	if err := tx.QueryRow(`WITH `+domainCoverageScopeCTE+`
+SELECT EXISTS (
+  SELECT 1 FROM coverage_claims c
+  JOIN context_tasks ctx ON ctx.task_id = c.task_id
+  WHERE c.asset_id = $2 AND c.domain = $3 AND c.status = 'covered'
+)`, in.TaskID, assetID, domain).Scan(&alreadyCovered); err != nil {
+		return nil, err
 	}
-	return tx.Commit()
+	if alreadyCovered {
+		return nil, locale.Errorf("%w: pair (%d, %s) is already covered in task context", ErrCoverageClaimDowngrade, assetID, domain)
+	}
+
+	scopedAssets, err := loadScopedAssetsTx(tx, in.Language, in.TaskID, []int64{assetID})
+	if err != nil {
+		return nil, err
+	}
+	asset := scopedAssets[assetID]
+	if !DomainApplicableToAsset(asset, domain) {
+		return nil, locale.Errorf("%w: domain %q is not applicable to asset %d (%s)", ErrCoverageClaimInvalid, domain, asset.ID, asset.Type)
+	}
+
+	proposalReason := strings.TrimSpace(existingReason.String)
+	if proposalReason == "" || !existingEvID.Valid || existingEvID.Int64 <= 0 {
+		return nil, locale.Errorf("%w: not_applicable approval requires concrete reason and evidence", ErrCoverageClaimInvalid)
+	}
+	_, nodeEv, _, err := verifyEvidenceNodeTx(tx, in.TaskID, existingEvID.Int64, assetID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(nodeEv) == "" {
+		return nil, locale.Errorf("%w: not_applicable approval requires concrete reason and evidence", ErrCoverageClaimInvalid)
+	}
+
+	var history []CoverageClaimHistoryEntry
+	if len(existingHistory) > 0 {
+		_ = json.Unmarshal(existingHistory, &history)
+	}
+	evIDCopy := existingEvID.Int64
+	prevEntry := CoverageClaimHistoryEntry{
+		Status:         status,
+		Outcome:        existingOutcome.String,
+		EvidenceNodeID: &evIDCopy,
+		Method:         existingMethod.String,
+		Reason:         proposalReason,
+		Source:         existingSource,
+		CreatedBy:      existingCreated.String,
+		RecordedAt:     existingUpdated.UTC(),
+	}
+	if existingIntentID.Valid {
+		v := existingIntentID.Int64
+		prevEntry.IntentID = &v
+	}
+	history = append(history, prevEntry)
+	histJSON, _ := json.Marshal(history)
+
+	nextReason := proposalReason
+	if approvalNote != "" && approvalNote != proposalReason {
+		nextReason = proposalReason + " | Approved: " + approvalNote
+	}
+
+	if _, err := tx.Exec(`
+UPDATE coverage_claims
+SET approved_by = $2,
+    approved_at = now(),
+    reason = $3,
+    evidence_history = $4::jsonb,
+    updated_at = now()
+WHERE id = $1`, claimID, approvedBy, nextReason, string(histJSON)); err != nil {
+		return nil, err
+	}
+
+	rec, err := loadCoverageClaimByIDTx(tx, in.TaskID, claimID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return rec, nil
+}
+
+func loadCoverageClaimByIDTx(tx *sql.Tx, taskID, claimID int64) (*CoverageClaimRecord, error) {
+	var rec CoverageClaimRecord
+	var evID, intentID sql.NullInt64
+	var approvedAt, lastAttemptAt, blockedUntil sql.NullTime
+	var historyRaw []byte
+	err := tx.QueryRow(`
+SELECT c.id, c.task_id, c.asset_id, a.type,
+       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS asset_label,
+       c.domain, c.status, COALESCE(c.outcome, ''),
+       c.evidence_node_id,
+       COALESCE(ev.kind, ''),
+       COALESCE(ev.payload->>'summary', ''),
+       COALESCE(CASE WHEN jsonb_typeof(ev.payload->'evidence') = 'object' THEN ev.payload->'evidence'->>'poc' ELSE ev.payload->>'evidence' END, ''),
+       COALESCE(ev.payload->>'confidence', ''),
+       c.intent_id,
+       COALESCE(it.payload->>'summary', ''),
+       COALESCE(c.method, ''),
+       COALESCE(c.reason, ''),
+       COALESCE(c.approved_by, ''),
+       c.approved_at,
+       c.attempt_count,
+       c.last_attempt_at,
+       c.blocked_until,
+       c.source,
+       COALESCE(c.created_by, ''),
+       c.evidence_history,
+       c.created_at,
+       c.updated_at
+FROM coverage_claims c
+JOIN assets a ON a.id = c.asset_id
+LEFT JOIN exploration_nodes ev ON ev.id = c.evidence_node_id
+LEFT JOIN exploration_nodes it ON it.id = c.intent_id
+WHERE c.id = $1 AND c.task_id = $2`, claimID, taskID).Scan(
+		&rec.ID, &rec.TaskID, &rec.AssetID, &rec.AssetType, &rec.AssetLabel,
+		&rec.Domain, &rec.Status, &rec.Outcome,
+		&evID, &rec.EvidenceKind, &rec.EvidenceSummary, &rec.EvidenceText, &rec.EvidenceConfidence,
+		&intentID, &rec.IntentSummary,
+		&rec.Method, &rec.Reason, &rec.ApprovedBy, &approvedAt,
+		&rec.AttemptCount, &lastAttemptAt, &blockedUntil,
+		&rec.Source, &rec.CreatedBy, &historyRaw, &rec.CreatedAt, &rec.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if evID.Valid {
+		v := evID.Int64
+		rec.EvidenceNodeID = &v
+	}
+	if intentID.Valid {
+		v := intentID.Int64
+		rec.IntentID = &v
+	}
+	if approvedAt.Valid {
+		v := approvedAt.Time
+		rec.ApprovedAt = &v
+	}
+	if lastAttemptAt.Valid {
+		v := lastAttemptAt.Time
+		rec.LastAttemptAt = &v
+	}
+	if blockedUntil.Valid {
+		v := blockedUntil.Time
+		rec.BlockedUntil = &v
+		rec.RetryAfter = &v
+	}
+	if rec.Status == CoverageStatusNotApplicable {
+		if rec.ApprovedBy != "" && rec.ApprovedAt != nil {
+			rec.ApprovalState = CoverageApprovalApproved
+		} else {
+			rec.ApprovalState = CoverageApprovalPending
+		}
+	} else {
+		rec.ApprovalState = CoverageApprovalNotRequired
+	}
+	if len(historyRaw) > 0 {
+		_ = json.Unmarshal(historyRaw, &rec.EvidenceHistory)
+	}
+	return &rec, nil
 }
 
 // RecordFactWithCoverage persists a fact node, its anchors, its intent->yields->fact edge,
@@ -877,6 +1126,9 @@ VALUES ($1, 'fact', $2, 5, 'confirmed', $3) RETURNING id`,
 		for _, c := range claims {
 			if c.Status == CoverageStatusCovered && !anchorSet[c.AssetID] {
 				return 0, locale.Errorf("%w: covered claim asset %d must be included in fact asset_ids", ErrCoverageClaimInvalid, c.AssetID)
+			}
+			if c.Status == CoverageStatusNotApplicable && !anchorSet[c.AssetID] {
+				return 0, locale.Errorf("%w: not_applicable claim asset %d must be included in fact asset_ids", ErrCoverageClaimInvalid, c.AssetID)
 			}
 			evPtr := &factID
 			if _, err := upsertCoverageClaimTx(tx, scopedAssets[c.AssetID], CoverageClaimInput{
@@ -1146,18 +1398,94 @@ VALUES ($1, 'intent', $2, $3, 'open', $4) RETURNING id`,
 	}
 
 	if len(targets) > 0 {
-		expiresAt := time.Now().UTC().Add(ttl)
+		ttlSecs := ttl.Seconds()
 		for _, ct := range targets {
 			if _, err := tx.Exec(`
 INSERT INTO coverage_reservations(task_id, asset_id, domain, intent_id, expires_at)
-VALUES ($1, $2, $3, $4, $5)`,
-				in.TaskID, ct.AssetID, ct.Domain, intentID, expiresAt); err != nil {
+VALUES ($1, $2, $3, $4, now() + ($5::double precision * interval '1 second'))`,
+				in.TaskID, ct.AssetID, ct.Domain, intentID, ttlSecs); err != nil {
 				return 0, locale.Errorf("%w: %s", ErrCoverageReservationConflict, err.Error())
 			}
 		}
 	}
 
 	return intentID, tx.Commit()
+}
+
+func isActiveIntentState(state string) bool {
+	return state == "open" || state == "running" || state == "paused"
+}
+
+func renewIntentReservationsTx(tx *sql.Tx, intentID int64, ttl time.Duration) (int64, error) {
+	if ttl <= 0 {
+		ttl = DefaultCoverageReservationTTL
+	}
+	res, err := tx.Exec(`
+UPDATE coverage_reservations
+SET expires_at = GREATEST(expires_at, now() + ($2::double precision * interval '1 second'))
+WHERE intent_id = $1`, intentID, ttl.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// RenewIntentReservations extends active coverage reservations for one non-terminal intent,
+// locking the intent row first to serialize cleanly against terminal reservation release.
+func (s *ExplorationStore) RenewIntentReservations(intentID int64, ttl time.Duration) (int64, error) {
+	if s == nil || s.db == nil || intentID <= 0 {
+		return 0, nil
+	}
+	if ttl <= 0 {
+		ttl = DefaultCoverageReservationTTL
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var state string
+	err = tx.QueryRow(`
+SELECT state FROM exploration_nodes
+WHERE id=$1 AND exploration_id=$2 AND kind='intent'
+FOR UPDATE`, intentID, s.expID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !isActiveIntentState(state)) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, err := renewIntentReservationsTx(tx, intentID, ttl)
+	if err != nil {
+		return 0, err
+	}
+	return n, tx.Commit()
+}
+
+// RenewOpenIntentReservations extends live (unexpired) reservations held by queued open intents
+// in an active task without resurrecting stale or dead reservations.
+func (s *ExplorationStore) RenewOpenIntentReservations(taskID int64, ttl time.Duration) (int64, error) {
+	if s == nil || s.db == nil || taskID <= 0 {
+		return 0, nil
+	}
+	if ttl <= 0 {
+		ttl = DefaultCoverageReservationTTL
+	}
+	res, err := s.db.Exec(`
+WITH live_open AS (
+  SELECT id FROM exploration_nodes
+  WHERE exploration_id = $2 AND kind = 'intent' AND state = 'open'
+  FOR UPDATE SKIP LOCKED
+)
+UPDATE coverage_reservations r
+SET expires_at = GREATEST(r.expires_at, now() + ($3::double precision * interval '1 second'))
+FROM live_open o
+WHERE r.task_id = $1 AND r.intent_id = o.id AND r.expires_at > now()`,
+		taskID, s.expID, ttl.Seconds())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func purgeStaleReservationsTx(tx *sql.Tx, taskID int64) error {
@@ -1201,16 +1529,16 @@ func ReacquireIntentReservationsTx(tx *sql.Tx, expID, intentID int64, strict boo
 	if err := purgeStaleReservationsTx(tx, taskID); err != nil {
 		return err
 	}
-	expiresAt := time.Now().UTC().Add(DefaultCoverageReservationTTL)
+	ttlSecs := DefaultCoverageReservationTTL.Seconds()
 	for _, ct := range parsed.CoverageTargets {
 		if ct.AssetID <= 0 || !ValidCoverageDomain(ct.Domain) {
 			continue
 		}
 		res, err := tx.Exec(`
 INSERT INTO coverage_reservations(task_id, asset_id, domain, intent_id, expires_at)
-VALUES ($1,$2,$3,$4,$5)
+VALUES ($1,$2,$3,$4,now() + ($5::double precision * interval '1 second'))
 ON CONFLICT (task_id, asset_id, domain) DO NOTHING`,
-			taskID, ct.AssetID, ct.Domain, intentID, expiresAt)
+			taskID, ct.AssetID, ct.Domain, intentID, ttlSecs)
 		if err != nil {
 			return err
 		}
@@ -1218,7 +1546,10 @@ ON CONFLICT (task_id, asset_id, domain) DO NOTHING`,
 			var holder int64
 			if err := tx.QueryRow(`SELECT intent_id FROM coverage_reservations WHERE task_id=$1 AND asset_id=$2 AND domain=$3`, taskID, ct.AssetID, ct.Domain).Scan(&holder); err == nil {
 				if holder == intentID {
-					_, _ = tx.Exec(`UPDATE coverage_reservations SET expires_at=$4 WHERE task_id=$1 AND asset_id=$2 AND domain=$3`, taskID, ct.AssetID, ct.Domain, expiresAt)
+					_, _ = tx.Exec(`
+UPDATE coverage_reservations
+SET expires_at = GREATEST(expires_at, now() + ($4::double precision * interval '1 second'))
+WHERE task_id=$1 AND asset_id=$2 AND domain=$3`, taskID, ct.AssetID, ct.Domain, ttlSecs)
 				} else if strict {
 					return locale.Errorf("%w: pair (%d, %s) is already reserved by intent #%d", ErrCoverageReservationConflict, ct.AssetID, ct.Domain, holder)
 				}
