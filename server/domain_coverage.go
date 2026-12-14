@@ -354,19 +354,29 @@ func (s *Server) approveTaskCoverageClaim(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	if r.Body != nil {
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, "invalid approval request body")
-			return
-		} else if err == nil {
-			var extra any
-			if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-				writeErr(w, http.StatusBadRequest, "invalid approval request body")
-				return
-			}
-		}
+	if r.Body == nil {
+		writeErr(w, http.StatusBadRequest, "invalid approval request body")
+		return
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid approval request body")
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "invalid approval request body")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		writeErr(w, http.StatusBadRequest, "approval reason is required")
+		return
+	}
+	if !db.IsValidCoverageRationale(reason) {
+		writeErr(w, http.StatusBadRequest, "approval reason must be concrete and non-empty")
+		return
 	}
 
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -375,7 +385,7 @@ func (s *Server) approveTaskCoverageClaim(w http.ResponseWriter, r *http.Request
 		ClaimID:    claimID,
 		ApprovedBy: actor,
 		ActorRole:  db.CoverageSourceHuman,
-		Reason:     strings.TrimSpace(req.Reason),
+		Reason:     reason,
 		Language:   responseLanguage(w),
 	})
 	if err != nil {

@@ -58,3 +58,33 @@ export function hasDomainCoverageInvariant(summary: DomainCoverageSummary): bool
   const pctOk = summary.pct === null || (summary.pct >= 0 && summary.pct <= 1);
   return sum === summary.applicable && pctOk;
 }
+
+export const MIN_COVERAGE_APPROVAL_REASON_CHARS = 5;
+
+const WEAK_COVERAGE_APPROVAL_REASONS = new Set([
+  "n/a",
+  "na",
+  "none",
+  "null",
+  "unknown",
+  "tested",
+  "checked",
+  "done",
+  "ok",
+  "-",
+]);
+
+// Mirrors the backend rationale rule: 5+ trimmed codepoints and no placeholder filler.
+export function isValidCoverageApprovalReason(reason: string | null | undefined): boolean {
+  const trimmed = (reason ?? "").trim();
+  if (Array.from(trimmed).length < MIN_COVERAGE_APPROVAL_REASON_CHARS) return false;
+  return !WEAK_COVERAGE_APPROVAL_REASONS.has(trimmed.toLowerCase());
+}
+
+export function buildCoverageApprovalPayload(reason: string): { reason: string } {
+  const trimmed = reason.trim();
+  if (!isValidCoverageApprovalReason(trimmed)) {
+    throw new Error("A concrete approval rationale is required");
+  }
+  return { reason: trimmed };
+}

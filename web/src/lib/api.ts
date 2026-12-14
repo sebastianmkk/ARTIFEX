@@ -11,6 +11,7 @@ import type { ChatMention } from "@/lib/chat-mentions";
 import type { TaskRetentionInput, TaskRetentionSettings } from "@/lib/task-retention";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import { buildCoverageApprovalPayload } from "@/lib/domain-coverage";
 import type {
   APIKeyMetadata,
   CreateAPIKeyInput,
@@ -445,11 +446,15 @@ export const api = {
     const qs = q.toString();
     return get<CoverageClaimPage>(`/tasks/${id}/coverage/claims${qs ? `?${qs}` : ""}`);
   },
-  approveTaskCoverageClaim: (id: string, claimId: number, reason?: string) =>
-    post<CoverageClaimRecord>(
-      `/tasks/${id}/coverage/claims/${claimId}/approve`,
-      reason?.trim() ? { reason: reason.trim() } : {},
-    ),
+  approveTaskCoverageClaim: (id: string, claimId: number, reason: string) => {
+    let payload: { reason: string };
+    try {
+      payload = buildCoverageApprovalPayload(reason);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return post<CoverageClaimRecord>(`/tasks/${id}/coverage/claims/${claimId}/approve`, payload);
+  },
   // Coverage graph includes in-scope assets plus connecting root/company nodes, with tested/in_scope flags.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
   // Global llm_usage aggregates for the new dashboard token view: per-profile totals and daily buckets.

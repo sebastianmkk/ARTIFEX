@@ -840,6 +840,23 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
+	// Renew queued open-intent leases so long planner gaps cannot drop live reservations.
+	openLeaseTicker := time.NewTicker(e.coverageReservationRenewInterval(e.coverageReservationTTL(t, nil)))
+	defer openLeaseTicker.Stop()
+
+	renewQueuedOpen := func() {
+		if !t.EffectiveDomainCoverage() || e.IsPaused(t.ID) || e.IsDeleting(t.ID) || e.isSettling(t.ID) ||
+			!e.taskActivationAllowed(t) || isTerminalStatus(t.lifecycleSnapshot().Status) || !e.ReadyFor(t) {
+			return
+		}
+		taskIDInt, err := strconv.ParseInt(t.ID, 10, 64)
+		if err != nil || taskIDInt <= 0 || !e.beginTaskOperation(t.ID) {
+			return
+		}
+		defer e.decInflight(t.ID)
+		_, _ = t.Store.RenewOpenIntentReservations(taskIDInt, e.coverageReservationTTL(t, nil))
+	}
+
 	// runRound executes planning with debounce and guards; src distinguishes trigger sources in logs.
 	runRound := func(src string) {
 		// debounce: coalesce a burst of changes into one planning round
@@ -882,14 +899,18 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// This branch is pure Go, with no LLM calls or planning-round markers.
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // Discard accumulated done/finding triggers to prevent unbounded growth in long goalless sessions.
-			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// No open or running intents remain: finish with a guarded compare-and-swap to avoid overwriting
-				// concurrent pause, deletion, or timeout-settlement transitions.
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf(locale.Text(locale.FromContext(ctx), "[goalless] task %s could not persist done state: %v"), t.ID, err)
-				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: locale.Text(locale.FromContext(ctx), "All goals were met and the directly submitted intent finished; task complete")})
+			if active, err := t.Store.HasActiveIntent(); err == nil {
+				if !active {
+					// No open or running intents remain: finish with a guarded compare-and-swap to avoid overwriting
+					// concurrent pause, deletion, or timeout-settlement transitions.
+					if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
+						log.Printf(locale.Text(locale.FromContext(ctx), "[goalless] task %s could not persist done state: %v"), t.ID, err)
+					} else if won {
+						e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+							Summary: locale.Text(locale.FromContext(ctx), "All goals were met and the directly submitted intent finished; task complete")})
+					}
+				} else {
+					renewQueuedOpen() // Queued intents keep their leases alive without a planning round.
 				}
 			}
 			return // The goalless branch never enters planner.Plan.
@@ -948,6 +969,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-heartbeat.C:
 			// Periodic fallback for deadlocks, supervision of active workers through steer/kill, and reassessment.
 			runRound("heartbeat")
+		case <-openLeaseTicker.C:
+			renewQueuedOpen()
+			continue // Lease upkeep is not a planning trigger: keep the heartbeat interval intact.
 		}
 		// Rearm after every edge or heartbeat wake; any planning trigger restarts the idle interval.
 		resetPlannerTimer(heartbeat, interval)

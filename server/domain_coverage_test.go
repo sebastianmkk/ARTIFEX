@@ -531,13 +531,13 @@ func TestDomainCoverageApproveClaimAPIAuthAndValidation(t *testing.T) {
 	}
 
 	// Non-N/A claim -> 400; missing claim -> 404; intercepted asset -> 403.
-	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, authClaimID), jwtToken, `{}`); r.Code != http.StatusBadRequest {
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, authClaimID), jwtToken, `{"reason":"Verified the covered claim needs no approval"}`); r.Code != http.StatusBadRequest {
 		t.Fatalf("covered claim approval expected 400, got %d: %s", r.Code, r.Body.String())
 	}
-	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/99999999/approve", taskDTO.ID), jwtToken, `{}`); r.Code != http.StatusNotFound {
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/99999999/approve", taskDTO.ID), jwtToken, `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusNotFound {
 		t.Fatalf("missing claim expected 404, got %d: %s", r.Code, r.Body.String())
 	}
-	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, denyClaimID), jwtToken, `{}`); r.Code != http.StatusForbidden {
+	if r := keyRequest(t, h, "POST", fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, denyClaimID), jwtToken, `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusForbidden {
 		t.Fatalf("intercepted asset approval expected 403, got %d: %s", r.Code, r.Body.String())
 	}
 
@@ -557,7 +557,7 @@ func TestDomainCoverageApproveClaimAPIAuthAndValidation(t *testing.T) {
 	}
 
 	// Second approval on already-approved claim -> 409 Conflict.
-	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{}`); r.Code != http.StatusConflict {
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusConflict {
 		t.Fatalf("duplicate approval expected 409, got %d: %s", r.Code, r.Body.String())
 	}
 
@@ -835,5 +835,262 @@ func TestDomainCoverageEngineLongRunningReservationRenewalAndConcurrentStop(t *t
 	}
 	if killedNode, _ := taskObj.Store.GetNode(killIntentID); killedNode == nil || killedNode.State != "stopped" {
 		t.Fatalf("killed intent expected state=stopped, got %+v", killedNode)
+	}
+}
+
+func TestDomainCoverageApproveClaimAPIRequiresConcreteReason(t *testing.T) {
+	s := keyTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.ctx = ctx
+	h := s.Handler()
+	jwtToken := mintTestAdminJWT(t, s.jwtKey)
+
+	rec := keyRequest(t, h, "POST", "/api/tasks", jwtToken, `{"name":"approve-reason","description":"d","goal":"g","coverage_enabled":true,"domain_coverage_enabled":true}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create task got %d: %s", rec.Code, rec.Body.String())
+	}
+	var taskDTO TaskDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &taskDTO)
+	taskObj, _ := s.m.Task(taskDTO.ID)
+	tid, _ := strconv.ParseInt(taskDTO.ID, 10, 64)
+
+	as := s.m.Assets()
+	suffix := fmt.Sprintf("approve-reason-%d.test", time.Now().UnixNano())
+	if _, err := as.AddAgentScope(tid, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	var epID int64
+	if err := s.m.pg.QueryRow(`INSERT INTO assets(type, domain, root_domain, url, method) VALUES ('endpoint', $1, $1, $2, 'GET') RETURNING id`,
+		suffix, "https://"+suffix+"/health").Scan(&epID); err != nil {
+		t.Fatal(err)
+	}
+	intentID, err := taskObj.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, Summary: "check health endpoint",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "business_logic"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskObj.Store.RecordFactWithCoverage(db.RecordFactWithCoverageInput{
+		TaskID: tid, ExplorationID: taskObj.ExpID, IntentID: intentID, OwnerNodeID: intentID,
+		Role: db.CoverageSourceWorker, Worker: "work#1",
+		Summary: "health returns static ok", Evidence: `GET /health -> 200 {"ok":true}`, Confidence: "observed",
+		AssetIDs: []int64{epID},
+		Claims:   []db.FactCoverageClaimInput{{AssetID: epID, Domain: "business_logic", Status: db.CoverageStatusNotApplicable, Reason: "stateless liveness check"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := taskObj.Store.SetIntentState(intentID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	var claimID int64
+	if err := s.m.pg.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain='business_logic'`, tid, epID).Scan(&claimID); err != nil {
+		t.Fatal(err)
+	}
+	approvePath := fmt.Sprintf("/api/tasks/%s/coverage/claims/%d/approve", taskDTO.ID, claimID)
+	pendingApproval := func() bool {
+		var approved bool
+		if err := s.m.pg.QueryRow(`SELECT approved_by IS NOT NULL FROM coverage_claims WHERE id=$1`, claimID).Scan(&approved); err != nil {
+			t.Fatalf("claim state: %v", err)
+		}
+		return !approved
+	}
+
+	// Existing authorization/flag guards must answer before body parsing.
+	if r := keyRequest(t, h, "POST", approvePath, "", `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated approve expected 401, got %d: %s", r.Code, r.Body.String())
+	}
+	tasksReadKey := createTestAPIKey(t, h, jwtToken, "tr-reason", []string{scopeTasksRead})
+	if r := keyRequest(t, h, "POST", approvePath, tasksReadKey, `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusForbidden {
+		t.Fatalf("tasks:read key expected 403, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "PATCH", "/api/tasks/"+taskDTO.ID, jwtToken, `{"domain_coverage_enabled":false}`); r.Code != http.StatusOK {
+		t.Fatalf("disable flag failed: %d %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{"reason":"Verified static JSON liveness response"}`); r.Code != http.StatusConflict {
+		t.Fatalf("disabled flag expected 409, got %d: %s", r.Code, r.Body.String())
+	}
+	if r := keyRequest(t, h, "PATCH", "/api/tasks/"+taskDTO.ID, jwtToken, `{"domain_coverage_enabled":true}`); r.Code != http.StatusOK {
+		t.Fatalf("re-enable flag failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Every non-concrete body must be rejected with 400 and leave the claim pending.
+	for _, tc := range []struct{ name, body string }{
+		{"empty body", ""},
+		{"empty object", `{}`},
+		{"whitespace reason", `{"reason":"   "}`},
+		{"weak reason", `{"reason":"ok"}`},
+		{"trailing tokens", `{"reason":"Verified static JSON liveness response"} {"reason":"again"}`},
+	} {
+		if r := keyRequest(t, h, "POST", approvePath, jwtToken, tc.body); r.Code != http.StatusBadRequest {
+			t.Fatalf("%s expected 400, got %d: %s", tc.name, r.Code, r.Body.String())
+		}
+		if !pendingApproval() {
+			t.Fatalf("%s must not mutate the pending claim", tc.name)
+		}
+	}
+
+	// A concrete reason still approves the claim.
+	if r := keyRequest(t, h, "POST", approvePath, jwtToken, `{"reason":"Verified static JSON liveness response has no workflow"}`); r.Code != http.StatusOK {
+		t.Fatalf("valid approval expected 200, got %d: %s", r.Code, r.Body.String())
+	}
+	var approvedState string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(approved_by,'') FROM coverage_claims WHERE id=$1`, claimID).Scan(&approvedState); err != nil {
+		t.Fatal(err)
+	}
+	if approvedState == "" {
+		t.Fatal("valid approval did not record approved_by")
+	}
+}
+
+func TestDomainCoverageEngineQueuedOpenLeaseRenewalWithoutPlannerRounds(t *testing.T) {
+	s := keyTestServer(t)
+	setupCtx, setupCancel := context.WithCancel(context.Background())
+	setupCancel()
+	s.ctx = setupCtx
+	runCtx, runCancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		runCancel()
+		s.engine.StopAll()
+	})
+	s.engine.reservationTTL = 220 * time.Millisecond
+	s.engine.reservationRenewInterval = 40 * time.Millisecond
+	// Dummy runtime so the readiness gate passes without any real provider.
+	s.engine.SetAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return &agent.Planner{}, &agent.Worker{} })
+
+	h := s.Handler()
+	jwtToken := mintTestAdminJWT(t, s.jwtKey)
+	createCovTask := func(name string) (TaskDTO, *Task, int64) {
+		t.Helper()
+		rec := keyRequest(t, h, "POST", "/api/tasks", jwtToken,
+			fmt.Sprintf(`{"name":%q,"description":"d","goal":"g","coverage_enabled":true,"domain_coverage_enabled":true}`, name))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s got %d: %s", name, rec.Code, rec.Body.String())
+		}
+		var dto TaskDTO
+		_ = json.Unmarshal(rec.Body.Bytes(), &dto)
+		taskObj, ok := s.m.Task(dto.ID)
+		if !ok {
+			t.Fatalf("task %s not registered", dto.ID)
+		}
+		tid, _ := strconv.ParseInt(dto.ID, 10, 64)
+		return dto, taskObj, tid
+	}
+
+	_, activeTask, activeTID := createCovTask("queued-lease")
+	// Goalless task: the planner branch never runs, so no planning rounds fire.
+	if _, err := s.m.pg.Exec(`UPDATE exploration_nodes SET state='met' WHERE exploration_id=$1 AND kind='goal'`, activeTask.ExpID); err != nil {
+		t.Fatal(err)
+	}
+	suffix := fmt.Sprintf("queued-lease-%d.test", time.Now().UnixNano())
+	as := s.m.Assets()
+	if _, err := as.AddAgentScope(activeTID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	var epID int64
+	if err := s.m.pg.QueryRow(`INSERT INTO assets(type, domain, root_domain, url, method) VALUES ('endpoint', $1, $1, $2, 'POST') RETURNING id`,
+		suffix, "https://"+suffix+"/slow").Scan(&epID); err != nil {
+		t.Fatal(err)
+	}
+	queuedIntent, err := activeTask.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: activeTID, ExplorationID: activeTask.ExpID, Summary: "queued xss work",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "xss"}},
+		ReservationTTL:  220 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A paused task running its loop must not renew its reservation; it must expire cleanly.
+	pausedDTO, pausedTask, pausedTID := createCovTask("paused-stale-lease")
+	if _, err := as.AddAgentScope(pausedTID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	staleIntent, err := pausedTask.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: pausedTID, ExplorationID: pausedTask.ExpID, Summary: "stale paused work",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "xss"}},
+		ReservationTTL:  160 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := keyRequest(t, h, "POST", "/api/tasks/"+pausedDTO.ID+"/control", jwtToken, `{"action":"pause"}`); r.Code != http.StatusOK {
+		t.Fatalf("pause %s got %d: %s", pausedDTO.ID, r.Code, r.Body.String())
+	}
+
+	// Drain creation-time wakes so both loops start idle, then run plannerLoop on both tasks.
+	for _, tk := range []*Task{activeTask, pausedTask} {
+		select {
+		case <-tk.notify:
+		default:
+		}
+	}
+	// Pin short leases immediately before the loops start so only active renewal keeps activeTask alive.
+	if _, err := s.m.pg.Exec(`UPDATE coverage_reservations SET expires_at = now() + interval '220 milliseconds' WHERE intent_id=$1`, queuedIntent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE coverage_reservations SET expires_at = now() + interval '160 milliseconds' WHERE intent_id=$1`, staleIntent); err != nil {
+		t.Fatal(err)
+	}
+	var initialExpiresAt time.Time
+	if err := s.m.pg.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, queuedIntent).Scan(&initialExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	loopDone := make(chan struct{})
+	pausedLoopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		s.engine.plannerLoop(runCtx, activeTask)
+	}()
+	go func() {
+		defer close(pausedLoopDone)
+		s.engine.plannerLoop(runCtx, pausedTask)
+	}()
+
+	time.Sleep(700 * time.Millisecond) // > 3 lease TTLs
+
+	var renewedExpiresAt time.Time
+	var stillValid bool
+	if err := s.m.pg.QueryRow(`SELECT expires_at, expires_at > now() FROM coverage_reservations WHERE intent_id=$1`, queuedIntent).Scan(&renewedExpiresAt, &stillValid); err != nil {
+		t.Fatalf("queued intent reservation vanished: %v", err)
+	}
+	if !stillValid || !renewedExpiresAt.After(initialExpiresAt) {
+		t.Fatalf("queued open intent lease was not renewed past its TTL: initial=%v renewed=%v valid=%v", initialExpiresAt, renewedExpiresAt, stillValid)
+	}
+	var rounds int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM activity WHERE exploration_id=$1 AND kind='round'`, activeTask.ExpID).Scan(&rounds); err != nil {
+		t.Fatal(err)
+	}
+	if rounds != 0 {
+		t.Fatalf("queued lease renewal must not fire planning rounds, got %d", rounds)
+	}
+	var staleExpired bool
+	if err := s.m.pg.QueryRow(`SELECT expires_at <= now() FROM coverage_reservations WHERE intent_id=$1`, staleIntent).Scan(&staleExpired); err != nil || !staleExpired {
+		t.Fatalf("paused task stale reservation should expire without renewal: expired=%v err=%v", staleExpired, err)
+	}
+
+	// The paused task's dead reservation is purged on the next write and never touches the active lease.
+	if _, err := pausedTask.Store.CreateIntentWithCoverage(db.CreateIntentWithCoverageInput{
+		TaskID: pausedTID, ExplorationID: pausedTask.ExpID, Summary: "takes over stale paused pair",
+		CoverageTargets: []db.CoverageTarget{{AssetID: epID, Domain: "xss"}},
+	}); err != nil {
+		t.Fatalf("paused task stale reservation should be purged for a new intent: %v", err)
+	}
+	var staleRows int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, staleIntent).Scan(&staleRows); err != nil || staleRows != 0 {
+		t.Fatalf("paused task stale reservation should be purged, rows=%d err=%v", staleRows, err)
+	}
+	var activeStillValid bool
+	if err := s.m.pg.QueryRow(`SELECT expires_at > now() FROM coverage_reservations WHERE intent_id=$1`, queuedIntent).Scan(&activeStillValid); err != nil || !activeStillValid {
+		t.Fatalf("active queued lease must survive the paused task purge: valid=%v err=%v", activeStillValid, err)
+	}
+	runCancel()
+	for _, ch := range []chan struct{}{loopDone, pausedLoopDone} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatal("planner loop did not exit on cancel")
+		}
 	}
 }

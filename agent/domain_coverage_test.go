@@ -454,6 +454,64 @@ func TestAgentDomainCoverageToolsEndToEnd(t *testing.T) {
 			t.Fatalf("approved N/A domain leaked back into list_coverage_gaps: %+v", g)
 		}
 	}
+
+	// 8. Worker re-proposing N/A via record_fact after approval keeps the approval, the denominator and versioned history.
+	businessClaim := func() db.CoverageClaimRecord {
+		t.Helper()
+		page, err := as.ListCoverageClaims(task.ID, db.CoverageClaimFilter{Domain: "business_logic"})
+		if err != nil {
+			t.Fatalf("list business_logic claims: %v", err)
+		}
+		for _, c := range page.Claims {
+			if c.AssetID == epID && c.Domain == "business_logic" && !c.Inherited {
+				return c
+			}
+		}
+		t.Fatalf("business_logic claim for asset %d not found: %+v", epID, page.Claims)
+		return db.CoverageClaimRecord{}
+	}
+	approvedBefore := businessClaim()
+	if approvedBefore.ApprovalState != db.CoverageApprovalApproved || approvedBefore.EvidenceNodeID == nil || len(approvedBefore.EvidenceHistory) != 1 {
+		t.Fatalf("unexpected pre-reproposal claim: %+v", approvedBefore)
+	}
+	reproRes, err := worker.recordFact().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{
+		"intent_id": %d,
+		"summary": "Login endpoint re-checked after approval",
+		"evidence": "POST /login with multipart body -> 415 unsupported media type",
+		"confidence": "observed",
+		"asset_ids": [%d],
+		"coverage": [{
+			"asset_id": %d,
+			"domain": "business_logic",
+			"status": "not_applicable",
+			"reason": "re-checked after approval: still no multi-step workflow"
+		}]
+	}`, naIntentID, epID, epID)), nil)
+	if err != nil || reproRes.IsError {
+		t.Fatalf("worker re-proposal after approval failed: err=%v res=%s", err, reproRes.Flatten())
+	}
+	approvedAfter := businessClaim()
+	if approvedAfter.ApprovalState != db.CoverageApprovalApproved || approvedAfter.ApprovedBy != "planner" || approvedAfter.ApprovedAt == nil {
+		t.Fatalf("re-proposal must preserve the approved state: %+v", approvedAfter)
+	}
+	if approvedAfter.EvidenceNodeID == nil || *approvedAfter.EvidenceNodeID != *approvedBefore.EvidenceNodeID {
+		t.Fatalf("re-proposal must preserve the approved evidence node: before=%+v after=%+v", approvedBefore.EvidenceNodeID, approvedAfter.EvidenceNodeID)
+	}
+	if len(approvedAfter.EvidenceHistory) != len(approvedBefore.EvidenceHistory)+1 {
+		t.Fatalf("re-proposal must append exactly one history entry: %+v", approvedAfter.EvidenceHistory)
+	}
+	if first := approvedAfter.EvidenceHistory[0]; first.Action != "proposed" || first.ApprovalState != db.CoverageApprovalPending {
+		t.Fatalf("original proposal history entry lost its action/approval state: %+v", first)
+	}
+	lastEntry := approvedAfter.EvidenceHistory[len(approvedAfter.EvidenceHistory)-1]
+	if lastEntry.Action != "reproposal_while_approved" || lastEntry.Status != db.CoverageStatusNotApplicable ||
+		lastEntry.Reason != "re-checked after approval: still no multi-step workflow" || lastEntry.ApprovalState != db.CoverageApprovalPending {
+		t.Fatalf("unexpected re-proposal history entry: %+v", lastEntry)
+	}
+	domRepro := planner.graphOverviewData()["coverage"].(map[string]any)["domains"].(map[string]any)
+	if domRepro["not_applicable"] != 2 || domRepro["pending_not_applicable"] != 0 {
+		t.Fatalf("re-proposal must not change the denominator: %+v", domRepro)
+	}
 }
 
 type failingRecorderStub struct{ err error }

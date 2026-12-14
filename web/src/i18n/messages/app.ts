@@ -98,8 +98,10 @@ export const en = {
   dcReviewApprove: "Review",
   dcApproveNA: "Approve N/A",
   dcApprovingNA: "Approving…",
-  dcApprovalNoteLabel: "Approval rationale (optional)",
-  dcApprovalNotePlaceholder: "Optional verification note confirming why the evidence supports not_applicable",
+  dcApprovalNoteLabel: "Approval rationale (required)",
+  dcApprovalNotePlaceholder: "Explain why the verified evidence confirms not_applicable",
+  dcApprovalReasonRequired: "A concrete approval rationale is required (at least 5 characters)",
+  dcRevokedBy: "Revoked by",
   dcApproveFailed: "Failed to approve claim",
 };
 
@@ -201,8 +203,10 @@ export const zh: Record<keyof typeof en, string> = {
   dcReviewApprove: "審核",
   dcApproveNA: "核准不適用",
   dcApprovingNA: "核准中…",
-  dcApprovalNoteLabel: "核准說明（選填）",
-  dcApprovalNotePlaceholder: "選填：說明證據為何支持標記為不適用",
+  dcApprovalNoteLabel: "核准說明（必填）",
+  dcApprovalNotePlaceholder: "說明已驗證的證據為何確認此項目不適用",
+  dcApprovalReasonRequired: "必須提供具體的核准說明（至少 5 個字元）",
+  dcRevokedBy: "撤銷者",
   dcApproveFailed: "核准聲明失敗",
 };
 

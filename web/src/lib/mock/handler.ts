@@ -10,6 +10,7 @@ import {
   isCompanyScopeKind,
   normalizeCompanyScopeValue,
 } from "../company-scope";
+import { isValidCoverageApprovalReason } from "../domain-coverage";
 import type {
   Activity,
   ArchiveBatchItem,
@@ -1794,6 +1795,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { enabled: false, claims: [], total: 0, page: 1, page_size: 20, has_more: false };
   }
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims" && seg[5] === "approve" && m === "POST") {
+    const approvalReason = String(b.reason ?? "").trim();
+    if (!isValidCoverageApprovalReason(approvalReason)) {
+      throw new Error("Approval rationale is required");
+    }
     return {
       id: Number(seg[4] ?? 0),
       task_id: Number(seg[1] ?? 0),
@@ -1803,7 +1808,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       asset_label: "",
       domain: "business_logic",
       status: "not_applicable",
-      reason: String(b.reason ?? "approved"),
+      reason: approvalReason,
       approval_state: "approved",
       approved_by: "ARTIFEX",
       approved_at: new Date().toISOString(),

@@ -571,6 +571,7 @@ func upsertCoverageClaimTx(tx *sql.Tx, asset *Asset, in CoverageClaimInput) (int
 		existingMethod   sql.NullString
 		existingReason   sql.NullString
 		existingApprBy   sql.NullString
+		existingApprAt   sql.NullTime
 		existingBlocked  sql.NullTime
 		existingSource   string
 		existingCreated  sql.NullString
@@ -579,13 +580,13 @@ func upsertCoverageClaimTx(tx *sql.Tx, asset *Asset, in CoverageClaimInput) (int
 		existingUpdated  time.Time
 	)
 	err := tx.QueryRow(`
-SELECT id, status, outcome, evidence_node_id, intent_id, method, reason, approved_by, blocked_until,
+SELECT id, status, outcome, evidence_node_id, intent_id, method, reason, approved_by, approved_at, blocked_until,
        source, created_by, attempt_count, evidence_history, updated_at
 FROM coverage_claims
 WHERE task_id=$1 AND asset_id=$2 AND domain=$3
 FOR UPDATE`, in.TaskID, in.AssetID, in.Domain).Scan(
 		&existingID, &existingStatus, &existingOutcome, &existingEvID, &existingIntentID,
-		&existingMethod, &existingReason, &existingApprBy, &existingBlocked,
+		&existingMethod, &existingReason, &existingApprBy, &existingApprAt, &existingBlocked,
 		&existingSource, &existingCreated, &existingAttempts, &existingHistory, &existingUpdated,
 	)
 
@@ -625,6 +626,44 @@ RETURNING id`,
 		return existingID, nil
 	}
 
+	existingApproved := existingStatus == CoverageStatusNotApplicable && existingApprBy.Valid && existingApprAt.Valid
+	// Worker re-proposals after approval are versioned in history, never allowed to clobber the live approval.
+	if existingApproved && in.Status == CoverageStatusNotApplicable && in.Source == CoverageSourceWorker {
+		if sameEv && (existingReason.String == reason || strings.HasPrefix(existingReason.String, reason+" | Approved: ")) {
+			return existingID, nil
+		}
+		var history []CoverageClaimHistoryEntry
+		if len(existingHistory) > 0 {
+			_ = json.Unmarshal(existingHistory, &history)
+		}
+		now := time.Now().UTC()
+		history = append(history, CoverageClaimHistoryEntry{
+			Action:         "reproposal_while_approved",
+			Status:         in.Status,
+			EvidenceNodeID: in.EvidenceNodeID,
+			IntentID:       in.IntentID,
+			Method:         method,
+			Reason:         reason,
+			ApprovalState:  CoverageApprovalPending,
+			Source:         in.Source,
+			CreatedBy:      strings.TrimSpace(in.CreatedBy),
+			RecordedAt:     now,
+		})
+		histJSON, _ := json.Marshal(history)
+		nextAttempts := existingAttempts + 1
+		if in.AttemptCount > nextAttempts {
+			nextAttempts = in.AttemptCount
+		}
+		_, err = tx.Exec(`
+UPDATE coverage_claims SET
+    attempt_count = $2,
+    last_attempt_at = $3,
+    evidence_history = $4::jsonb,
+    updated_at = now()
+WHERE id = $1`, existingID, nextAttempts, now, string(histJSON))
+		return existingID, err
+	}
+
 	// Enforce non-downgrade of confirmed covered claims.
 	if existingStatus == CoverageStatusCovered {
 		if in.Status != CoverageStatusCovered {
@@ -642,6 +681,7 @@ RETURNING id`,
 	if len(existingHistory) > 0 {
 		_ = json.Unmarshal(existingHistory, &history)
 	}
+	now := time.Now().UTC()
 	prevEntry := CoverageClaimHistoryEntry{
 		Status:     existingStatus,
 		Outcome:    existingOutcome.String,
@@ -651,6 +691,14 @@ RETURNING id`,
 		CreatedBy:  existingCreated.String,
 		RecordedAt: existingUpdated.UTC(),
 	}
+	switch {
+	case existingApproved:
+		prevEntry.ApprovalState = CoverageApprovalApproved
+	case existingStatus == CoverageStatusNotApplicable:
+		prevEntry.ApprovalState = CoverageApprovalPending
+	default:
+		prevEntry.ApprovalState = CoverageApprovalNotRequired
+	}
 	if existingEvID.Valid {
 		v := existingEvID.Int64
 		prevEntry.EvidenceNodeID = &v
@@ -659,6 +707,36 @@ RETURNING id`,
 		v := existingIntentID.Int64
 		prevEntry.IntentID = &v
 	}
+	if existingApproved {
+		apprAtUTC := existingApprAt.Time.UTC()
+		actor := ""
+		if in.Source == CoverageSourcePlanner || in.Source == CoverageSourceHuman {
+			actor = strings.TrimSpace(in.ApprovedBy)
+		}
+		if actor == "" {
+			actor = strings.TrimSpace(in.CreatedBy)
+		}
+		if actor == "" {
+			actor = in.Source
+		}
+		prevEntry.ApprovedBy = existingApprBy.String
+		prevEntry.ApprovedAt = &apprAtUTC
+		prevEntry.RevokedBy = actor
+		prevEntry.RevokedAt = &now
+		if in.Status == CoverageStatusNotApplicable {
+			prevEntry.Action = "approval_superseded"
+		} else {
+			prevEntry.Action = "approval_revoked"
+		}
+		revokeReason := reason
+		if revokeReason == "" {
+			revokeReason = method
+		}
+		if revokeReason == "" {
+			revokeReason = "superseded by " + in.Status + " claim"
+		}
+		prevEntry.RevokeReason = revokeReason
+	}
 	history = append(history, prevEntry)
 	histJSON, _ := json.Marshal(history)
 
@@ -666,7 +744,6 @@ RETURNING id`,
 	if in.AttemptCount > nextAttempts {
 		nextAttempts = in.AttemptCount
 	}
-	now := time.Now().UTC()
 	_, err = tx.Exec(`
 UPDATE coverage_claims SET
     status = $2,
@@ -721,6 +798,7 @@ func (s *AssetStore) ApproveCoverageClaim(taskID, claimID int64, approvedBy stri
 		ClaimID:    claimID,
 		ApprovedBy: approvedBy,
 		ActorRole:  role,
+		Reason:     "Verified not_applicable proposal",
 	})
 	return err
 }
@@ -745,8 +823,8 @@ func (s *AssetStore) ApproveCoverageClaimRecord(in ApproveCoverageClaimInput) (*
 	if (actorRole != CoverageSourcePlanner && actorRole != CoverageSourceHuman) || isWorkerActorName(approvedBy) {
 		return nil, locale.Errorf("%w: only planner or human actors can approve not_applicable claims", ErrCoverageClaimInvalid)
 	}
-	if approvalNote != "" && !IsValidCoverageRationale(approvalNote) {
-		return nil, locale.Errorf("%w: approval reason must be concrete", ErrCoverageClaimInvalid)
+	if !IsValidCoverageRationale(approvalNote) {
+		return nil, locale.Errorf("%w: approval reason must be concrete and non-empty", ErrCoverageClaimInvalid)
 	}
 
 	tx, err := s.db.Begin()
@@ -857,11 +935,13 @@ SELECT EXISTS (
 	}
 	evIDCopy := existingEvID.Int64
 	prevEntry := CoverageClaimHistoryEntry{
+		Action:         "proposed",
 		Status:         status,
 		Outcome:        existingOutcome.String,
 		EvidenceNodeID: &evIDCopy,
 		Method:         existingMethod.String,
 		Reason:         proposalReason,
+		ApprovalState:  CoverageApprovalPending,
 		Source:         existingSource,
 		CreatedBy:      existingCreated.String,
 		RecordedAt:     existingUpdated.UTC(),
@@ -1489,7 +1569,11 @@ WHERE r.task_id = $1 AND r.intent_id = o.id AND r.expires_at > now()`,
 }
 
 func purgeStaleReservationsTx(tx *sql.Tx, taskID int64) error {
-	if _, err := tx.Exec(`DELETE FROM coverage_reservations WHERE task_id=$1 AND expires_at <= now()`, taskID); err != nil {
+	// Lock expired rows in deterministic id order so concurrent purges stay deadlock-free.
+	if _, err := tx.Exec(`DELETE FROM coverage_reservations
+WHERE id IN (
+  SELECT id FROM coverage_reservations WHERE task_id=$1 AND expires_at <= now() ORDER BY id FOR UPDATE
+)`, taskID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`
@@ -1499,20 +1583,9 @@ WHERE r.task_id=$1 AND r.intent_id=n.id AND n.state NOT IN ('open','running','pa
 	return err
 }
 
-// ReacquireIntentReservationsTx re-establishes coverage reservations when a terminal
-// intent with coverage_targets is reopened for rerun.
+// ReacquireIntentReservationsTx re-establishes coverage reservations for an active
+// intent with coverage_targets when its live reservation rows are missing.
 func ReacquireIntentReservationsTx(tx *sql.Tx, expID, intentID int64, strict bool) error {
-	var taskID int64
-	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL`, expID).Scan(&taskID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
-	}
-	enabled, err := DomainCoverageEnabledTx(tx, taskID)
-	if err != nil || !enabled {
-		return err
-	}
 	var rawPayload []byte
 	if err := tx.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, intentID, expID).Scan(&rawPayload); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -1525,6 +1598,18 @@ func ReacquireIntentReservationsTx(tx *sql.Tx, expID, intentID int64, strict boo
 	}
 	if json.Unmarshal(rawPayload, &parsed) != nil || len(parsed.CoverageTargets) == 0 {
 		return nil
+	}
+	// Lock the task row before writing coverage_reservations to match CreateIntentWithCoverage's lock order.
+	var taskID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1 AND deleted_at IS NULL FOR UPDATE`, expID).Scan(&taskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	enabled, err := DomainCoverageEnabledTx(tx, taskID)
+	if err != nil || !enabled {
+		return err
 	}
 	if err := purgeStaleReservationsTx(tx, taskID); err != nil {
 		return err

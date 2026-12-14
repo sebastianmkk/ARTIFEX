@@ -18,6 +18,7 @@ import {
   domainCoverageBannerState,
   effectiveDomainDenominator,
   formatCoveragePct,
+  isValidCoverageApprovalReason,
 } from "@/lib/domain-coverage";
 import type {
   CoverageClaimPage,
@@ -147,6 +148,10 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
 
   const handleApproveClaim = React.useCallback(async () => {
     if (!selectedClaim || !canApproveCoverageClaim(selectedClaim)) return;
+    if (!isValidCoverageApprovalReason(approvalNote)) {
+      setApproveError(t("app.dcApprovalReasonRequired"));
+      return;
+    }
     setApprovingClaimId(selectedClaim.id);
     setApproveError("");
     try {
@@ -795,8 +800,12 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                           <textarea
                             id="dc-approval-note"
                             rows={2}
+                            required
                             value={approvalNote}
-                            onChange={(e) => setApprovalNote(e.target.value)}
+                            onChange={(e) => {
+                              setApprovalNote(e.target.value);
+                              setApproveError("");
+                            }}
                             placeholder={t("app.dcApprovalNotePlaceholder")}
                             className="bg-background rounded-md border px-2.5 py-1.5 text-xs focus-visible:outline-none focus-visible:ring-2"
                           />
@@ -805,7 +814,9 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                             <Button
                               type="button"
                               size="sm"
-                              disabled={approvingClaimId === selectedClaim.id}
+                              disabled={
+                                approvingClaimId === selectedClaim.id || !isValidCoverageApprovalReason(approvalNote)
+                              }
                               onClick={() => void handleApproveClaim()}
                             >
                               {approvingClaimId === selectedClaim.id ? t("app.dcApprovingNA") : t("app.dcApproveNA")}
@@ -833,10 +844,28 @@ export function DomainCoveragePanel({ taskId }: { taskId: string }) {
                               <span className="font-medium">
                                 {h.status}
                                 {h.outcome ? ` / ${h.outcome}` : ""}
+                                {h.action ? ` · ${h.action}` : ""}
                               </span>
                               <span className="text-muted-foreground font-mono">{h.recorded_at}</span>
                             </div>
                             {(h.method || h.reason) && <p className="mt-0.5 break-words">{h.method || h.reason}</p>}
+                            {(h.approved_by || h.revoked_by) && (
+                              <div className="text-muted-foreground mt-1 flex flex-col gap-0.5">
+                                {h.approved_by && (
+                                  <span>
+                                    {t("app.dcApprovedBy")}: {h.approved_by}
+                                    {h.approved_at ? ` (${h.approved_at})` : ""}
+                                  </span>
+                                )}
+                                {h.revoked_by && (
+                                  <span>
+                                    {t("app.dcRevokedBy")}: {h.revoked_by}
+                                    {h.revoked_at ? ` (${h.revoked_at})` : ""}
+                                    {h.revoke_reason ? ` · ${h.revoke_reason}` : ""}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </div>
                         ))}
                       </div>

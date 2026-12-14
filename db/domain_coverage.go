@@ -403,15 +403,22 @@ type CoverageGapPage struct {
 }
 
 type CoverageClaimHistoryEntry struct {
-	Status         string    `json:"status"`
-	Outcome        string    `json:"outcome,omitempty"`
-	EvidenceNodeID *int64    `json:"evidence_node_id,omitempty"`
-	IntentID       *int64    `json:"intent_id,omitempty"`
-	Method         string    `json:"method,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	Source         string    `json:"source"`
-	CreatedBy      string    `json:"created_by,omitempty"`
-	RecordedAt     time.Time `json:"recorded_at"`
+	Action         string     `json:"action,omitempty"`
+	Status         string     `json:"status"`
+	Outcome        string     `json:"outcome,omitempty"`
+	EvidenceNodeID *int64     `json:"evidence_node_id,omitempty"`
+	IntentID       *int64     `json:"intent_id,omitempty"`
+	Method         string     `json:"method,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	ApprovalState  string     `json:"approval_state,omitempty"`
+	ApprovedBy     string     `json:"approved_by,omitempty"`
+	ApprovedAt     *time.Time `json:"approved_at,omitempty"`
+	RevokedBy      string     `json:"revoked_by,omitempty"`
+	RevokedAt      *time.Time `json:"revoked_at,omitempty"`
+	RevokeReason   string     `json:"revoke_reason,omitempty"`
+	Source         string     `json:"source"`
+	CreatedBy      string     `json:"created_by,omitempty"`
+	RecordedAt     time.Time  `json:"recorded_at"`
 }
 
 type CoverageClaimRecord struct {

@@ -437,6 +437,13 @@ export interface CoverageClaimHistoryEntry {
   source: string;
   created_by?: string;
   recorded_at: string;
+  action?: string;
+  approval_state?: string;
+  approved_by?: string;
+  approved_at?: string;
+  revoked_by?: string;
+  revoked_at?: string;
+  revoke_reason?: string;
 }
 
 export interface CoverageClaimRecord {

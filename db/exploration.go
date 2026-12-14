@@ -281,8 +281,14 @@ func (s *ExplorationStore) SetNodeState(id int64, state string) error {
 		return err
 	}
 	if kind == KindIntent && isActiveIntentState(state) {
-		if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+		renewed, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL)
+		if err != nil {
 			return err
+		}
+		if renewed == 0 {
+			if err := ReacquireIntentReservationsTx(tx, s.expID, id, false); err != nil {
+				return err
+			}
 		}
 	}
 	if kind == KindFinding {
@@ -450,8 +456,14 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID)
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 1 {
-		if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+		renewed, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL)
+		if err != nil {
 			return err
+		}
+		if renewed == 0 {
+			if err := ReacquireIntentReservationsTx(tx, s.expID, id, false); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -491,7 +503,7 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	if err != nil {
 		return false, err
 	}
-	if renewed == 0 && expected == "paused" {
+	if renewed == 0 {
 		if err := ReacquireIntentReservationsTx(tx, s.expID, id, false); err != nil {
 			return false, err
 		}
@@ -1312,8 +1324,12 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id
 	if err != nil || n != 1 {
 		return false, err
 	}
-	if _, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
+	if renewed, err := renewIntentReservationsTx(tx, id, DefaultCoverageReservationTTL); err != nil {
 		return false, err
+	} else if renewed == 0 {
+		if err := ReacquireIntentReservationsTx(tx, s.expID, id, false); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
 }

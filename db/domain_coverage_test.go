@@ -925,9 +925,10 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 		t.Fatalf("expected pending N/A gap metadata before approval, got %+v", beforeGaps.Gaps)
 	}
 
-	// Reject worker actor, weak rationale, cross-task claim, mismatched pair, non-N/A claim, and disabled flag.
+	// Reject worker actor, weak rationale, blank rationale, cross-task claim, mismatched pair, non-N/A claim, and disabled flag.
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: blClaimID, ApprovedBy: "work#1", ActorRole: CoverageSourceWorker,
+		Reason: "Verified stateless config endpoint",
 	}); !errors.Is(err, ErrCoverageClaimInvalid) {
 		t.Fatalf("worker approval must fail, got %v", err)
 	}
@@ -936,13 +937,22 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	}); !errors.Is(err, ErrCoverageClaimInvalid) {
 		t.Fatalf("weak approval reason must fail, got %v", err)
 	}
+	for _, blank := range []string{"", "   ", "	\n"} {
+		if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
+			TaskID: task.ID, ClaimID: blClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner, Reason: blank,
+		}); !errors.Is(err, ErrCoverageClaimInvalid) {
+			t.Fatalf("blank approval reason %q must fail with ErrCoverageClaimInvalid, got %v", blank, err)
+		}
+	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: otherTask.ID, ClaimID: blClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified stateless config endpoint",
 	}); !errors.Is(err, ErrCoverageClaimNotFound) {
 		t.Fatalf("cross-task approval must fail with ErrCoverageClaimNotFound, got %v", err)
 	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: blClaimID, AssetID: ep, Domain: "xss", ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified stateless config endpoint",
 	}); !errors.Is(err, ErrCoverageClaimInvalid) {
 		t.Fatalf("mismatched domain must fail, got %v", err)
 	}
@@ -953,6 +963,7 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: blClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified stateless config endpoint",
 	}); !errors.Is(err, ErrCoverageDomainDisabled) {
 		t.Fatalf("disabled flag must reject approval with ErrCoverageDomainDisabled, got %v", err)
 	}
@@ -978,6 +989,7 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: dismissClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified no upload handler on the static endpoint",
 	}); !errors.Is(err, ErrCoverageClaimInvalid) {
 		t.Fatalf("dismissed evidence node must reject approval, got %v", err)
 	}
@@ -1000,6 +1012,7 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: blockedClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified read-only static response on the blocked host",
 	}); !errors.Is(err, ErrCoverageScopeDenied) {
 		t.Fatalf("intercepted asset approval must fail with ErrCoverageScopeDenied, got %v", err)
 	}
@@ -1014,6 +1027,7 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	}
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: partialClaimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner,
+		Reason: "Verified the remaining query parameters are not applicable",
 	}); !errors.Is(err, ErrCoverageClaimInvalid) {
 		t.Fatalf("non-N/A claim approval must fail, got %v", err)
 	}
@@ -1040,6 +1054,7 @@ func TestDomainCoverageNAApprovalValidationAndHistory(t *testing.T) {
 	// Re-approving an already-approved claim must fail without overwriting approved_by.
 	if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
 		TaskID: task.ID, ClaimID: blClaimID, ApprovedBy: "ARTIFEX", ActorRole: CoverageSourceHuman,
+		Reason: "Verified static JSON has no state-changing workflow",
 	}); !errors.Is(err, ErrCoverageClaimAlreadyApproved) {
 		t.Fatalf("re-approval must fail with ErrCoverageClaimAlreadyApproved, got %v", err)
 	}
@@ -1282,5 +1297,417 @@ func TestDomainCoverageReservationRenewalLongRunningAndConcurrentRelease(t *test
 		if n, err := es.RenewIntentReservations(iid, DefaultCoverageReservationTTL); err != nil || n != 0 {
 			t.Fatalf("post-terminal renewal for %s should be no-op, got n=%d err=%v", termState, n, err)
 		}
+	}
+}
+
+func TestDomainCoverageNAReapprovalPreservesApprovalState(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("na-version-%d.test", time.Now().UnixNano())
+	task := mustCreateDomainCovTask(t, d, "na-versioning", true, true)
+	ep := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/static", "", "", "GET", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(task.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+
+	intentA, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "static surface A",
+		CoverageTargets: []CoverageTarget{
+			{AssetID: ep, Domain: "business_logic"},
+			{AssetID: ep, Domain: "file_deserialization"},
+			{AssetID: ep, Domain: "ssrf"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentB, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "static surface B",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "exposure"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recordNA := func(intentID int64, domain, reason string) int64 {
+		t.Helper()
+		factID, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentID, OwnerNodeID: intentID,
+			Role: CoverageSourceWorker, Worker: "work#1",
+			Summary: "static surface for " + domain, Evidence: "GET /static -> 200 immutable JSON", Confidence: "observed",
+			AssetIDs: []int64{ep},
+			Claims:   []FactCoverageClaimInput{{AssetID: ep, Domain: domain, Status: CoverageStatusNotApplicable, Reason: reason}},
+		})
+		if err != nil {
+			t.Fatalf("worker N/A proposal (%s): %v", domain, err)
+		}
+		return factID
+	}
+	claimIDFor := func(domain string) int64 {
+		t.Helper()
+		var id int64
+		if err := d.QueryRow(`SELECT id FROM coverage_claims WHERE task_id=$1 AND asset_id=$2 AND domain=$3`, task.ID, ep, domain).Scan(&id); err != nil {
+			t.Fatalf("claim id (%s): %v", domain, err)
+		}
+		return id
+	}
+	approve := func(claimID int64, note string) {
+		t.Helper()
+		if _, err := as.ApproveCoverageClaimRecord(ApproveCoverageClaimInput{
+			TaskID: task.ID, ClaimID: claimID, ApprovedBy: "planner", ActorRole: CoverageSourcePlanner, Reason: note,
+		}); err != nil {
+			t.Fatalf("approve claim %d: %v", claimID, err)
+		}
+	}
+	claimFor := func(domain string) CoverageClaimRecord {
+		t.Helper()
+		page, err := as.ListCoverageClaims(task.ID, CoverageClaimFilter{Domain: domain})
+		if err != nil {
+			t.Fatalf("list claims (%s): %v", domain, err)
+		}
+		for _, c := range page.Claims {
+			if c.AssetID == ep && c.Domain == domain && !c.Inherited {
+				return c
+			}
+		}
+		t.Fatalf("claim for (%d, %s) not found: %+v", ep, domain, page.Claims)
+		return CoverageClaimRecord{}
+	}
+	summary := func() *DomainCoverageSummary {
+		t.Helper()
+		sum, err := as.TaskDomainCoverage(task.ID)
+		if err != nil {
+			t.Fatalf("summary: %v", err)
+		}
+		return sum
+	}
+	lastHistory := func(domain string) CoverageClaimHistoryEntry {
+		t.Helper()
+		rec := claimFor(domain)
+		if len(rec.EvidenceHistory) == 0 {
+			t.Fatalf("expected history entries for (%d, %s)", ep, domain)
+		}
+		return rec.EvidenceHistory[len(rec.EvidenceHistory)-1]
+	}
+
+	// (a) Worker re-proposes N/A with a new fact and reason after planner approval.
+	const (
+		blReason = "stateless read-only config endpoint"
+		blNote   = "Verified static JSON has no state-changing workflow"
+	)
+	firstFact := recordNA(intentA, "business_logic", blReason)
+	approve(claimIDFor("business_logic"), blNote)
+	beforeRepro := summary()
+	secondFact := recordNA(intentA, "business_logic", "revisited after approval: POST /static rejected with 405")
+
+	reproposed := claimFor("business_logic")
+	if reproposed.Status != CoverageStatusNotApplicable || reproposed.ApprovalState != CoverageApprovalApproved {
+		t.Fatalf("re-proposal must preserve approved N/A state: %+v", reproposed)
+	}
+	if reproposed.ApprovedBy != "planner" || reproposed.ApprovedAt == nil {
+		t.Fatalf("re-proposal must preserve approver fields: %+v", reproposed)
+	}
+	if reproposed.EvidenceNodeID == nil || *reproposed.EvidenceNodeID != firstFact {
+		t.Fatalf("re-proposal must preserve the original evidence node %d, got %+v", firstFact, reproposed.EvidenceNodeID)
+	}
+	if reproposed.Reason != blReason+" | Approved: "+blNote {
+		t.Fatalf("re-proposal must preserve the approved reason, got %q", reproposed.Reason)
+	}
+	if reproposed.AttemptCount != 2 {
+		t.Fatalf("re-proposal should bump attempt_count to 2, got %d", reproposed.AttemptCount)
+	}
+	if len(reproposed.EvidenceHistory) != 2 {
+		t.Fatalf("expected proposed + reproposal history, got %+v", reproposed.EvidenceHistory)
+	}
+	if e := reproposed.EvidenceHistory[0]; e.Action != "proposed" || e.ApprovalState != CoverageApprovalPending || e.Reason != blReason {
+		t.Fatalf("unexpected proposed history entry: %+v", e)
+	}
+	if e := reproposed.EvidenceHistory[1]; e.Action != "reproposal_while_approved" ||
+		e.Status != CoverageStatusNotApplicable || e.EvidenceNodeID == nil || *e.EvidenceNodeID != secondFact ||
+		e.Reason != "revisited after approval: POST /static rejected with 405" ||
+		e.ApprovalState != CoverageApprovalPending || e.Source != CoverageSourceWorker || e.CreatedBy != "work#1" {
+		t.Fatalf("unexpected reproposal history entry: %+v", e)
+	}
+	afterRepro := summary()
+	if afterRepro.NotApplicable != beforeRepro.NotApplicable || afterRepro.PendingNotApplicable != beforeRepro.PendingNotApplicable || afterRepro.Untested != beforeRepro.Untested {
+		t.Fatalf("re-proposal must not change the denominator: before=%+v after=%+v", beforeRepro, afterRepro)
+	}
+
+	// (b) Idempotent worker re-proposal with the same fact and reason is a strict no-op.
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep, Domain: "business_logic", Status: CoverageStatusNotApplicable,
+		EvidenceNodeID: &firstFact, Reason: blReason, Source: CoverageSourceWorker, CreatedBy: "work#1",
+		EvidenceText: "GET /static -> 200 immutable JSON",
+	}); err != nil {
+		t.Fatalf("idempotent re-proposal failed: %v", err)
+	}
+	idempotent := claimFor("business_logic")
+	if idempotent.AttemptCount != 2 || len(idempotent.EvidenceHistory) != 2 {
+		t.Fatalf("idempotent re-proposal must not bump attempts/history: %+v", idempotent)
+	}
+	if idempotent.ApprovalState != CoverageApprovalApproved || idempotent.ApprovedBy != "planner" {
+		t.Fatalf("idempotent re-proposal must preserve approval: %+v", idempotent)
+	}
+
+	// (c) Superseding an approved N/A claim records the approval revocation.
+	recordNA(intentA, "file_deserialization", "no upload handler or body parser")
+	approve(claimIDFor("file_deserialization"), "Verified no multipart or binary parser is reachable")
+	beforeCovered := summary()
+	if _, err := es.RecordFactWithCoverage(RecordFactWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, IntentID: intentA, OwnerNodeID: intentA,
+		Role: CoverageSourceWorker, Worker: "work#1",
+		Summary: "static endpoint probed with upload payloads", Evidence: "POST /static multipart -> 405", Confidence: "observed",
+		AssetIDs: []int64{ep},
+		Claims: []FactCoverageClaimInput{{
+			AssetID: ep, Domain: "file_deserialization", Status: CoverageStatusCovered, Outcome: CoverageOutcomeNoIssue,
+			Method: "POST /static with multipart and serialized body payloads",
+			Reason: "Full negative probe replaced the not_applicable assumption",
+		}},
+	}); err != nil {
+		t.Fatalf("covered supersede failed: %v", err)
+	}
+	coveredRec := claimFor("file_deserialization")
+	if coveredRec.Status != CoverageStatusCovered || coveredRec.ApprovedBy != "" || coveredRec.ApprovedAt != nil {
+		t.Fatalf("covered supersede must revoke the approval: %+v", coveredRec)
+	}
+	if e := lastHistory("file_deserialization"); e.Action != "approval_revoked" || e.ApprovedBy != "planner" ||
+		e.ApprovedAt == nil || e.RevokedBy != "work#1" || e.RevokedAt == nil ||
+		e.RevokeReason != "Full negative probe replaced the not_applicable assumption" {
+		t.Fatalf("unexpected approval_revoked history entry: %+v", e)
+	}
+	afterCovered := summary()
+	if afterCovered.Covered != beforeCovered.Covered+1 || afterCovered.NotApplicable != beforeCovered.NotApplicable-1 {
+		t.Fatalf("covered supersede should move the pair out of not_applicable: before=%+v after=%+v", beforeCovered, afterCovered)
+	}
+
+	// Partial supersede records the same revocation shape with the partial reason.
+	recordNA(intentA, "ssrf", "no outbound URL or host parameter")
+	approve(claimIDFor("ssrf"), "Verified no server-side URL fetch on this static route")
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep, Domain: "ssrf", Status: CoverageStatusPartial,
+		Reason: "Only the ?next= parameter was probed for server-side fetch",
+		Source: CoverageSourceWorker, CreatedBy: "work#1",
+	}); err != nil {
+		t.Fatalf("partial supersede failed: %v", err)
+	}
+	if e := lastHistory("ssrf"); e.Action != "approval_revoked" || e.ApprovalState != CoverageApprovalApproved ||
+		e.RevokedBy != "work#1" || e.RevokeReason != "Only the ?next= parameter was probed for server-side fetch" {
+		t.Fatalf("unexpected partial approval_revoked entry: %+v", e)
+	}
+
+	// Planner N/A supersede keeps the pair approved while versioning the old approval.
+	recordNA(intentB, "exposure", "header-only exposure handled elsewhere")
+	approve(claimIDFor("exposure"), "Verified no secrets in the static response")
+	beforeSupersede := summary()
+	newExposureFact, err := es.AddNode(KindFact, map[string]any{"summary": "headers reviewed", "evidence": "GET /static headers enumerated", "confidence": "observed"}, 5, "confirmed", "planner", []int64{ep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := as.UpsertCoverageClaim(CoverageClaimInput{
+		TaskID: task.ID, AssetID: ep, Domain: "exposure", Status: CoverageStatusNotApplicable,
+		EvidenceNodeID: &newExposureFact, Reason: "Planner re-review confirms only standard response headers",
+		EvidenceText: "GET /static headers enumerated",
+		Source:       CoverageSourcePlanner, ApprovedBy: "planner2", CreatedBy: "planner2",
+	}); err != nil {
+		t.Fatalf("planner N/A supersede failed: %v", err)
+	}
+	superseded := claimFor("exposure")
+	if superseded.ApprovalState != CoverageApprovalApproved || superseded.ApprovedBy != "planner2" || superseded.ApprovedAt == nil {
+		t.Fatalf("planner N/A supersede must keep the pair approved by the new actor: %+v", superseded)
+	}
+	if e := lastHistory("exposure"); e.Action != "approval_superseded" || e.ApprovedBy != "planner" ||
+		e.ApprovedAt == nil || e.RevokedBy != "planner2" || e.RevokedAt == nil ||
+		e.RevokeReason != "Planner re-review confirms only standard response headers" {
+		t.Fatalf("unexpected approval_superseded history entry: %+v", e)
+	}
+	afterSupersede := summary()
+	if afterSupersede.NotApplicable != beforeSupersede.NotApplicable || afterSupersede.PendingNotApplicable != beforeSupersede.PendingNotApplicable {
+		t.Fatalf("N/A supersede must not change the denominator: before=%+v after=%+v", beforeSupersede, afterSupersede)
+	}
+}
+
+func TestDomainCoverageReservationReacquisitionAfterExpiryPurge(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+	suffix := fmt.Sprintf("reacq-%d.test", time.Now().UnixNano())
+	task := mustCreateDomainCovTask(t, d, "reservation-reacquisition", true, true)
+	ep := mustInsertTestAsset(t, d, "endpoint", suffix, suffix, "", "https://"+suffix+"/api", "", "", "POST", nil, nil, nil, nil, nil, "")
+	if _, err := as.AddAgentScope(task.ID, "root_domain", suffix, "test", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	es := d.Exploration(task.ExplorationID)
+	createIntent := func(summary, domain string) int64 {
+		t.Helper()
+		id, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+			TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: summary,
+			CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: domain}},
+		})
+		if err != nil {
+			t.Fatalf("create intent (%s): %v", summary, err)
+		}
+		return id
+	}
+	reservationCount := func(intentID int64) int {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, intentID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	pairCount := func(domain string) int {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE task_id=$1 AND asset_id=$2 AND domain=$3`, task.ID, ep, domain).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	// (a) A queued open intent loses its reservation after the TTL; ClaimIntent reacquires it.
+	queued := createIntent("queued xss", "xss")
+	if _, err := d.Exec(`UPDATE coverage_reservations SET expires_at = now() - interval '3 hours' WHERE intent_id=$1`, queued); err != nil {
+		t.Fatal(err)
+	}
+	createIntent("purge sibling auth", "authentication")
+	if n := reservationCount(queued); n != 0 {
+		t.Fatalf("expired queued reservation should be purged by a sibling intent, got %d rows", n)
+	}
+	if ok, err := es.ClaimIntent(queued, "work#1"); err != nil || !ok {
+		t.Fatalf("ClaimIntent after purge failed: ok=%v err=%v", ok, err)
+	}
+	if n := reservationCount(queued); n != 1 {
+		t.Fatalf("ClaimIntent must reacquire the purged reservation, got %d rows", n)
+	}
+	var reacquiredValid bool
+	if err := d.QueryRow(`SELECT expires_at > now() FROM coverage_reservations WHERE intent_id=$1`, queued).Scan(&reacquiredValid); err != nil || !reacquiredValid {
+		t.Fatalf("reacquired reservation must be unexpired: valid=%v err=%v", reacquiredValid, err)
+	}
+	if _, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, Summary: "duplicate xss",
+		CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "xss"}},
+	}); !errors.Is(err, ErrCoverageReservationConflict) {
+		t.Fatalf("duplicate reservation after reacquisition must conflict, got %v", err)
+	}
+
+	// (b) SetIntentState reacquires a free pair, but never steals a pair held by an active intent.
+	freeIntent := createIntent("state reacquire injection", "injection")
+	if _, err := d.Exec(`DELETE FROM coverage_reservations WHERE intent_id=$1`, freeIntent); err != nil {
+		t.Fatal(err)
+	}
+	if err := es.SetIntentState(freeIntent, "open"); err != nil {
+		t.Fatalf("SetIntentState reacquire failed: %v", err)
+	}
+	if n := reservationCount(freeIntent); n != 1 {
+		t.Fatalf("SetIntentState must reacquire a free reservation, got %d rows", n)
+	}
+
+	loser := createIntent("loser ssrf", "ssrf")
+	if _, err := d.Exec(`DELETE FROM coverage_reservations WHERE intent_id=$1`, loser); err != nil {
+		t.Fatal(err)
+	}
+	holder := createIntent("holder ssrf", "ssrf")
+	var holderExpires time.Time
+	if err := d.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, holder).Scan(&holderExpires); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := es.ClaimIntent(loser, "work#2"); err != nil || !ok {
+		t.Fatalf("ClaimIntent loser failed: ok=%v err=%v", ok, err)
+	}
+	if n := reservationCount(loser); n != 0 {
+		t.Fatalf("ClaimIntent must not steal an actively held reservation, got %d rows", n)
+	}
+	if err := es.SetIntentState(loser, "paused"); err != nil {
+		t.Fatalf("SetIntentState loser failed: %v", err)
+	}
+	if n := reservationCount(loser); n != 0 {
+		t.Fatalf("SetIntentState must not steal an actively held reservation, got %d rows", n)
+	}
+	var holderExpiresAfter time.Time
+	if err := d.QueryRow(`SELECT expires_at FROM coverage_reservations WHERE intent_id=$1`, holder).Scan(&holderExpiresAfter); err != nil {
+		t.Fatalf("active holder reservation was overwritten: %v", err)
+	}
+	if !holderExpiresAfter.Equal(holderExpires) {
+		t.Fatalf("active holder reservation expiry changed: before=%v after=%v", holderExpires, holderExpiresAfter)
+	}
+
+	// (c) Concurrent ClaimIntent on an expired intent vs duplicate creates: no deadlocks, one row, siblings untouched.
+	sibling := createIntent("sibling access_control", "access_control")
+	if _, err := d.Exec(`UPDATE coverage_reservations SET expires_at = now() + interval '2 hours' WHERE intent_id=$1`, sibling); err != nil {
+		t.Fatal(err)
+	}
+	racer := createIntent("racer exposure", "exposure")
+	// Expire and drop the row so ClaimIntent must reacquire (renewed==0) while duplicates race it.
+	if _, err := d.Exec(`UPDATE coverage_reservations SET expires_at = now() - interval '3 hours' WHERE intent_id=$1`, racer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM coverage_reservations WHERE intent_id=$1`, racer); err != nil {
+		t.Fatal(err)
+	}
+
+	const duplicators = 6
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var conflicts atomic.Int32
+	var unexpected atomic.Int32
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		if ok, err := es.ClaimIntent(racer, "work#race"); err != nil {
+			unexpected.Add(1)
+			recordErr(fmt.Errorf("ClaimIntent racer: %w", err))
+		} else if !ok {
+			unexpected.Add(1)
+			recordErr(errors.New("ClaimIntent racer unexpectedly returned false"))
+		}
+	}()
+	for i := 0; i < duplicators; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, err := es.CreateIntentWithCoverage(CreateIntentWithCoverageInput{
+				TaskID: task.ID, ExplorationID: task.ExplorationID,
+				Summary:         fmt.Sprintf("duplicate exposure %d", idx),
+				CoverageTargets: []CoverageTarget{{AssetID: ep, Domain: "exposure"}},
+			}); err != nil {
+				if errors.Is(err, ErrCoverageReservationConflict) {
+					conflicts.Add(1)
+					return
+				}
+				unexpected.Add(1)
+				recordErr(fmt.Errorf("duplicate %d: %w", idx, err))
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if unexpected.Load() != 0 {
+		t.Fatalf("unexpected concurrency errors (possible deadlock): %v", firstErr)
+	}
+	if n := pairCount("exposure"); n != 1 {
+		t.Fatalf("concurrent reacquisition must leave exactly 1 reservation row, got %d", n)
+	}
+	if conflicts.Load() != duplicators && conflicts.Load() != duplicators-1 {
+		t.Fatalf("unexpected duplicate conflict count: %d of %d", conflicts.Load(), duplicators)
+	}
+	var siblingValid bool
+	if err := d.QueryRow(`SELECT expires_at > now() FROM coverage_reservations WHERE intent_id=$1`, sibling).Scan(&siblingValid); err != nil || !siblingValid {
+		t.Fatalf("expiry purge must leave active sibling reservations untouched: valid=%v err=%v", siblingValid, err)
+	}
+	var siblingRows int
+	if err := d.QueryRow(`SELECT count(*) FROM coverage_reservations WHERE intent_id=$1`, sibling).Scan(&siblingRows); err != nil || siblingRows != 1 {
+		t.Fatalf("sibling reservation lost during concurrent purge: rows=%d err=%v", siblingRows, err)
 	}
 }

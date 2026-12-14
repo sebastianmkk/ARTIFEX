@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildCoverageApprovalPayload,
   canApproveCoverageClaim,
   claimApprovalKind,
   clampCoveragePageSize,
@@ -9,6 +10,7 @@ import {
   formatCoveragePct,
   hasDomainCoverageInvariant,
   isEffectiveDomainCoverage,
+  isValidCoverageApprovalReason,
 } from "./domain-coverage.ts";
 
 test("effective domain coverage flag follows coverage_enabled && domain_coverage_enabled", () => {
@@ -85,6 +87,39 @@ test("approval states and page size bounds are normalized", () => {
   assert.equal(clampCoveragePageSize(-5), 20);
   assert.equal(clampCoveragePageSize(500), 100);
   assert.equal(clampCoveragePageSize(25), 25);
+});
+
+test("isValidCoverageApprovalReason requires 5+ codepoints and rejects placeholder filler", () => {
+  assert.equal(isValidCoverageApprovalReason(""), false);
+  assert.equal(isValidCoverageApprovalReason("   "), false);
+  assert.equal(isValidCoverageApprovalReason(null), false);
+  assert.equal(isValidCoverageApprovalReason(undefined), false);
+  assert.equal(isValidCoverageApprovalReason("test"), false);
+  assert.equal(isValidCoverageApprovalReason("tests"), true);
+
+  for (const weak of ["n/a", "na", "none", "null", "unknown", "tested", "checked", "done", "ok", "-"]) {
+    assert.equal(isValidCoverageApprovalReason(weak), false, `weak placeholder ${weak} must be rejected`);
+    assert.equal(isValidCoverageApprovalReason(`  ${weak.toUpperCase()}  `), false, `padded ${weak} must be rejected`);
+  }
+
+  assert.equal(isValidCoverageApprovalReason("stateless read-only endpoint"), true);
+  assert.equal(isValidCoverageApprovalReason("端點僅提供唯讀查詢"), true);
+  assert.equal(isValidCoverageApprovalReason("不適用"), false);
+  // Codepoints, not UTF-16 units: three emoji are three codepoints.
+  assert.equal(isValidCoverageApprovalReason("🔒🔒🔒"), false);
+});
+
+test("buildCoverageApprovalPayload trims valid rationales and rejects empty or weak ones", () => {
+  assert.deepEqual(buildCoverageApprovalPayload("  stateless read-only endpoint  "), {
+    reason: "stateless read-only endpoint",
+  });
+  assert.deepEqual(buildCoverageApprovalPayload("  端點僅提供唯讀查詢  "), { reason: "端點僅提供唯讀查詢" });
+
+  assert.throws(() => buildCoverageApprovalPayload(""), /rationale/i);
+  assert.throws(() => buildCoverageApprovalPayload("     "), /rationale/i);
+  assert.throws(() => buildCoverageApprovalPayload(" n/a "), /rationale/i);
+  assert.throws(() => buildCoverageApprovalPayload("ok"), /rationale/i);
+  assert.throws(() => buildCoverageApprovalPayload("tested"), /rationale/i);
 });
 
 test("canApproveCoverageClaim gates approval strictly to local pending N/A claims with reason and evidence", () => {
