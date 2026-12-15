@@ -154,6 +154,7 @@ function textOf(node) {
 const domainModule = await import("./domain-coverage.ts");
 const assetCoverageModule = await import("./asset-coverage-graph.ts");
 const explorationCoverageGroupsModule = await import("./exploration-coverage-groups.ts");
+const explorationEdgeRoutingModule = await import("./exploration-edge-routing.ts");
 
 const COVERAGE_META_STUB = Object.fromEntries(
   ["in_flight", "blocked", "partial", "covered", "untested", "not_applicable"].map((state) => [
@@ -196,6 +197,7 @@ const coverageComponentsStub = {
 function defaultExtra() {
   return {
     "@/lib/exploration-coverage-groups": explorationCoverageGroupsModule,
+    "@/lib/exploration-edge-routing": explorationEdgeRoutingModule,
     "@/lib/asset-coverage-graph": assetCoverageModule,
     "@/components/asset-coverage-graph": coverageComponentsStub,
     "@/components/exploration-asset-sheet": { ExplorationAssetDetailSheet: "ExplorationAssetDetailSheet" },
@@ -1896,6 +1898,273 @@ test("ExplorationGraph renders a multi-target intent inside every targeted asset
   assert.ok(inside(primary.position, g42), "primary copy sits inside asset 42 group");
   assert.ok(inside(alias.position, g43), "alias copy sits inside asset 43 group");
   assert.ok(rf.props.edges.some((e) => e.source === "g1" && e.target === "iShared"));
+});
+
+test("expandCoverageAliasEdges replicates every relationship kind onto alias instances without inventing links", () => {
+  const groups = [
+    { assetId: 42, assetLabel: "#42", hasResolvedLabel: false, intentIds: ["s1", "s2", "a"] },
+    { assetId: 43, assetLabel: "#43", hasResolvedLabel: false, intentIds: ["s1", "s2", "b"] },
+  ];
+  const edges = [
+    { src: "root", dst: "s1", rel: "derived_from" },
+    { src: "s1", dst: "s2", rel: "spawns" },
+    { src: "s1", dst: "fact", rel: "yields" },
+    { src: "fact", dst: "s2", rel: "proves" },
+    { src: "s2", dst: "a", rel: "derived_from" },
+    { src: "b", dst: "fact", rel: "yields" },
+  ];
+  const alias = (id) => explorationCoverageGroupsModule.coverageAliasNodeId(43, id);
+  const expanded = explorationCoverageGroupsModule.expandCoverageAliasEdges(edges, groups);
+  const key = (e) => `${e.src}|${e.rel}|${e.dst}`;
+  const baseIds = (id) => id.replace(/^coverage-alias:\d+:/, "");
+  const originalKeys = new Set(edges.map(key));
+  assert.equal(new Set(expanded.map(key)).size, expanded.length, "alias replication must not duplicate edges");
+  for (const edge of edges) assert.ok(expanded.some((e) => key(e) === key(edge)), `primary edge kept: ${key(edge)}`);
+  for (const edge of expanded) {
+    assert.ok(
+      originalKeys.has(`${baseIds(edge.src)}|${edge.rel}|${baseIds(edge.dst)}`),
+      `expanded edge must mirror an original relationship: ${key(edge)}`,
+    );
+  }
+  const expectations = [
+    { src: "root", dst: alias("s1"), rel: "derived_from" },
+    { src: alias("s1"), dst: alias("s2"), rel: "spawns" },
+    { src: alias("s1"), dst: "fact", rel: "yields" },
+    { src: "fact", dst: alias("s2"), rel: "proves" },
+    { src: alias("s2"), dst: "a", rel: "derived_from" },
+    { src: "b", dst: "fact", rel: "yields" },
+  ];
+  for (const edge of expectations.slice(0, 5)) {
+    assert.ok(expanded.some((e) => key(e) === key(edge)), `alias edge expected: ${key(edge)}`);
+  }
+  assert.ok(
+    expanded.filter((e) => e.src === "b" && e.dst === "fact").length === 1,
+    "edges between non-shared nodes are not repl",
+  );
+  assert.equal(expanded.length, edges.length + 5);
+});
+
+test("ExplorationGraph replicates edges onto multi-target alias cards and draws routed edges above containers", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const nodes = [
+    baseNode({ id: "root", type: "fact", state: "origin" }),
+    baseNode({ id: "g1", type: "goal", state: "met" }),
+    baseNode({
+      id: "iShared",
+      coverage_targets: [
+        { asset_id: 42, domain: "authentication" },
+        { asset_id: 43, domain: "injection" },
+      ],
+    }),
+    baseNode({ id: "iOnly42", coverage_targets: [{ asset_id: 42, domain: "ssrf" }] }),
+    baseNode({ id: "iOnly43", coverage_targets: [{ asset_id: 43, domain: "xss" }] }),
+    baseNode({ id: "f1", type: "fact", state: "verified" }),
+  ];
+  const edges = [
+    { src: "root", dst: "g1", rel: "spawns" },
+    { src: "g1", dst: "iShared", rel: "spawns" },
+    { src: "g1", dst: "iOnly42", rel: "spawns" },
+    { src: "g1", dst: "iOnly43", rel: "spawns" },
+    { src: "iShared", dst: "f1", rel: "yields" },
+    { src: "f1", dst: "iShared", rel: "proves" },
+  ];
+  const summary42 = covSummary(42, "covered", { covered_count: 1, denominator: 1, total_applicable: 1 });
+  const summary43 = covSummary(43, "blocked", { blocked_count: 1, denominator: 1, total_applicable: 1 });
+  const { rf, nodes: rfNodes } = renderInnerGraph(ui, helpers, {
+    taskId: "5",
+    nodes,
+    edges,
+    assetLabels: { 42: "https://api.example.com/orders", 43: "https://api.example.com/admin" },
+    domainCoverageEnabled: true,
+    assetCoverage: { status: "ready", summaries: { 42: summary42, 43: summary43 }, error: null },
+  });
+  const aliasId = ui.coverageAliasNodeId(43, "iShared");
+  const alias = rfNodes.find((n) => n.id === aliasId);
+  const g43 = rfNodes.find((n) => n.id === "coverage-group:43");
+  assert.ok(alias && g43);
+  const rfEdges = rf.props.edges;
+  const primaryIn = rfEdges.find((e) => e.source === "g1" && e.target === "iShared");
+  const aliasIn = rfEdges.find((e) => e.source === "g1" && e.target === aliasId);
+  assert.ok(primaryIn && aliasIn, "alias card must receive the replicated incoming edge");
+  assert.equal(aliasIn.label, primaryIn.label);
+  assert.equal(aliasIn.style.stroke, primaryIn.style.stroke);
+  assert.deepEqual(aliasIn.markerEnd, primaryIn.markerEnd);
+  const primaryOut = rfEdges.find((e) => e.source === "iShared" && e.target === "f1");
+  const aliasOut = rfEdges.find((e) => e.source === aliasId && e.target === "f1");
+  assert.ok(primaryOut && aliasOut, "alias card must receive the replicated outgoing edge");
+  assert.equal(aliasOut.label, primaryOut.label);
+  const aliasProved = rfEdges.find((e) => e.source === "f1" && e.target === aliasId);
+  assert.ok(aliasProved, "alias card must receive replicated incoming proof edge");
+  assert.equal(aliasProved.label, "interface.m0532");
+  assert.equal(aliasProved.style.stroke, "#ef4444");
+  const incident = rfEdges.filter((e) => e.source === aliasId || e.target === aliasId);
+  assert.ok(incident.length >= 3, "alias card must not be isolated");
+  for (const edge of rfEdges) {
+    assert.equal(edge.type, "exploration", "coverage-group graphs use routed edges");
+    assert.equal(edge.zIndex, 5, "edges sit above group fills (0) and below cards (10)");
+    assert.ok(edge.data.groupBoxes.length === 2);
+    const aliasBox = edge.data.nodeBoxes.find(
+      (b) => Math.abs(b.x - alias.position.x) < 0.01 && Math.abs(b.y - alias.position.y) < 0.01,
+    );
+    assert.ok(aliasBox, "alias card box is an edge-routing obstacle");
+  }
+  assert.equal(rfEdges.length, edges.length + 3);
+  assert.equal(rfEdges.filter((e) => e.source === "g1" && e.target === aliasId).length, 1);
+});
+
+function buildRoutingFixture() {
+  const { ui } = mountGraph();
+  const nodes = [
+    baseNode({ id: "root", type: "fact", state: "origin" }),
+    baseNode({ id: "g1", type: "goal", state: "met" }),
+    baseNode({
+      id: "iShared",
+      coverage_targets: [
+        { asset_id: 42, domain: "authentication" },
+        { asset_id: 43, domain: "injection" },
+      ],
+    }),
+    baseNode({ id: "iOnly42", coverage_targets: [{ asset_id: 42, domain: "ssrf" }] }),
+    baseNode({ id: "iOnly43", coverage_targets: [{ asset_id: 43, domain: "xss" }] }),
+    baseNode({ id: "f1", type: "fact", state: "verified" }),
+    baseNode({ id: "f2", type: "fact", state: "verified" }),
+  ];
+  const edges = [
+    { src: "root", dst: "g1", rel: "spawns" },
+    { src: "g1", dst: "iShared", rel: "spawns" },
+    { src: "g1", dst: "iOnly42", rel: "spawns" },
+    { src: "g1", dst: "iOnly43", rel: "spawns" },
+    { src: "iShared", dst: "f1", rel: "yields" },
+    { src: "iOnly42", dst: "f2", rel: "yields" },
+  ];
+  const groups = explorationCoverageGroupsModule.collectIntentCoverageAssetGroups(nodes);
+  const layout = ui.computeCoverageGroupLayout(nodes, edges, groups);
+  const instances = explorationCoverageGroupsModule.collectCoverageGroupInstances(groups);
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const cardHeight = (n) => (n?.coverage_targets?.length ? 150 + n.coverage_targets.length * 40 : 150);
+  const nodeBoxes = [];
+  const boxById = new Map();
+  for (const n of nodes) {
+    const pos = layout.positions.get(n.id);
+    if (pos) {
+      const box = { x: pos.x, y: pos.y, width: 240, height: cardHeight(n) };
+      nodeBoxes.push(box);
+      boxById.set(n.id, box);
+    }
+  }
+  for (const alias of instances.aliases) {
+    const pos = layout.positions.get(alias.id);
+    const base = nodeById.get(alias.nodeId);
+    if (pos) {
+      const box = { x: pos.x, y: pos.y, width: 240, height: cardHeight(base) };
+      nodeBoxes.push(box);
+      boxById.set(alias.id, box);
+    }
+  }
+  const groupBoxes = layout.boxes.map((b) => ({ x: b.x, y: b.y, width: b.width, height: b.height }));
+  const expandedEdges = explorationCoverageGroupsModule.expandCoverageAliasEdges(edges, groups);
+  return { groups, layout, instances, nodeBoxes, boxById, groupBoxes, expandedEdges };
+}
+
+test("routeExplorationEdge keeps edges off unrelated group containers and cards", () => {
+  const { routeExplorationEdge, segmentEntersRectInterior } = explorationEdgeRoutingModule;
+  const group = { x: 400, y: 100, width: 300, height: 400 };
+  const sourceBox = { x: 100, y: 270, width: 120, height: 60 };
+  const targetBox = { x: 900, y: 270, width: 120, height: 60 };
+  const source = { x: 220, y: 300 };
+  const target = { x: 900, y: 300 };
+  const route = routeExplorationEdge(source, target, {
+    groupBoxes: [group],
+    nodeBoxes: [sourceBox, targetBox],
+    headerHeight: 92,
+  });
+  assert.deepEqual(route.points[0], source);
+  assert.deepEqual(route.points[route.points.length - 1], target);
+  assert.ok(route.points.length >= 4, "straight line would cross the container, so the route must bend around it");
+  for (let i = 1; i < route.points.length; i++) {
+    const a = route.points[i - 1];
+    const b = route.points[i];
+    assert.ok(Math.abs(a.x - b.x) < 0.01 || Math.abs(a.y - b.y) < 0.01, "route segments are orthogonal");
+    assert.equal(segmentEntersRectInterior(a, b, group), false, "route must not enter the group container");
+  }
+  assert.ok(route.points.some((p) => p.y <= group.y || p.y >= group.y + group.height));
+  assert.match(route.path, /^M /);
+  assert.match(route.path, / Q /);
+  assert.ok(Number.isFinite(route.label.x) && Number.isFinite(route.label.y));
+});
+
+test("coverage group edge routes attach to alias/source cards without crossing unrelated borders or cards", () => {
+  const { routeExplorationEdge, segmentEntersRectInterior, rectContainsPoint } = explorationEdgeRoutingModule;
+  const { instances, nodeBoxes, boxById, groupBoxes, expandedEdges } = buildRoutingFixture();
+  assert.ok(instances.aliases.length === 1, "fixture has one alias instance");
+  const aliasId = instances.aliases[0].id;
+  const aliasEdge = expandedEdges.find((e) => e.dst === aliasId);
+  assert.ok(aliasEdge, "fixture includes an edge replicated onto the alias card");
+  let routed = 0;
+  for (const edge of expandedEdges) {
+    const sourceBox = boxById.get(edge.src);
+    const targetBox = boxById.get(edge.dst);
+    assert.ok(sourceBox && targetBox, `edge endpoints resolve to cards: ${edge.src}->${edge.dst}`);
+    const source = { x: sourceBox.x + sourceBox.width, y: sourceBox.y + sourceBox.height / 2 };
+    const target = { x: targetBox.x, y: targetBox.y + targetBox.height / 2 };
+    const route = routeExplorationEdge(source, target, { groupBoxes, nodeBoxes, headerHeight: 92 });
+    routed += 1;
+    assert.ok(Math.abs(route.points[0].x - source.x) < 0.01 && Math.abs(route.points[0].y - source.y) < 0.01);
+    const last = route.points[route.points.length - 1];
+    assert.ok(Math.abs(last.x - target.x) < 0.01 && Math.abs(last.y - target.y) < 0.01, "edge ends on the target card handle");
+    assert.ok(route.points.length >= 2);
+    for (let i = 1; i < route.points.length; i++) {
+      const a = route.points[i - 1];
+      const b = route.points[i];
+      assert.ok(Math.abs(a.x - b.x) < 0.01 || Math.abs(a.y - b.y) < 0.01, "orthogonal segments");
+      for (const group of groupBoxes) {
+        const sourceInside = rectContainsPoint(group, source);
+        const targetInside = rectContainsPoint(group, target);
+        if (sourceInside || targetInside) continue;
+        assert.equal(
+          segmentEntersRectInterior(a, b, group),
+          false,
+          `edge ${edge.src}->${edge.dst} crosses unrelated group at segment ${i}`,
+        );
+      }
+      for (const [cardId, box] of boxById) {
+        if (cardId === edge.src || cardId === edge.dst) continue;
+        assert.equal(
+          segmentEntersRectInterior(a, b, box),
+          false,
+          `edge ${edge.src}->${edge.dst} overlaps unrelated card ${cardId}`,
+        );
+      }
+    }
+    // Edges start from the source card and finish inside the target card, never on a container border.
+    const targetGroup = groupBoxes.find((g) => rectContainsPoint(g, target));
+    if (targetGroup) {
+      assert.ok(target.x > targetGroup.x && target.x < targetGroup.x + targetGroup.width);
+      assert.ok(target.y > targetGroup.y && target.y < targetGroup.y + targetGroup.height);
+      const prev = route.points[route.points.length - 2];
+      assert.ok(Math.abs(prev.y - target.y) < 0.01, "edge enters target card horizontally at its handle row");
+      assert.ok(prev.x < target.x, "edge approaches the target handle from the left");
+    }
+    const sourceGroup = groupBoxes.find((g) => rectContainsPoint(g, source));
+    if (sourceGroup) {
+      const next = route.points[1];
+      assert.ok(Math.abs(next.y - source.y) < 0.01, "edge leaves source card horizontally at its handle row");
+      assert.ok(next.x > source.x, "source handle exits to the right");
+    }
+    assert.match(route.path, /^M /);
+    assert.ok(route.path.includes("L "));
+  }
+  assert.equal(routed, expandedEdges.length);
+  const aliasTarget = boxById.get(aliasId);
+  const aliasRoute = routeExplorationEdge(
+    { x: boxById.get(aliasEdge.src).x + 240, y: boxById.get(aliasEdge.src).y + boxById.get(aliasEdge.src).height / 2 },
+    { x: aliasTarget.x, y: aliasTarget.y + aliasTarget.height / 2 },
+    { groupBoxes, nodeBoxes, headerHeight: 92 },
+  );
+  const aliasGroup = groupBoxes.find((g) => rectContainsPoint(g, { x: aliasTarget.x, y: aliasTarget.y + aliasTarget.height / 2 }));
+  assert.ok(aliasGroup, "alias card sits inside its group");
+  const end = aliasRoute.points[aliasRoute.points.length - 1];
+  assert.ok(end.x > aliasGroup.x && end.x < aliasGroup.x + aliasGroup.width, "alias edge reaches the card, not the border");
 });
 
 test("GraphTab restores ready coverage when asset ids grow then revert while a request is in flight", async () => {

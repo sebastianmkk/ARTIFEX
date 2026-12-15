@@ -9,7 +9,10 @@ import * as React from "react";
 import {
   Background,
   BackgroundVariant,
+  BaseEdge,
   Controls,
+  EdgeText,
+  type EdgeProps,
   Handle,
   MarkerType,
   MiniMap,
@@ -49,10 +52,14 @@ import type { MessageKey } from "@/i18n/catalog";
 import { ASSET_COVERAGE_STATE_ORDER, formatAssetCoverageCompactSummary } from "@/lib/asset-coverage-graph";
 import { parseIntentCoverageTargets } from "@/lib/domain-coverage";
 import {
+  collectCoverageGroupInstances,
   collectIntentCoverageAssetGroups,
+  coverageAliasNodeId,
+  expandCoverageAliasEdges,
   type ExplorationAssetCoverageState,
   type IntentCoverageAssetGroup,
 } from "@/lib/exploration-coverage-groups";
+import { routeExplorationEdge, type FlowRect } from "@/lib/exploration-edge-routing";
 import { type Tone, toneClasses } from "@/lib/status";
 import type { AssetCoverageSummary, Edge, ExploreKind, TaskNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -275,6 +282,12 @@ function nodeRowHeight(node: TaskNode | undefined): number {
   return count === 0 ? ROW_H : ROW_H + 40 + count * 40;
 }
 
+// Rendered card height (without the layout row gutter) used as an edge-routing obstacle.
+function nodeObstacleHeight(node: TaskNode | undefined): number {
+  const count = node ? parseIntentCoverageTargets(node).length : 0;
+  return 150 + count * 40;
+}
+
 function nodesOverlap(
   aPos: { x: number; y: number },
   aHeight: number,
@@ -419,42 +432,7 @@ export function coverageGroupNodeId(assetId: number): string {
   return `coverage-group:${assetId}`;
 }
 
-export function coverageAliasNodeId(assetId: number, nodeId: string): string {
-  return `coverage-alias:${assetId}:${nodeId}`;
-}
-
-export interface CoverageGroupMemberInstance {
-  id: string;
-  nodeId: string;
-  assetId: number;
-}
-
-function collectCoverageGroupInstances(groups: ReadonlyArray<IntentCoverageAssetGroup>): {
-  byAsset: Map<number, Array<{ id: string; nodeId: string }>>;
-  aliases: CoverageGroupMemberInstance[];
-  groupedNodeIds: Set<string>;
-} {
-  const seenNodes = new Set<string>();
-  const byAsset = new Map<number, Array<{ id: string; nodeId: string }>>();
-  const aliases: CoverageGroupMemberInstance[] = [];
-  const groupedNodeIds = new Set<string>();
-  for (const group of groups) {
-    const groupSeen = new Set<string>();
-    const list: Array<{ id: string; nodeId: string }> = [];
-    for (const nodeId of group.intentIds) {
-      if (groupSeen.has(nodeId)) continue;
-      groupSeen.add(nodeId);
-      const primary = !seenNodes.has(nodeId);
-      seenNodes.add(nodeId);
-      groupedNodeIds.add(nodeId);
-      const id = primary ? nodeId : coverageAliasNodeId(group.assetId, nodeId);
-      list.push({ id, nodeId });
-      if (!primary) aliases.push({ id, nodeId, assetId: group.assetId });
-    }
-    byAsset.set(group.assetId, list);
-  }
-  return { byAsset, aliases, groupedNodeIds };
-}
+export { coverageAliasNodeId };
 
 // Layout normal exploration nodes and asset-group containers as separate column units so
 // large group borders never overlap ordinary exploration nodes or each other.
@@ -897,6 +875,60 @@ export function CoverageAssetGroupNode({ data }: { data: CoverageGroupNodeData }
 
 const nodeTypes = { explore: ExploreNode, coverageGroup: CoverageAssetGroupNode };
 
+type ExplorationEdgeData = {
+  groupBoxes: ReadonlyArray<FlowRect>;
+  nodeBoxes: ReadonlyArray<FlowRect>;
+  headerHeight: number;
+};
+const EMPTY_FLOW_RECTS: ReadonlyArray<FlowRect> = [];
+
+// Orthogonal route around group containers and cards, drawn above container fills but
+// below the cards so every line visibly attaches to its source/target handle.
+function RoutedExplorationEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  style,
+  markerEnd,
+  label,
+  labelStyle,
+  data,
+}: EdgeProps) {
+  "use no memo";
+  const edgeData = data as ExplorationEdgeData | undefined;
+  const groupBoxes = edgeData?.groupBoxes ?? EMPTY_FLOW_RECTS;
+  const nodeBoxes = edgeData?.nodeBoxes ?? EMPTY_FLOW_RECTS;
+  const headerHeight = edgeData?.headerHeight ?? GROUP_HEADER_H;
+  const route = React.useMemo(
+    () =>
+      routeExplorationEdge(
+        { x: sourceX, y: sourceY },
+        { x: targetX, y: targetY },
+        { groupBoxes, nodeBoxes, headerHeight },
+      ),
+    [sourceX, sourceY, targetX, targetY, groupBoxes, nodeBoxes, headerHeight],
+  );
+  const labelText = typeof label === "string" || typeof label === "number" ? String(label) : null;
+  return (
+    <>
+      <BaseEdge id={id} path={route.path} style={style} markerEnd={markerEnd} interactionWidth={18} />
+      {labelText !== null && (
+        <EdgeText
+          x={route.label.x}
+          y={route.label.y}
+          label={labelText}
+          labelStyle={labelStyle}
+          labelShowBg={false}
+        />
+      )}
+    </>
+  );
+}
+
+const edgeTypes = { exploration: RoutedExplorationEdge };
+
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
@@ -1225,6 +1257,29 @@ function ExplorationGraphInner({
         })
       : [];
     const coverageInstances = coverageLayout ? collectCoverageGroupInstances(coverageGroups) : null;
+    let routedEdgeData: ExplorationEdgeData | null = null;
+    if (coverageLayout) {
+      const nodeBoxes: FlowRect[] = [];
+      for (const n of viewNodes) {
+        const pos = layout.get(n.id);
+        if (pos) nodeBoxes.push({ x: pos.x, y: pos.y, width: NODE_W, height: nodeObstacleHeight(n) });
+      }
+      for (const alias of coverageInstances?.aliases ?? []) {
+        const n = nodesById.get(alias.nodeId) ?? viewNodes.find((v) => v.id === alias.nodeId);
+        const pos = layout.get(alias.id);
+        if (n && pos) nodeBoxes.push({ x: pos.x, y: pos.y, width: NODE_W, height: nodeObstacleHeight(n) });
+      }
+      routedEdgeData = {
+        groupBoxes: coverageLayout.boxes.map((box) => ({
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+        })),
+        nodeBoxes,
+        headerHeight: GROUP_HEADER_H,
+      };
+    }
     setRfNodes((prev) => {
       const prevById = new Map(prev.map((p) => [p.id, p]));
       const heightChanged = viewNodes.some((n) => {
@@ -1303,22 +1358,33 @@ function ExplorationGraphInner({
         position: layout.get(n.id) ?? { x: 0, y: 0 },
       }));
     });
+    const aliasBase = new Map<string, string>();
+    for (const alias of coverageInstances?.aliases ?? []) aliasBase.set(alias.id, alias.nodeId);
+    const edgeSource = coverageLayout ? expandCoverageAliasEdges(viewEdges, coverageGroups) : viewEdges;
     setRfEdges(
-      viewEdges.map((e, i) => {
+      edgeSource.map((e, i) => {
         const color = relColor[e.rel] ?? "#94a3b8";
-        const animated = liveTargets.has(e.dst);
-        return {
+        const animated = liveTargets.has(aliasBase.get(e.dst) ?? e.dst);
+        const edge = {
           id: `e${i}-${e.src}-${e.dst}`,
           source: e.src,
           target: e.dst,
           label: relLabel[e.rel] ?? e.rel,
-          type: "default",
           animated,
           labelShowBg: false,
           labelStyle: { fontSize: 10, fontWeight: 600, fill: color },
           style: { stroke: color, strokeWidth: 2, strokeOpacity: animated ? 0.9 : 0.55 },
           markerEnd: { type: MarkerType.ArrowClosed, color, width: 14, height: 14 },
-        } satisfies RFEdge;
+        };
+        if (coverageLayout && routedEdgeData) {
+          return {
+            ...edge,
+            type: "exploration",
+            zIndex: 5,
+            data: routedEdgeData,
+          } satisfies RFEdge;
+        }
+        return { ...edge, type: "default" } satisfies RFEdge;
       }),
     );
   }, [
@@ -1354,6 +1420,7 @@ function ExplorationGraphInner({
           setSelected((node.data as ExploreNodeData).node);
         }}
         nodeTypes={nodeTypes}
+        edgeTypes={edgeTypes}
         fitView
         fitViewOptions={{ padding: 0.2 }}
         proOptions={{ hideAttribution: true }}
