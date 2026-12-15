@@ -570,6 +570,12 @@ export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
 export type ExploreRel = "spawns" | "derived_from" | "yields" | "proves" | "covers";
 
+export interface IntentCoverageTarget {
+  asset_id: number;
+  domain: string;
+  asset_label?: string;
+}
+
 export interface TaskNode {
   id: string;
   type: ExploreKind;
@@ -581,6 +587,7 @@ export interface TaskNode {
   source_task_id?: string;
   inherited?: boolean;
   delete_reason?: string; // Deletion reason for soft-deleted intents (state='deleted').
+  coverage_targets?: IntentCoverageTarget[]; // Anchored (asset, domain) pairs for tagged intents.
 }
 
 // Broadcast page contains creation-ordered nodes, related edges, and opposite nodes indexed in refs,

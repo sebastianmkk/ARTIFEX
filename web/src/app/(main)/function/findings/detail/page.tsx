@@ -362,7 +362,7 @@ function FindingDetailInner() {
 
         {/* Lineage from the task's initial node to this vulnerability. */}
         <TabsContent value="lineage" className="mt-0">
-          <FindingLineageView findingId={finding.id} />
+          <FindingLineageView findingId={finding.id} taskId={finding.task_id} />
         </TabsContent>
       </div>
       {chainOpen ? (

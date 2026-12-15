@@ -2,15 +2,20 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildCoverageApprovalPayload,
+  buildIntentAssetLabelMap,
+  COVERAGE_DOMAIN_LABELS,
   canApproveCoverageClaim,
   claimApprovalKind,
   clampCoveragePageSize,
+  collectCoverageTargetAssetIds,
   domainCoverageBannerState,
   effectiveDomainDenominator,
+  formatCoverageDomainLabel,
   formatCoveragePct,
   hasDomainCoverageInvariant,
   isEffectiveDomainCoverage,
   isValidCoverageApprovalReason,
+  parseIntentCoverageTargets,
 } from "./domain-coverage.ts";
 
 test("effective domain coverage flag follows coverage_enabled && domain_coverage_enabled", () => {
@@ -120,6 +125,192 @@ test("buildCoverageApprovalPayload trims valid rationales and rejects empty or w
   assert.throws(() => buildCoverageApprovalPayload(" n/a "), /rationale/i);
   assert.throws(() => buildCoverageApprovalPayload("ok"), /rationale/i);
   assert.throws(() => buildCoverageApprovalPayload("tested"), /rationale/i);
+});
+
+test("coverage domain labels mirror the backend taxonomy and pass unknown keys through", () => {
+  assert.deepEqual(COVERAGE_DOMAIN_LABELS, {
+    authentication: "Authentication",
+    access_control: "Access Control",
+    injection: "Injection",
+    xss: "XSS",
+    ssrf: "SSRF",
+    file_deserialization: "File & Deserialization",
+    business_logic: "Business Logic",
+    exposure: "Exposure",
+    service_surface: "Service Surface",
+  });
+  for (const [key, label] of Object.entries(COVERAGE_DOMAIN_LABELS)) {
+    assert.equal(formatCoverageDomainLabel(key), label);
+    assert.equal(formatCoverageDomainLabel(`  ${key.toUpperCase()}  `), label);
+  }
+  assert.equal(formatCoverageDomainLabel("custom_domain"), "custom_domain");
+  assert.equal(formatCoverageDomainLabel("  custom_domain  "), "custom_domain");
+  assert.equal(formatCoverageDomainLabel(""), "");
+});
+
+test("parseIntentCoverageTargets reads payload targets and falls back to the #id label", () => {
+  const node = {
+    type: "intent",
+    payload: JSON.stringify({
+      summary: "probe login",
+      coverage_targets: [
+        { asset_id: 42, domain: "authentication" },
+        { asset_id: 43, domain: "  XSS  " },
+      ],
+    }),
+  };
+  const parsed = parseIntentCoverageTargets(node);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], {
+    assetId: 42,
+    assetLabel: "#42",
+    hasResolvedLabel: false,
+    domain: "authentication",
+    domainLabel: "Authentication",
+  });
+  assert.equal(parsed[1].domain, "XSS");
+  assert.equal(parsed[1].domainLabel, "XSS");
+  assert.equal(parsed[1].assetLabel, "#43");
+});
+
+test("parseIntentCoverageTargets prefers the direct DTO field and resolves labels in order", () => {
+  const payloadOnly = {
+    type: "intent",
+    payload: JSON.stringify({ coverage_targets: [{ asset_id: 7, domain: "exposure" }] }),
+  };
+  const dto = {
+    type: "intent",
+    payload: payloadOnly.payload,
+    coverage_targets: [{ asset_id: 9, domain: "ssrf" }],
+  };
+  assert.equal(parseIntentCoverageTargets(dto)[0].assetId, 9);
+  // An empty DTO array is not authoritative; the payload is still read.
+  assert.equal(parseIntentCoverageTargets({ ...dto, coverage_targets: [] })[0].assetId, 7);
+
+  const labels = { 42: "  https://api.example.com  ", 43: "   " };
+  const fromPayload = parseIntentCoverageTargets(
+    { type: "intent", payload: JSON.stringify({ coverage_targets: [{ asset_id: 42, domain: "authentication" }] }) },
+    labels,
+  )[0];
+  assert.equal(fromPayload.assetLabel, "https://api.example.com");
+  assert.equal(fromPayload.hasResolvedLabel, true);
+
+  const own = parseIntentCoverageTargets(
+    {
+      type: "intent",
+      payload: JSON.stringify({
+        coverage_targets: [{ asset_id: 42, domain: "authentication", asset_label: "  app.example.com  " }],
+      }),
+    },
+    labels,
+  )[0];
+  assert.equal(own.assetLabel, "app.example.com");
+
+  // A label that only repeats the fallback id is not a resolved label.
+  const echoed = parseIntentCoverageTargets(
+    { type: "intent", payload: JSON.stringify({ coverage_targets: [{ asset_id: 42, domain: "authentication" }] }) },
+    { 42: "#42" },
+  )[0];
+  assert.equal(echoed.assetLabel, "#42");
+  assert.equal(echoed.hasResolvedLabel, false);
+
+  // Blank inherited labels fall back to the id as well.
+  const blank = parseIntentCoverageTargets(
+    { type: "intent", payload: JSON.stringify({ coverage_targets: [{ asset_id: 43, domain: "xss" }] }) },
+    labels,
+  )[0];
+  assert.equal(blank.assetLabel, "#43");
+  assert.equal(blank.hasResolvedLabel, false);
+});
+
+test("parseIntentCoverageTargets accepts numeric strings and dedupes by asset and domain", () => {
+  const parsed = parseIntentCoverageTargets({
+    type: "intent",
+    payload: JSON.stringify({
+      coverage_targets: [
+        { asset_id: "42", domain: "authentication" },
+        { asset_id: 42, domain: "AUTHENTICATION" },
+        { asset_id: 42, domain: "xss" },
+        { asset_id: "  43  ", domain: "exposure" },
+      ],
+    }),
+  });
+  assert.deepEqual(
+    parsed.map((t) => `${t.assetId}:${t.domain}`),
+    ["42:authentication", "42:xss", "43:exposure"],
+  );
+});
+
+test("parseIntentCoverageTargets rejects malformed, empty, and non-intent nodes", () => {
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: "" }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: "   " }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: "not json" }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: "null" }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: "[]" }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent", payload: '{"coverage_targets":{}}' }), []);
+  assert.deepEqual(parseIntentCoverageTargets({ type: "intent" }), []);
+  assert.deepEqual(
+    parseIntentCoverageTargets({
+      type: "intent",
+      payload: JSON.stringify({
+        coverage_targets: [
+          null,
+          "asset",
+          { asset_id: 0, domain: "xss" },
+          { asset_id: -3, domain: "xss" },
+          { asset_id: 1.5, domain: "xss" },
+          { asset_id: "1.5", domain: "xss" },
+          { asset_id: "abc", domain: "xss" },
+          { asset_id: Number.MAX_SAFE_INTEGER + 2, domain: "xss" },
+          { asset_id: 5, domain: "" },
+          { asset_id: 5, domain: "   " },
+          { asset_id: 5, domain: 7 },
+          { domain: "xss" },
+        ],
+      }),
+    }),
+    [],
+  );
+  for (const type of ["fact", "goal", "finding", "digest", "hint", "task", "begin"]) {
+    assert.deepEqual(
+      parseIntentCoverageTargets({
+        type,
+        payload: JSON.stringify({ coverage_targets: [{ asset_id: 42, domain: "xss" }] }),
+      }),
+      [],
+      `${type} nodes never expose coverage targets`,
+    );
+  }
+});
+
+test("collectCoverageTargetAssetIds gathers numerically sorted unique ids across intent nodes", () => {
+  const payload = (ids) => JSON.stringify({ coverage_targets: ids.map((asset_id) => ({ asset_id, domain: "xss" })) });
+  const nodes = [
+    { type: "intent", payload: payload([10, 9, 3]) },
+    { type: "intent", payload: payload([3]) },
+    { type: "fact", payload: payload([100]) },
+    { type: "intent", payload: "not json" },
+    {},
+  ];
+  assert.deepEqual(collectCoverageTargetAssetIds(nodes), ["3", "9", "10"]);
+  assert.deepEqual(collectCoverageTargetAssetIds([]), []);
+  assert.deepEqual(collectCoverageTargetAssetIds([{ type: "intent", payload: "" }]), []);
+});
+
+test("buildIntentAssetLabelMap keys ids as strings and prefers concrete labels over #id fallback", () => {
+  assert.deepEqual(
+    buildIntentAssetLabelMap([
+      { asset_id: 42, label: "  api.example.com  " },
+      { asset_id: 42, label: "second.example.com" },
+      { asset_id: 43, label: "   " },
+      { asset_id: 44, label: "" },
+      { asset_id: 43, label: " later.example.com " },
+      { asset_id: 45, label: "#45" },
+      { asset_id: 45, label: "resolved.example.com" },
+    ]),
+    { 42: "api.example.com", 43: "later.example.com", 45: "resolved.example.com" },
+  );
+  assert.deepEqual(buildIntentAssetLabelMap([]), {});
 });
 
 test("canApproveCoverageClaim gates approval strictly to local pending N/A claims with reason and evidence", () => {

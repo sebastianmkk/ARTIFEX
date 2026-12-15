@@ -1,4 +1,4 @@
-import type { CoverageClaimRecord, DomainCoverageSummary } from "./types.ts";
+import type { CoverageClaimRecord, DomainCoverageSummary, IntentAsset, TaskNode } from "./types.ts";
 
 export const MAX_UI_COVERAGE_PAGE_SIZE = 100;
 export const DEFAULT_UI_COVERAGE_PAGE_SIZE = 20;
@@ -87,4 +87,107 @@ export function buildCoverageApprovalPayload(reason: string): { reason: string }
     throw new Error("A concrete approval rationale is required");
   }
   return { reason: trimmed };
+}
+
+// Mirrors db/domain_coverage.go CoverageDomains labels so the graph and the tab agree.
+export const COVERAGE_DOMAIN_LABELS: Readonly<Record<string, string>> = {
+  authentication: "Authentication",
+  access_control: "Access Control",
+  injection: "Injection",
+  xss: "XSS",
+  ssrf: "SSRF",
+  file_deserialization: "File & Deserialization",
+  business_logic: "Business Logic",
+  exposure: "Exposure",
+  service_surface: "Service Surface",
+};
+
+export function formatCoverageDomainLabel(domain: string): string {
+  const trimmed = domain.trim();
+  return COVERAGE_DOMAIN_LABELS[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export interface ResolvedIntentCoverageTarget {
+  assetId: number;
+  assetLabel: string;
+  hasResolvedLabel: boolean;
+  domain: string;
+  domainLabel: string;
+}
+
+type IntentCoverageNode = Pick<TaskNode, "type" | "payload" | "coverage_targets">;
+
+function rawCoverageTargets(node: IntentCoverageNode): unknown[] {
+  if (Array.isArray(node.coverage_targets) && node.coverage_targets.length > 0) return node.coverage_targets;
+  const raw = node.payload;
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return [];
+    const targets = (parsed as { coverage_targets?: unknown }).coverage_targets;
+    return Array.isArray(targets) ? targets : [];
+  } catch {
+    return [];
+  }
+}
+
+function normalizeCoverageAssetId(value: unknown): number | null {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function parseIntentCoverageTargets(
+  node: IntentCoverageNode,
+  assetLabels?: Readonly<Record<string, string>>,
+): ResolvedIntentCoverageTarget[] {
+  if (node.type !== "intent") return [];
+  const out: ResolvedIntentCoverageTarget[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawCoverageTargets(node)) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as { asset_id?: unknown; domain?: unknown; asset_label?: unknown };
+    const assetId = normalizeCoverageAssetId(rec.asset_id);
+    const domain = typeof rec.domain === "string" ? rec.domain.trim() : "";
+    if (assetId === null || !domain) continue;
+    const key = `${assetId}:${domain.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const own = typeof rec.asset_label === "string" ? rec.asset_label.trim() : "";
+    const anchored = assetLabels ? assetLabels[String(assetId)] : "";
+    const resolved = own || (typeof anchored === "string" ? anchored.trim() : "");
+    out.push({
+      assetId,
+      assetLabel: resolved || `#${assetId}`,
+      hasResolvedLabel: Boolean(resolved && resolved !== `#${assetId}`),
+      domain,
+      domainLabel: formatCoverageDomainLabel(domain),
+    });
+  }
+  return out;
+}
+
+export function collectCoverageTargetAssetIds(nodes: ReadonlyArray<IntentCoverageNode>): string[] {
+  const ids = new Set<string>();
+  for (const node of nodes) {
+    for (const target of parseIntentCoverageTargets(node)) ids.add(String(target.assetId));
+  }
+  return [...ids].sort((a, b) => Number(a) - Number(b));
+}
+
+export function buildIntentAssetLabelMap(
+  assets: ReadonlyArray<Pick<IntentAsset, "asset_id" | "label">>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const asset of assets) {
+    const key = String(asset.asset_id);
+    const fallback = `#${key}`;
+    if (out[key] && out[key] !== fallback) continue;
+    const label = typeof asset.label === "string" ? asset.label.trim() : "";
+    if (label) out[key] = label;
+  }
+  return out;
 }

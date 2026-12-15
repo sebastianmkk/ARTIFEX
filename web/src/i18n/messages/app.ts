@@ -103,6 +103,7 @@ export const en = {
   dcApprovalReasonRequired: "A concrete approval rationale is required (at least 5 characters)",
   dcRevokedBy: "Revoked by",
   dcApproveFailed: "Failed to approve claim",
+  dcCoverageTargets: "Coverage targets",
 };
 
 export const zh: Record<keyof typeof en, string> = {
@@ -208,5 +209,6 @@ export const zh: Record<keyof typeof en, string> = {
   dcApprovalReasonRequired: "必須提供具體的核准說明（至少 5 個字元）",
   dcRevokedBy: "撤銷者",
   dcApproveFailed: "核准聲明失敗",
+  dcCoverageTargets: "覆蓋目標",
 };
 
