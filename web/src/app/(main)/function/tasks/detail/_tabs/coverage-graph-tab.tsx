@@ -26,9 +26,29 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
+import {
+  AssetCoverageGraph,
+  AssetDomainBreakdown,
+  COVERAGE_STATE_META,
+} from "@/components/asset-coverage-graph";
 import { DomainCoveragePanel } from "./domain-coverage-panel";
 import { api } from "@/lib/api";
-import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
+import {
+  type AssetCoverageRollup,
+  type RefCoverageLink,
+  buildAssetCoverageRollups,
+  buildAssetRefRelationshipMap,
+  fetchAllDomainCoverageInputs,
+} from "@/lib/asset-coverage-graph";
+import { MAX_UI_COVERAGE_PAGE_SIZE, isEffectiveDomainCoverage } from "@/lib/domain-coverage";
+import type {
+  CoverageAssetRef,
+  CoverageAssetRefs,
+  CoverageClaimRecord,
+  CoverageGap,
+  CoverageGraphEdge,
+  CoverageGraphNode,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // Default visible child count per parent and type; Show more adds another batch of this size.
@@ -272,31 +292,66 @@ function DetailRow({ label, children }: { label: string; children: React.ReactNo
   );
 }
 
-function RefList({ title, items }: { title: string; items: CoverageAssetRef[] }) {
+function RefList({
+  title,
+  items,
+  linksById,
+  showCoverageLinks = false,
+}: {
+  title: string;
+  items: CoverageAssetRef[];
+  linksById?: Readonly<Record<number, RefCoverageLink[]>>;
+  showCoverageLinks?: boolean;
+}) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   if (items.length === 0) return null;
   return (
     <div>
       <h4 className="text-muted-foreground mb-1 text-xs font-medium">
-        {title}（{items.length}）
+        {title} ({items.length})
       </h4>
       <div className="flex flex-col gap-1">
-        {items.map((r) => (
-          <div
-            key={`${r.kind}-${r.id}`}
-            className="flex flex-wrap items-start gap-2 rounded-md bg-muted/50 px-2 py-1.5 text-xs"
-          >
-            <span className="shrink-0 font-mono text-muted-foreground">#{r.id}</span>
-            {r.state && <span className="shrink-0 text-muted-foreground">{r.state}</span>}
-            <span className="min-w-32 flex-1 break-words text-foreground">{r.summary || "—"}</span>
-            {r.inherited && r.source_task_id && (
-              <Badge variant="outline" className="shrink-0">
-                {swt("interface.m0570")}{r.source_task_id} {swt("interface.m0357")}</Badge>
-            )}
-          </div>
-        ))}
+        {items.map((r) => {
+          const links = showCoverageLinks ? (linksById?.[r.id] ?? []) : [];
+          return (
+            <div
+              key={`${r.kind}-${r.id}`}
+              className="flex flex-col gap-1 rounded-md bg-muted/50 px-2 py-1.5 text-xs"
+            >
+              <div className="flex flex-wrap items-start gap-2">
+                <span className="shrink-0 font-mono text-muted-foreground">#{r.id}</span>
+                {r.state && <span className="shrink-0 text-muted-foreground">{r.state}</span>}
+                <span className="min-w-32 flex-1 break-words text-foreground">{r.summary || "—"}</span>
+                {r.inherited && r.source_task_id && (
+                  <Badge variant="outline" className="shrink-0">
+                    {swt("interface.m0570")}{r.source_task_id} {swt("interface.m0357")}
+                  </Badge>
+                )}
+              </div>
+              {showCoverageLinks && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {links.length > 0 ? (
+                    links.map((lk) => (
+                      <Badge
+                        key={`${lk.relation}-${lk.domain}-${lk.claimId ?? 0}`}
+                        variant="secondary"
+                        className="px-1.5 py-0 text-[10px]"
+                      >
+                        {lk.label}
+                      </Badge>
+                    ))
+                  ) : (
+                    <span className="text-muted-foreground text-[10px]">
+                      {swt("app.dcGraphRefAnchored")}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -305,22 +360,30 @@ function RefList({ title, items }: { title: string; items: CoverageAssetRef[] })
 function AssetSheet({
   node,
   taskId,
+  domainCoverageEnabled = false,
+  graphRollup = null,
+  assetGaps = [],
   onOpenChange,
 }: {
   node: CoverageGraphNode | null;
   taskId: string;
+  domainCoverageEnabled?: boolean;
+  graphRollup?: AssetCoverageRollup | null;
+  assetGaps?: CoverageGap[];
   onOpenChange: (open: boolean) => void;
 }) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const { t: swt } = useI18n();
 
   const meta = node ? kindMeta[node.kind] : null;
   const Icon = meta?.icon;
   const raw = node ? JSON.stringify(node, null, 2) : "";
   const [refs, setRefs] = React.useState<CoverageAssetRefs | null>(null);
+  const [freshClaims, setFreshClaims] = React.useState<CoverageClaimRecord[] | null>(null);
 
   React.useEffect(() => {
     setRefs(null);
+    setFreshClaims(null);
     if (!node?.asset_id) return;
     let cancelled = false;
     api
@@ -331,13 +394,55 @@ function AssetSheet({
       .catch(() => {
         /* No references or an error; hide this section. */
       });
+    if (domainCoverageEnabled && node.in_scope) {
+      api
+        .taskCoverageClaims(taskId, {
+          assetId: node.asset_id,
+          pageSize: MAX_UI_COVERAGE_PAGE_SIZE,
+        })
+        .then((page) => {
+          if (!cancelled && page.enabled) setFreshClaims(page.claims ?? []);
+        })
+        .catch(() => {
+          /* Fall back to graph-loaded claims. */
+        });
+    }
     return () => {
       cancelled = true;
     };
-  }, [node, taskId]);
+  }, [node, taskId, domainCoverageEnabled]);
+
+  const showDomainDetail = Boolean(domainCoverageEnabled && node?.in_scope && node?.asset_id);
+  const effectiveRollup = React.useMemo(() => {
+    if (!showDomainDetail || !node?.asset_id) return null;
+    if (freshClaims) {
+      return (
+        buildAssetCoverageRollups({
+          nodes: [node],
+          claims: freshClaims,
+          gaps: assetGaps,
+          enabled: true,
+        }).get(node.asset_id) ?? graphRollup
+      );
+    }
+    return graphRollup;
+  }, [showDomainDetail, node, freshClaims, assetGaps, graphRollup]);
+
+  const refLinks = React.useMemo(
+    () => (showDomainDetail ? buildAssetRefRelationshipMap(effectiveRollup, refs) : null),
+    [showDomainDetail, effectiveRollup, refs],
+  );
+  const stateStyle = effectiveRollup ? COVERAGE_STATE_META[effectiveRollup.state] : null;
+
   return (
     <Sheet open={node !== null} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-md">
+      <SheetContent
+        side="right"
+        className={cn(
+          "flex w-full flex-col gap-0 p-0",
+          showDomainDetail ? "data-[side=right]:sm:max-w-lg" : "data-[side=right]:sm:max-w-md",
+        )}
+      >
         {node && meta && Icon && (
           <>
             <SheetHeader className="border-b p-4">
@@ -345,9 +450,21 @@ function AssetSheet({
                 <span className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}>
                   <Icon className="size-4 text-white" />
                 </span>
-                <div className="min-w-0">
-                  <SheetTitle className="leading-tight">{meta.label}</SheetTitle>
-                  <span className="text-muted-foreground truncate font-mono text-xs" title={node.label}>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <SheetTitle className="leading-tight">{meta.label}</SheetTitle>
+                    {effectiveRollup && stateStyle && (
+                      <span
+                        className={cn(
+                          "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
+                          stateStyle.badge,
+                        )}
+                      >
+                        {swt(stateStyle.labelKey)} · {effectiveRollup.summaryText}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-muted-foreground block truncate font-mono text-xs" title={node.label}>
                     {node.label}
                   </span>
                 </div>
@@ -355,6 +472,36 @@ function AssetSheet({
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex w-full min-w-0 flex-col gap-4 p-4">
+                <AssetDomainBreakdown
+                  enabled={showDomainDetail}
+                  rollup={effectiveRollup}
+                  refs={refs}
+                />
+                {refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0) && (
+                  <section
+                    data-asset-linked-refs="true"
+                    className="flex flex-col gap-3 border-b pb-4"
+                  >
+                    <RefList
+                      title={swt("interface.m0577")}
+                      items={refs.intents}
+                      linksById={refLinks?.intentLinks}
+                      showCoverageLinks={showDomainDetail}
+                    />
+                    <RefList
+                      title={swt("interface.m0578")}
+                      items={refs.facts}
+                      linksById={refLinks?.factLinks}
+                      showCoverageLinks={showDomainDetail}
+                    />
+                    <RefList
+                      title={swt("interface.m0579")}
+                      items={refs.findings}
+                      linksById={refLinks?.findingLinks}
+                      showCoverageLinks={showDomainDetail}
+                    />
+                  </section>
+                )}
                 <section>
                   <h4 className="text-muted-foreground mb-1 text-xs font-medium">{swt("interface.m0571")}</h4>
                   <DetailRow label={swt("interface.m0546")}>{meta.label}</DetailRow>
@@ -383,13 +530,6 @@ function AssetSheet({
                     {node.asset_id ? <span className="font-mono text-xs">{node.asset_id}</span> : undefined}
                   </DetailRow>
                 </section>
-                {refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0) && (
-                  <section className="flex flex-col gap-3 border-t pt-3">
-                    <RefList title={swt("interface.m0577")} items={refs.intents} />
-                    <RefList title={swt("interface.m0578")} items={refs.facts} />
-                    <RefList title={swt("interface.m0579")} items={refs.findings} />
-                  </section>
-                )}
                 <section className="border-t pt-3">
                   <h4 className="text-muted-foreground mb-1.5 text-xs font-medium">{swt("interface.m0580")}</h4>
                   <pre className="bg-muted/50 text-foreground max-w-full overflow-hidden rounded-md border p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
@@ -470,47 +610,95 @@ function FoldSheet({
 }
 
 // ---------------------------------------------------------------------------
-function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
+function GraphInner({
+  taskId,
+  coverageEnabled = true,
+  domainCoverageEnabled = false,
+}: {
+  taskId: string;
+  coverageEnabled?: boolean;
+  domainCoverageEnabled?: boolean;
+}) {
   "use no memo";
   const { t: swt, locale: swLocale } = useI18n();
+  const effectiveDomain = isEffectiveDomainCoverage(coverageEnabled, domainCoverageEnabled);
 
   const [data, setData] = React.useState<{
     nodes: CoverageGraphNode[];
     edges: CoverageGraphEdge[];
   } | null>(null);
+  const [domainData, setDomainData] = React.useState<{
+    enabled: boolean;
+    claims: CoverageClaimRecord[];
+    gaps: CoverageGap[];
+    truncated: boolean;
+  }>({
+    enabled: effectiveDomain,
+    claims: [],
+    gaps: [],
+    truncated: false,
+  });
   const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
   const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
   const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
 
+  const reqSeqRef = React.useRef(0);
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
-  // Click handlers read the latest key-to-RenderNode map from a ref outside G6 closures.
   const renderMapRef = React.useRef<Map<string, RenderNode>>(new Map());
   const gDataRef = React.useRef<{ nodes: G6NodeDatum[]; edges: { source: string; target: string }[] }>({
     nodes: [],
     edges: [],
   });
 
+  const showDomainGraph = effectiveDomain && domainData.enabled;
+
   const fetchGraph = React.useCallback(() => {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
-    api
-      .taskCoverageGraph(taskId)
-      .then((g) => {
-        // When coverage is disabled (B1), still show in-scope assets/company links but normalize
-        // tested state so no test progress or tested highlight appears.
+    const graphPromise = api.taskCoverageGraph(taskId);
+    const domainPromise = effectiveDomain
+      ? fetchAllDomainCoverageInputs(taskId, api, {
+          coverageEnabled,
+          domainCoverageEnabled,
+        })
+      : Promise.resolve({
+          enabled: false,
+          claims: [] as CoverageClaimRecord[],
+          gaps: [] as CoverageGap[],
+          claimsTruncated: false,
+          gapsTruncated: false,
+        });
+
+    Promise.all([graphPromise, domainPromise])
+      .then(([g, dom]) => {
+        if (seq !== reqSeqRef.current) return;
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
         setData({ nodes, edges: g.edges ?? [] });
+        setDomainData({
+          enabled: dom.enabled,
+          claims: dom.claims,
+          gaps: dom.gaps,
+          truncated: dom.claimsTruncated || dom.gapsTruncated,
+        });
       })
       .catch(() => {
         /* Retain the previous data. */
       })
-      .finally(() => setLoading(false));
-  }, [taskId, coverageEnabled]);
+      .finally(() => {
+        if (seq === reqSeqRef.current) setLoading(false);
+      });
+  }, [taskId, coverageEnabled, domainCoverageEnabled, effectiveDomain]);
 
   React.useEffect(() => {
+    setDomainData((prev) =>
+      effectiveDomain
+        ? { ...prev, enabled: true }
+        : { enabled: false, claims: [], gaps: [], truncated: false },
+    );
     fetchGraph();
-  }, [fetchGraph]);
+  }, [fetchGraph, effectiveDomain]);
 
   const { renderNodes, renderEdges } = React.useMemo(
     () =>
@@ -520,14 +708,23 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     [swLocale, data, expanded],
   );
 
-  // Rebuild and relayout only when visible node/edge structure changes, avoiding jitter.
+  const rollups = React.useMemo(
+    () =>
+      buildAssetCoverageRollups({
+        nodes: data?.nodes ?? [],
+        claims: domainData.claims,
+        gaps: domainData.gaps,
+        enabled: showDomainGraph,
+      }),
+    [data, domainData, showDomainGraph],
+  );
+
   const sig = React.useMemo(
     () =>
       `${renderNodes.map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`).sort().join(",")}|${renderEdges.length}`,
     [swLocale, renderNodes, renderEdges],
   );
 
-  // Maintain gDataRef and renderMapRef for event handlers and graph updates.
   gDataRef.current = {
     nodes: toG6Nodes(renderNodes),
     edges: renderEdges.map((e) => ({ source: e.src, target: e.dst })),
@@ -540,16 +737,14 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     const graph = graphRef.current;
     if (!graph || graph.destroyed) return;
     graph.setData(gDataRef.current);
-    // render() runs d3-force asynchronously. Unmounting before layout finishes can make G6 access
-    // transform on a cleared context (runtime/layout transformDataAfterLayout). This is a teardown race;
-    // ignore it only after destruction. Log genuine render errors while the graph still exists.
     void graph.render().catch((err) => {
       if (!graph.destroyed) console.error("[coverage-graph] render:", err);
     });
   }, []);
 
-  // Create the graph once. Dynamic import avoids window access during SSR/static export.
+  // Only mount G6 in classic (domain coverage off) mode.
   React.useEffect(() => {
+    if (showDomainGraph) return;
     let destroyed = false;
     let graph: G6Graph | null = null;
     void (async () => {
@@ -588,7 +783,6 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           collide: { radius: (d: unknown) => (nd(d).size ? nd(d).size : 20) + 8 },
           link: {
             distance: (edge: unknown) => {
-              // Keep company/root nodes farther from children and leaves closer. edge.source may be an ID or resolved node.
               const s = (edge as { source: string | { id?: string } }).source;
               const srcId = typeof s === "string" ? s : (s?.id ?? "");
               const src = renderMapRef.current.get(srcId);
@@ -615,22 +809,20 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     })();
     return () => {
       destroyed = true;
-      // Stop layout before destruction to reduce the active-layout/cleared-context race window.
       try {
         graph?.stopLayout();
       } catch {
-        /* The graph may not exist yet or its layout context may already be gone. */
+        /* Teardown race guard. */
       }
       graph?.destroy();
       graphRef.current = null;
     };
-  }, [applyData]);
+  }, [applyData, showDomainGraph]);
 
-  // Visible set changes reapply data and layout. sig only triggers relayout; applyData reads gDataRef.
   // biome-ignore lint/correctness/useExhaustiveDependencies: sig intentionally triggers relayout
   React.useEffect(() => {
-    applyData();
-  }, [sig, applyData]);
+    if (!showDomainGraph) applyData();
+  }, [sig, applyData, showDomainGraph]);
 
   const showMore = React.useCallback((groupId: string) => {
     setExpanded((prev) => {
@@ -652,62 +844,95 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   const tested = data?.nodes.filter((n) => n.in_scope && n.tested).length ?? 0;
   const inScope = data?.nodes.filter((n) => n.in_scope).length ?? 0;
 
+  const selectedRollup =
+    showDomainGraph && selectedAsset?.asset_id ? (rollups.get(selectedAsset.asset_id) ?? null) : null;
+  const selectedAssetGaps = React.useMemo(
+    () =>
+      showDomainGraph && selectedAsset?.asset_id
+        ? domainData.gaps.filter((g) => g.asset_id === selectedAsset.asset_id)
+        : [],
+    [showDomainGraph, selectedAsset, domainData.gaps],
+  );
+
   return (
     <div className="relative h-full w-full">
-      <div ref={containerRef} className="h-full w-full" />
+      {showDomainGraph ? (
+        <AssetCoverageGraph
+          renderNodes={renderNodes}
+          renderEdges={renderEdges}
+          rollups={rollups}
+          inScopeCount={inScope}
+          totalCount={total}
+          loading={loading}
+          truncated={domainData.truncated}
+          onRefresh={fetchGraph}
+          onSelectAsset={setSelectedAsset}
+          onSelectFold={setSelectedFoldId}
+        />
+      ) : (
+        <>
+          <div ref={containerRef} className="h-full w-full" />
 
-      {/* Legend, statistics, and refresh overlay. */}
-      <div className="bg-card/95 pointer-events-auto absolute top-3 left-3 flex max-w-[340px] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
-        <div className="flex items-center justify-between gap-3">
-          {total > 0 ? (
-            <span className="text-muted-foreground">
-              {swt("interface.m0584")}<span className="text-foreground font-semibold tabular-nums">{inScope}</span>
+          <div className="bg-card/95 pointer-events-auto absolute top-3 left-3 flex max-w-[340px] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
+            <div className="flex items-center justify-between gap-3">
+              {total > 0 ? (
+                <span className="text-muted-foreground">
+                  {swt("interface.m0584")}<span className="text-foreground font-semibold tabular-nums">{inScope}</span>
+                  {coverageEnabled && (
+                    <>
+                      {" "}
+                      {swt("interface.m0585")}{" "}
+                      <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">{tested}</span>
+                    </>
+                  )}
+                </span>
+              ) : (
+                <span className="text-muted-foreground">{loading ? swt("interface.m0260") : swt("interface.m0586")}</span>
+              )}
+              <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={swt("interface.m0225")}>
+                <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+              </Button>
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1.5">
+              {(Object.keys(kindMeta) as Kind[]).map((k) => {
+                const m = kindMeta[k];
+                const Icon = m.icon;
+                return (
+                  <span key={k} className="text-foreground inline-flex items-center gap-1.5">
+                    <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
+                      <Icon className="size-2.5 text-white" />
+                    </span>
+                    {m.label}
+                  </span>
+                );
+              })}
+            </div>
+            <div className="border-border/60 text-muted-foreground flex flex-wrap gap-x-3 gap-y-1.5 border-t pt-2">
               {coverageEnabled && (
                 <>
-                  {" "}
-                  {swt("interface.m0585")}{" "}
-                  <span className="font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">{tested}</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-3 rounded-full bg-emerald-500" /> {swt("interface.m0587")}</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-3 rounded-full bg-neutral-400" /> {swt("interface.m0588")}</span>
                 </>
               )}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">{loading ? swt("interface.m0260") : swt("interface.m0586")}</span>
-          )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={swt("interface.m0225")}>
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          </Button>
-        </div>
-        <div className="flex flex-wrap gap-x-3 gap-y-1.5">
-          {(Object.keys(kindMeta) as Kind[]).map((k) => {
-            const m = kindMeta[k];
-            const Icon = m.icon;
-            return (
-              <span key={k} className="text-foreground inline-flex items-center gap-1.5">
-                <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
-                  <Icon className="size-2.5 text-white" />
-                </span>
-                {m.label}
-              </span>
-            );
-          })}
-        </div>
-        <div className="border-border/60 text-muted-foreground flex flex-wrap gap-x-3 gap-y-1.5 border-t pt-2">
-          {coverageEnabled && (
-            <>
               <span className="inline-flex items-center gap-1.5">
-                <span className="size-3 rounded-full bg-emerald-500" /> {swt("interface.m0587")}</span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="size-3 rounded-full bg-neutral-400" /> {swt("interface.m0588")}</span>
-            </>
-          )}
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-3 rounded-full border border-dashed border-neutral-400 bg-neutral-200" /> {swt("interface.m0589")}</span>
-        </div>
-        <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">
-          {swt("interface.m0590")}</p>
-      </div>
+                <span className="size-3 rounded-full border border-dashed border-neutral-400 bg-neutral-200" /> {swt("interface.m0589")}</span>
+            </div>
+            <p className="text-muted-foreground/80 border-border/60 border-t pt-2 leading-relaxed">
+              {swt("interface.m0590")}</p>
+          </div>
+        </>
+      )}
 
-      <AssetSheet node={selectedAsset} taskId={taskId} onOpenChange={(o) => !o && setSelectedAsset(null)} />
+      <AssetSheet
+        node={selectedAsset}
+        taskId={taskId}
+        domainCoverageEnabled={showDomainGraph}
+        graphRollup={selectedRollup}
+        assetGaps={selectedAssetGaps}
+        onOpenChange={(o) => !o && setSelectedAsset(null)}
+      />
       <FoldSheet
         fold={selectedFold}
         onOpenChange={(o) => !o && setSelectedFoldId(null)}
@@ -731,15 +956,19 @@ export function CoverageGraphTab({
   domainCoverageEnabled?: boolean;
 }) {
   "use no memo";
-  const { t: swt, locale: swLocale } = useI18n();
+  const effectiveDomain = isEffectiveDomainCoverage(coverageEnabled, domainCoverageEnabled);
 
   return (
     <div className="flex flex-col">
-      {coverageEnabled && domainCoverageEnabled && <DomainCoveragePanel taskId={taskId} />}
+      {effectiveDomain && <DomainCoveragePanel taskId={taskId} />}
       <Card>
         <CardContent className="p-0">
           <div className="h-[72vh] w-full overflow-hidden rounded-xl">
-            <GraphInner taskId={taskId} coverageEnabled={coverageEnabled} />
+            <GraphInner
+              taskId={taskId}
+              coverageEnabled={coverageEnabled}
+              domainCoverageEnabled={effectiveDomain}
+            />
           </div>
         </CardContent>
       </Card>
