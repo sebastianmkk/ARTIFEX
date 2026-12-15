@@ -220,7 +220,7 @@ export function formatAssetStateBadgeLabel(
   return t(COVERAGE_STATE_META[summary.state].labelKey);
 }
 
-function domainStatusStyle(status: AssetDomainEffectiveStatus): {
+export function domainStatusStyle(status: AssetDomainEffectiveStatus): {
   state: AssetCoverageState;
   labelKey: MessageKey;
 } {

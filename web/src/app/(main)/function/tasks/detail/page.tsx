@@ -428,7 +428,11 @@ function TaskDetailInner() {
           <OverviewTab taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
-          <GraphTab taskId={id} />
+          <GraphTab
+            taskId={id}
+            coverageEnabled={task?.coverage_enabled !== false}
+            domainCoverageEnabled={task?.domain_coverage_enabled === true}
+          />
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
           <BroadcastTab taskId={id} />
