@@ -88,6 +88,10 @@ func init() {
 		{"%w: pair (%d, %s) is already reserved by intent #%d", "%w：配對（%d, %s）已由意圖 #%d 保留"},
 		{"%w: page must be between 1 and %d", "%w：頁碼必須介於 1 與 %d 之間"},
 		{"%w: page_size must be a positive integer", "%w：page_size 必須為正整數"},
+		{"%w: unknown asset coverage state %q", "%w：未知的資產覆蓋狀態 %q"},
+		{"%w: per_state_limit must be positive", "%w：per_state_limit 必須為正數"},
+		{"%w: state and per_state_limit cannot be combined", "%w：state 與 per_state_limit 不可同時使用"},
+		{"%w: invalid asset_id", "%w：無效的 asset_id"},
 		{"Provide at least name, pinned, auto_redteam, or domain_coverage_enabled", "請至少提供 name、pinned、auto_redteam 或 domain_coverage_enabled"},
 	}
 	for _, p := range pairs {
