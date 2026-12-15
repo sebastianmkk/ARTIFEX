@@ -1438,6 +1438,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
     if (categoryID !== undefined && !category) throw new Error(swt("interface.m2803"));
+    const coverageEnabled = b.coverage_enabled !== false;
+    const domainCoverageEnabled = coverageEnabled && b.domain_coverage_enabled !== false;
+    if (!coverageEnabled && b.domain_coverage_enabled === true) {
+      throw new Error("domain_coverage_enabled requires coverage_enabled");
+    }
     const created: Task = {
       id,
       name: String(b.name ?? ""),
@@ -1463,8 +1468,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       llm_failover_state: profileIDs.length ? "ready" : "default",
       source_task_ids: sourceTaskIDs,
       company_ids: companyIDs,
-      coverage_enabled: b.coverage_enabled !== false,
-      domain_coverage_enabled: b.domain_coverage_enabled !== false,
+      coverage_enabled: coverageEnabled,
+      domain_coverage_enabled: domainCoverageEnabled,
     };
     const numericTaskID = nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);

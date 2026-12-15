@@ -431,7 +431,7 @@ function TaskDetailInner() {
           <GraphTab
             taskId={id}
             coverageEnabled={task?.coverage_enabled !== false}
-            domainCoverageEnabled={task?.domain_coverage_enabled !== false}
+            domainCoverageEnabled={task ? task.domain_coverage_enabled !== false : false}
           />
         </TabsContent>
         <TabsContent value="broadcast" className="mt-0">
@@ -450,7 +450,7 @@ function TaskDetailInner() {
           <CoverageGraphTab
             taskId={id}
             coverageEnabled={task?.coverage_enabled !== false}
-            domainCoverageEnabled={task?.domain_coverage_enabled !== false}
+            domainCoverageEnabled={task ? task.domain_coverage_enabled !== false : false}
           />
         </TabsContent>
         <TabsContent value="intercept" className="mt-0">
