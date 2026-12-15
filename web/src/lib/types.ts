@@ -489,6 +489,105 @@ export interface CoverageClaimPage {
   has_more: boolean;
 }
 
+export type AssetCoverageState = "in_flight" | "blocked" | "partial" | "covered" | "untested" | "not_applicable";
+
+export type AssetDomainBaseStatus = "covered" | "not_applicable" | "partial" | "blocked" | "retry_blocked" | "untested";
+
+export type AssetDomainEffectiveStatus =
+  | "covered"
+  | "in_flight"
+  | "retry_blocked"
+  | "blocked"
+  | "partial"
+  | "pending_na"
+  | "not_applicable"
+  | "untested";
+
+export interface AssetCoverageDomainChip {
+  domain: string;
+  label: string;
+  base_status: AssetDomainBaseStatus;
+  effective_status: AssetDomainEffectiveStatus;
+  in_flight?: boolean;
+  pending_na?: boolean;
+  retryable?: boolean;
+}
+
+export interface AssetCoverageSummary {
+  asset_id: number;
+  asset_type: string;
+  asset_label: string;
+  state: AssetCoverageState;
+  total_applicable: number;
+  denominator: number;
+  covered_count: number;
+  partial_count: number;
+  blocked_count: number;
+  retry_blocked_count: number;
+  untested_count: number;
+  approved_na_count: number;
+  pending_na_count: number;
+  in_flight_count: number;
+  claimed_domain_count: number;
+  claim_record_count: number;
+  intent_count: number;
+  evidence_count: number;
+  finding_domain_count: number;
+  domains: AssetCoverageDomainChip[];
+}
+
+export interface AssetCoverageStateTotals {
+  state: AssetCoverageState;
+  asset_count: number;
+  total_applicable: number;
+  covered_sum: number;
+  denominator_sum: number;
+  approved_na_sum: number;
+  pending_na_sum: number;
+  in_flight_sum: number;
+  blocked_sum: number;
+  retry_blocked_sum: number;
+}
+
+export interface AssetCoverageSummaryPage {
+  enabled: boolean;
+  total_assets: number;
+  state_totals: AssetCoverageStateTotals[];
+  assets: AssetCoverageSummary[];
+  total: number;
+  page?: number;
+  page_size?: number;
+  per_state_limit?: number;
+  has_more: boolean;
+  state_has_more?: Partial<Record<AssetCoverageState, boolean>>;
+}
+
+export interface AssetCoverageDomainDetail {
+  domain: string;
+  label: string;
+  base_status: AssetDomainBaseStatus;
+  effective_status: AssetDomainEffectiveStatus;
+  in_flight?: boolean;
+  pending_na?: boolean;
+  retryable?: boolean;
+  blocked_until?: string;
+  retry_after?: string;
+  reason?: string;
+  reserved_intent_id?: number;
+  reserved_intent_summary?: string;
+  reserved_intent_state?: string;
+  claim?: CoverageClaimRecord;
+  all_claims?: CoverageClaimRecord[];
+}
+
+export interface AssetCoverageDetail {
+  enabled: boolean;
+  in_scope: boolean;
+  asset_id: number;
+  summary?: AssetCoverageSummary;
+  domains: AssetCoverageDomainDetail[];
+}
+
 // ---- Workspace file manager (workDir) ----
 export interface WorkspaceEntry {
   name: string;

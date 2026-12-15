@@ -1791,6 +1791,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       reason: "no_applicable_pairs",
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "assets" && seg.length === 4) {
+    return { enabled: false, total_assets: 0, state_totals: [], assets: [], total: 0, page: 1, page_size: 20, has_more: false };
+  }
+  if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "assets" && seg.length === 5 && /^\d+$/.test(seg[4])) {
+    return { enabled: false, in_scope: false, asset_id: Number(seg[4]), domains: [] };
+  }
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg[3] === "claims" && seg.length === 4) {
     return { enabled: false, claims: [], total: 0, page: 1, page_size: 20, has_more: false };
   }

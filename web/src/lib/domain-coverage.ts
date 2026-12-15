@@ -39,14 +39,21 @@ export function clampCoveragePageSize(size: number | undefined): number {
   return Math.min(Math.floor(size), MAX_UI_COVERAGE_PAGE_SIZE);
 }
 
-export function claimApprovalKind(claim: Pick<CoverageClaimRecord, "status" | "approval_state" | "approved_by">): "approved" | "pending" | "not_required" {
+export function claimApprovalKind(
+  claim: Pick<CoverageClaimRecord, "status" | "approval_state" | "approved_by" | "approved_at">,
+): "approved" | "pending" | "not_required" {
   if (claim.status !== "not_applicable") return "not_required";
-  if (claim.approval_state === "approved" || Boolean(claim.approved_by)) return "approved";
+  const hasApprover = Boolean(claim.approved_by?.trim());
+  const hasTimestamp = Boolean(claim.approved_at?.trim());
+  if (hasApprover && hasTimestamp) return "approved";
   return "pending";
 }
 
 export function canApproveCoverageClaim(
-  claim: Pick<CoverageClaimRecord, "status" | "approval_state" | "approved_by" | "inherited" | "reason" | "evidence_node_id">,
+  claim: Pick<
+    CoverageClaimRecord,
+    "status" | "approval_state" | "approved_by" | "approved_at" | "inherited" | "reason" | "evidence_node_id"
+  >,
 ): boolean {
   if (claim.inherited) return false;
   if (claimApprovalKind(claim) !== "pending") return false;

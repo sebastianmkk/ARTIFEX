@@ -12,17 +12,20 @@ import {
   type Node as RFNode,
   useEdgesState,
   useNodesState,
+  useReactFlow,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import * as React from "react";
 
 import {
+  AlertTriangle,
   AppWindow,
   Building2,
+  ChevronDown,
   Globe,
   Link2,
+  Loader2,
   type LucideIcon,
-  MoreHorizontal,
   Radio,
   RefreshCw,
   Server,
@@ -36,17 +39,22 @@ import type { MessageKey } from "@/i18n/catalog";
 import { translate as swt } from "@/i18n/runtime";
 import {
   ASSET_COVERAGE_STATE_ORDER,
+  type AssetCoverageDetail,
   type AssetCoverageRelationship,
-  type AssetCoverageRollup,
   type AssetCoverageState,
+  type AssetCoverageStateTotals,
+  type AssetCoverageSummary,
   type AssetDomainEffectiveStatus,
   buildCoverageGroupLayout,
   type CoverageGroupBox,
-  type LayoutRenderNode,
+  type CoveragePagerItem,
+  DEFAULT_GROUP_PAGE_SIZE,
+  formatAssetCoverageCompactSummary,
+  getBlockedRetryStatus,
   MAX_CARD_DOMAIN_BADGES,
   resolveDomainRelationshipsWithRefs,
 } from "@/lib/asset-coverage-graph";
-import { claimApprovalKind } from "@/lib/domain-coverage";
+import { claimApprovalKind, formatCoverageDomainLabel } from "@/lib/domain-coverage";
 import type { CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -194,6 +202,24 @@ export const COVERAGE_STATE_META: Record<AssetCoverageState, CoverageStateStyle>
   },
 };
 
+export function formatAssetStateBadgeLabel(
+  summary: Pick<AssetCoverageSummary, "state" | "blocked_count" | "retry_blocked_count">,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+): string {
+  if (summary.state === "blocked") {
+    const retryStatus = getBlockedRetryStatus(summary.blocked_count, summary.retry_blocked_count);
+    if (retryStatus === "all") return t("app.dcGraphRetryReady");
+    if (retryStatus === "partial") {
+      return t("app.dcGraphBlockedMixedRetry", {
+        retry: summary.retry_blocked_count,
+        total: summary.blocked_count,
+      });
+    }
+    return t("app.dcBlocked");
+  }
+  return t(COVERAGE_STATE_META[summary.state].labelKey);
+}
+
 function domainStatusStyle(status: AssetDomainEffectiveStatus): {
   state: AssetCoverageState;
   labelKey: MessageKey;
@@ -248,33 +274,67 @@ function compactAssetLabel(node: CoverageGraphNode): string {
 type GroupNodeData = { group: CoverageGroupBox };
 type AssetNodeData = {
   node: CoverageGraphNode;
-  rollup: AssetCoverageRollup | null;
+  summary: AssetCoverageSummary | null;
+  coverageStatus: "ready" | "loading" | "error";
   kindLabel: string;
   iconBg: string;
   Icon: LucideIcon;
   onSelect?: (node: CoverageGraphNode) => void;
 };
-type FoldNodeData = {
-  fold: Extract<LayoutRenderNode, { fold: true }>;
-  kindLabel: string;
-  onSelect?: (foldKey: string) => void;
+type PagerNodeData = {
+  pager: CoveragePagerItem;
+  onLoadMore?: () => void;
 };
 
 export function CoverageGroupNode({ data }: { data: GroupNodeData }) {
   "use no memo";
   const { t } = useI18n();
   const { group } = data;
-  const style = COVERAGE_STATE_META[group.state];
   const assetCountLabel =
     group.assetCount === 1 ? t("app.dcGraphGroupAssetOne") : t("app.dcGraphGroupAssets", { count: group.assetCount });
 
+  if (group.kind === "unknown") {
+    const isErr = group.unknownStatus === "error";
+    return (
+      <div
+        data-coverage-group="unknown"
+        data-unknown-status={group.unknownStatus ?? "loading"}
+        className="pointer-events-none h-full w-full select-none rounded-3xl border-[4px] border-neutral-400 border-dashed bg-neutral-100/80 p-4 shadow-md dark:border-neutral-600 dark:bg-neutral-900/55"
+      >
+        <div className="flex flex-nowrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-neutral-600 px-2.5 py-1 font-bold text-white text-xs tracking-tight dark:bg-neutral-500">
+              {isErr ? <AlertTriangle className="size-3" /> : <Loader2 className="size-3 animate-spin" />}
+              {isErr ? t("app.dcGraphUnknown") : t("app.dcGraphLoading")}
+            </span>
+            <span className="shrink-0 whitespace-nowrap font-semibold text-foreground text-xs tabular-nums">
+              {assetCountLabel}
+            </span>
+          </div>
+          <span className="shrink-0 whitespace-nowrap rounded-full bg-white/85 px-2.5 py-0.5 font-medium font-mono text-[11px] text-muted-foreground tabular-nums dark:bg-neutral-900/85">
+            {t("app.dcGraphUnknownShort")}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  const state = group.state ?? "untested";
+  const style = COVERAGE_STATE_META[state];
   let metric = `${group.coveredSum}/${group.denominatorSum}`;
-  if (group.state === "not_applicable") {
+  if (state === "not_applicable") {
     metric = t("app.dcGraphSummaryNA", { count: group.approvedNASum });
-  } else if (group.state === "in_flight" && group.inFlightSum > 0) {
+  } else if (state === "in_flight" && group.inFlightSum > 0) {
     metric = `${group.inFlightSum} ${t("app.dcInFlight")} · ${metric}`;
-  } else if (group.state === "blocked" && group.retryBlockedSum > 0) {
-    metric = `${group.retryBlockedSum} ${t("app.dcGraphRetryReady")} · ${metric}`;
+  } else if (state === "blocked") {
+    const retryStatus = getBlockedRetryStatus(group.blockedSum, group.retryBlockedSum);
+    if (retryStatus === "all") {
+      metric = `${group.retryBlockedSum} ${t("app.dcGraphRetryReady")} · ${metric}`;
+    } else if (retryStatus === "partial") {
+      metric = `${group.retryBlockedSum}/${group.blockedSum} ${t("app.dcGraphRetryReady")} · ${metric}`;
+    } else {
+      metric = t("app.dcGraphSummaryCovered", { covered: group.coveredSum, denom: group.denominatorSum });
+    }
   } else {
     metric = t("app.dcGraphSummaryCovered", {
       covered: group.coveredSum,
@@ -284,7 +344,9 @@ export function CoverageGroupNode({ data }: { data: GroupNodeData }) {
 
   return (
     <div
-      data-coverage-group={group.state}
+      data-coverage-group={state}
+      data-group-total={String(group.assetCount)}
+      data-group-loaded={String(group.loadedCount)}
       className={cn("pointer-events-none h-full w-full select-none p-4", style.groupContainer)}
     >
       <div className="flex flex-nowrap items-center justify-between gap-2">
@@ -298,7 +360,7 @@ export function CoverageGroupNode({ data }: { data: GroupNodeData }) {
             <span
               className={cn(
                 "size-1.5 shrink-0 rounded-full bg-current opacity-90",
-                group.state === "in_flight" && "animate-pulse",
+                state === "in_flight" && "animate-pulse",
               )}
             />
             {t(style.labelKey)}
@@ -318,48 +380,58 @@ export function CoverageGroupNode({ data }: { data: GroupNodeData }) {
 export function AssetCoverageNode({ data, selected }: { data: AssetNodeData; selected?: boolean }) {
   "use no memo";
   const { t } = useI18n();
-  const { node, rollup, kindLabel, iconBg, Icon, onSelect } = data;
-  const isContext = !node.in_scope || !rollup;
-  const stateStyle = rollup ? COVERAGE_STATE_META[rollup.state] : null;
+  const { node, summary, coverageStatus, kindLabel, iconBg, Icon, onSelect } = data;
+  const isContext = !node.in_scope || (coverageStatus === "ready" && !summary);
+  const isUnknownInScope = node.in_scope && !summary && coverageStatus !== "ready";
+  const stateStyle = summary ? COVERAGE_STATE_META[summary.state] : null;
   const label = compactAssetLabel(node) || kindLabel;
 
-  const visibleDomains = rollup ? rollup.domains.slice(0, MAX_CARD_DOMAIN_BADGES) : [];
-  const hiddenDomainCount = rollup ? Math.max(0, rollup.domains.length - visibleDomains.length) : 0;
+  const visibleDomains = summary ? summary.domains.slice(0, MAX_CARD_DOMAIN_BADGES) : [];
+  const hiddenDomainCount = summary ? Math.max(0, summary.domains.length - visibleDomains.length) : 0;
 
   const relParts: string[] = [];
-  if (rollup) {
-    if (rollup.claimCount > 0) {
+  if (summary) {
+    if (summary.claim_record_count > 0) {
       relParts.push(
-        rollup.claimCount === 1
+        summary.claim_record_count === 1
           ? t("app.dcGraphCardClaimOne")
-          : t("app.dcGraphCardClaims", { count: rollup.claimCount }),
+          : t("app.dcGraphCardClaims", { count: summary.claim_record_count }),
       );
     }
-    if (rollup.intentIds.length > 0) {
+    if (summary.intent_count > 0) {
       relParts.push(
-        rollup.intentIds.length === 1
+        summary.intent_count === 1
           ? t("app.dcGraphCardIntentOne")
-          : t("app.dcGraphCardIntents", { count: rollup.intentIds.length }),
+          : t("app.dcGraphCardIntents", { count: summary.intent_count }),
       );
     }
-    if (rollup.findingCount > 0) {
+    if (summary.finding_domain_count > 0) {
       relParts.push(
-        rollup.findingCount === 1
+        summary.finding_domain_count === 1
           ? t("app.dcGraphCardFindingOne")
-          : t("app.dcGraphCardFindings", { count: rollup.findingCount }),
+          : t("app.dcGraphCardFindings", { count: summary.finding_domain_count }),
       );
     }
+  }
+
+  let cardDataState = "out_of_scope";
+  if (summary) cardDataState = summary.state;
+  else if (isUnknownInScope) cardDataState = coverageStatus === "loading" ? "loading" : "unknown";
+
+  let cardFrameClass = cn("w-[312px]", stateStyle?.cardBorder);
+  if (isContext) {
+    cardFrameClass = "w-[224px] border-2 border-neutral-300 border-dashed opacity-95 dark:border-neutral-700";
+  } else if (isUnknownInScope) {
+    cardFrameClass = "w-[312px] border-2 border-neutral-400 border-dashed dark:border-neutral-600";
   }
 
   return (
     <div
       data-asset-node={String(node.asset_id ?? node.key)}
-      data-coverage-state={rollup?.state ?? "out_of_scope"}
+      data-coverage-state={cardDataState}
       className={cn(
         "group relative rounded-2xl bg-white shadow-sm transition-all hover:shadow-md dark:bg-neutral-900",
-        isContext
-          ? "w-[224px] border-2 border-neutral-300 border-dashed opacity-95 dark:border-neutral-700"
-          : cn("w-[312px]", stateStyle?.cardBorder),
+        cardFrameClass,
         selected && "ring-2 ring-blue-500 ring-offset-2 ring-offset-background",
       )}
     >
@@ -372,7 +444,7 @@ export function AssetCoverageNode({ data, selected }: { data: AssetNodeData; sel
       <button
         type="button"
         onClick={() => onSelect?.(node)}
-        className="flex w-full cursor-pointer flex-col gap-2 rounded-[14px] p-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+        className="flex w-full cursor-pointer flex-col gap-1.5 rounded-[14px] p-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
       >
         <div className="flex items-start gap-2">
           <span
@@ -392,50 +464,60 @@ export function AssetCoverageNode({ data, selected }: { data: AssetNodeData; sel
               {node.asset_id ? <span className="font-mono">#{node.asset_id}</span> : null}
             </div>
           </div>
-          {rollup && stateStyle && (
+          {summary && stateStyle && (
             <span
+              data-card-state-badge="true"
               className={cn(
                 "shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 font-semibold text-[10px] leading-tight",
                 stateStyle.badge,
               )}
             >
-              {rollup.state === "blocked" && rollup.hasRetryableBlocked
-                ? t("app.dcGraphRetryReady")
-                : t(stateStyle.labelKey)}
+              {formatAssetStateBadgeLabel(summary, t)}
+            </span>
+          )}
+          {isUnknownInScope && (
+            <span
+              data-card-state-badge="true"
+              className="shrink-0 whitespace-nowrap rounded-full border border-neutral-400/50 bg-neutral-500/10 px-2 py-0.5 font-semibold text-[10px] text-muted-foreground leading-tight"
+            >
+              {coverageStatus === "loading" ? t("app.dcGraphLoadingMore") : t("app.dcGraphUnknownShort")}
             </span>
           )}
         </div>
 
-        {rollup && (
-          <div className="flex flex-wrap items-center justify-between gap-1.5 border-black/[0.06] border-t pt-1.5 text-[11px] dark:border-white/10">
+        {summary && (
+          <div className="flex flex-col gap-0.5 border-black/[0.06] border-t pt-1.5 text-[11px] dark:border-white/10">
             <span data-coverage-summary="true" className="font-mono font-semibold text-foreground tabular-nums">
-              {rollup.summaryText}
+              {formatAssetCoverageCompactSummary(summary)}
             </span>
             {relParts.length > 0 && (
-              <span className="truncate text-[10px] text-muted-foreground">{relParts.join(" · ")}</span>
+              <span data-card-relationships="true" className="truncate text-[10px] text-muted-foreground">
+                {relParts.join(" · ")}
+              </span>
             )}
           </div>
         )}
 
         {visibleDomains.length > 0 && (
-          <div data-domain-badges="true" className="flex flex-wrap gap-1">
+          <div data-domain-badges="true" className="flex flex-wrap gap-1 pt-0.5">
             {visibleDomains.map((d) => {
-              const ds = domainStatusStyle(d.effectiveStatus);
+              const ds = domainStatusStyle(d.effective_status);
               const meta = COVERAGE_STATE_META[ds.state];
+              const domainLabel = d.label || formatCoverageDomainLabel(d.domain);
               const statusText = t(ds.labelKey);
               return (
                 <span
                   key={d.domain}
                   data-domain-badge={d.domain}
-                  data-domain-status={d.effectiveStatus}
-                  title={`${d.domainLabel}: ${statusText}`}
+                  data-domain-status={d.effective_status}
+                  title={`${domainLabel}: ${statusText}`}
                   className={cn(
                     "inline-flex max-w-[136px] items-center gap-1 rounded-md border px-1.5 py-0.5 font-medium text-[10px] leading-tight",
                     meta.badge,
                   )}
                 >
                   <span className={cn("size-1.5 shrink-0 rounded-full", meta.dot)} />
-                  <span className="truncate">{d.domainLabel}</span>
+                  <span className="truncate">{domainLabel}</span>
                 </span>
               );
             })}
@@ -457,26 +539,52 @@ export function AssetCoverageNode({ data, selected }: { data: AssetNodeData; sel
   );
 }
 
-export function FoldCardNode({ data }: { data: FoldNodeData }) {
+export function GroupPagerNode({ data }: { data: PagerNodeData }) {
   "use no memo";
-  const { fold, kindLabel, onSelect } = data;
+  const { t } = useI18n();
+  const { pager, onLoadMore } = data;
+  const target = pager.isUnknown ? "unknown" : (pager.state ?? "unknown");
+
+  let pagerIcon: React.ReactNode = <ChevronDown className="size-3" />;
+  let pagerLabel = t("app.dcGraphLoadMore", { count: pager.nextBatchCount });
+  if (pager.loading) {
+    pagerIcon = <Loader2 className="size-3 animate-spin" />;
+    pagerLabel = t("app.dcGraphLoadingMore");
+  } else if (pager.error) {
+    pagerIcon = <RefreshCw className="size-3" />;
+    pagerLabel = t("app.dcGraphRetry");
+  }
+
   return (
     <div
-      data-fold-node={fold.key}
-      className="relative w-[224px] rounded-xl border-2 border-neutral-300 border-dashed bg-neutral-100/90 shadow-xs hover:bg-neutral-200/80 dark:border-neutral-700 dark:bg-neutral-900/80"
+      data-group-pager={target}
+      className="flex h-full w-full items-center justify-between gap-3 rounded-xl border border-border bg-white/90 px-3 py-2 text-xs shadow-xs dark:bg-neutral-900/90"
     >
-      <Handle type="target" position={Position.Top} className="opacity-0" />
-      <button
-        type="button"
-        onClick={() => onSelect?.(fold.key)}
-        className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] px-3 py-2 text-left text-neutral-600 text-xs dark:text-neutral-300"
-      >
-        <MoreHorizontal className="size-4 shrink-0" />
-        <span className="truncate font-medium">
-          {swt("interface.m0569", { p0: fold.hidden.length, p1: kindLabel })}
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="truncate font-medium text-muted-foreground tabular-nums">
+          {t("app.dcGraphShowingOf", { shown: pager.loadedCount, total: pager.totalCount })}
         </span>
-      </button>
-      <Handle type="source" position={Position.Bottom} className="opacity-0" />
+        {pager.error && (
+          <span role="alert" className="truncate text-[11px] text-destructive">
+            {t("app.dcGraphLoadMoreFailed")}
+          </span>
+        )}
+      </div>
+      <Button
+        type="button"
+        size="sm"
+        variant={pager.error ? "destructive" : "outline"}
+        disabled={pager.loading}
+        data-group-load-more={target}
+        onClick={(evt) => {
+          evt.stopPropagation();
+          onLoadMore?.();
+        }}
+        className="h-7 shrink-0 gap-1 px-2.5 text-xs"
+      >
+        {pagerIcon}
+        {pagerLabel}
+      </Button>
     </div>
   );
 }
@@ -484,38 +592,117 @@ export function FoldCardNode({ data }: { data: FoldNodeData }) {
 const NODE_TYPES = {
   coverageGroup: CoverageGroupNode,
   assetCoverage: AssetCoverageNode,
-  foldNode: FoldCardNode,
+  groupPager: GroupPagerNode,
 };
 
+function ViewportFitController({ taskId, nodeCount }: { taskId: string; nodeCount: number }) {
+  "use no memo";
+  const { fitView } = useReactFlow();
+  const fittedTaskRef = React.useRef<string | null>(null);
+
+  React.useEffect(() => {
+    if (nodeCount === 0 || fittedTaskRef.current === taskId) return;
+    fittedTaskRef.current = taskId;
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            void fitView({ padding: 0.1, maxZoom: 1.05 });
+          })
+        : null;
+    if (raf === null) {
+      void fitView({ padding: 0.1, maxZoom: 1.05 });
+    }
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
+  }, [taskId, nodeCount, fitView]);
+
+  return null;
+}
+
 export function AssetCoverageGraph({
-  renderNodes,
-  renderEdges,
-  rollups,
+  taskId,
+  graphNodes,
+  graphEdges,
+  coverageStatus,
+  stateTotals,
+  loadedByState,
+  stateHasMore,
+  loadingStates,
+  stateErrors,
+  totalAssets,
   inScopeCount,
-  totalCount,
   loading,
-  truncated,
+  coverageError,
+  graphError,
   onRefresh,
+  onRetryCoverage,
   onSelectAsset,
-  onSelectFold,
+  onLoadMoreState,
 }: {
-  renderNodes: LayoutRenderNode[];
-  renderEdges: CoverageGraphEdge[];
-  rollups: ReadonlyMap<number, AssetCoverageRollup>;
+  taskId: string;
+  graphNodes: CoverageGraphNode[];
+  graphEdges: CoverageGraphEdge[];
+  coverageStatus: "loading" | "ready" | "error";
+  stateTotals: AssetCoverageStateTotals[];
+  loadedByState: Partial<Record<AssetCoverageState, AssetCoverageSummary[]>>;
+  stateHasMore: Partial<Record<AssetCoverageState, boolean>>;
+  loadingStates: Partial<Record<AssetCoverageState, boolean>>;
+  stateErrors: Partial<Record<AssetCoverageState, string>>;
+  totalAssets: number;
   inScopeCount: number;
-  totalCount: number;
   loading: boolean;
-  truncated: boolean;
+  coverageError: string | null;
+  graphError: string | null;
   onRefresh: () => void;
+  onRetryCoverage: () => void;
   onSelectAsset: (node: CoverageGraphNode) => void;
-  onSelectFold: (foldKey: string) => void;
+  onLoadMoreState: (state: AssetCoverageState) => void;
 }) {
   "use no memo";
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const [unknownLimitState, setUnknownLimitState] = React.useState<{ taskId: string; limit: number }>({
+    taskId,
+    limit: DEFAULT_GROUP_PAGE_SIZE,
+  });
+  const unknownVisibleLimit = unknownLimitState.taskId === taskId ? unknownLimitState.limit : DEFAULT_GROUP_PAGE_SIZE;
+
+  const handleExpandUnknown = React.useCallback(() => {
+    setUnknownLimitState((prev) => ({
+      taskId,
+      limit: (prev.taskId === taskId ? prev.limit : DEFAULT_GROUP_PAGE_SIZE) + DEFAULT_GROUP_PAGE_SIZE,
+    }));
+  }, [taskId]);
 
   const layout = React.useMemo(
-    () => buildCoverageGroupLayout(renderNodes, renderEdges, rollups),
-    [renderNodes, renderEdges, rollups],
+    () =>
+      buildCoverageGroupLayout({
+        graphNodes,
+        graphEdges,
+        coverageStatus,
+        stateTotals,
+        loadedByState,
+        stateHasMore,
+        loadingStates,
+        stateErrors,
+        coverageStale: Boolean(coverageError),
+        unknownVisibleLimit,
+        pageSize: DEFAULT_GROUP_PAGE_SIZE,
+        locale,
+      }),
+    [
+      graphNodes,
+      graphEdges,
+      coverageStatus,
+      stateTotals,
+      loadedByState,
+      stateHasMore,
+      loadingStates,
+      stateErrors,
+      coverageError,
+      unknownVisibleLimit,
+      locale,
+    ],
   );
 
   const computedNodes = React.useMemo<RFNode[]>(() => {
@@ -539,28 +726,41 @@ export function AssetCoverageGraph({
       });
     }
     for (const item of layout.items) {
-      const rn = item.renderNode;
-      if (rn.fold) {
+      if (item.kind === "pager") {
+        const state = item.state;
+        let onLoadMore: (() => void) | undefined;
+        if (item.isUnknown) onLoadMore = handleExpandUnknown;
+        else if (state) onLoadMore = () => onLoadMoreState(state);
         out.push({
           id: item.id,
-          type: "foldNode",
+          type: "groupPager",
           position: { x: item.x, y: item.y },
-          data: { fold: rn, kindLabel: ASSET_KIND_META[rn.kind].label, onSelect: onSelectFold },
+          parentId: item.parentGroupId,
+          extent: "parent" as const,
+          draggable: false,
+          selectable: false,
+          data: {
+            pager: item,
+            onLoadMore,
+          },
           zIndex: 10,
+          width: item.width,
+          height: item.height,
           initialWidth: item.width,
           initialHeight: item.height,
-          style: { width: item.width },
+          style: { width: item.width, height: item.height },
         });
       } else {
-        const meta = ASSET_KIND_META[rn.kind];
+        const meta = ASSET_KIND_META[item.node.kind];
         out.push({
           id: item.id,
           type: "assetCoverage",
           position: { x: item.x, y: item.y },
           ...(item.parentGroupId ? { parentId: item.parentGroupId, extent: "parent" as const } : {}),
           data: {
-            node: rn.node,
-            rollup: item.rollup,
+            node: item.node,
+            summary: item.summary,
+            coverageStatus: item.coverageStatus,
             kindLabel: meta.label,
             iconBg: meta.iconBg,
             Icon: meta.icon,
@@ -574,7 +774,7 @@ export function AssetCoverageGraph({
       }
     }
     return out;
-  }, [layout, onSelectAsset, onSelectFold]);
+  }, [layout, onSelectAsset, onLoadMoreState, handleExpandUnknown]);
 
   const computedEdges = React.useMemo<RFEdge[]>(
     () =>
@@ -596,29 +796,28 @@ export function AssetCoverageGraph({
     setRfEdges(computedEdges);
   }, [computedNodes, computedEdges, setRfNodes, setRfEdges]);
 
-  const layoutSig = React.useMemo(
-    () =>
-      `${layout.groups.map((g) => `${g.state}:${g.assetCount}`).join(",")}|${layout.items.map((it) => `${it.id}:${it.rollup?.state ?? "ctx"}:${it.rollup?.summaryText ?? ""}`).join(",")}|${layout.edges.length}`,
-    [layout],
-  );
-
   let coveredTotal = 0;
   let denomTotal = 0;
-  for (const r of rollups.values()) {
-    coveredTotal += r.coveredCount;
-    denomTotal += r.denominator;
+  for (const st of stateTotals) {
+    coveredTotal += st.covered_sum;
+    denomTotal += st.denominator_sum;
   }
+
+  const displayScopeCount = coverageStatus === "ready" ? totalAssets : inScopeCount;
+  const hasAnyContent = computedNodes.length > 0;
 
   return (
     <div className="flex h-full w-full flex-col">
       <div data-coverage-legend="true" className="border-b bg-card/95 px-3 py-2.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            {totalCount > 0 ? (
+            {displayScopeCount > 0 || hasAnyContent ? (
               <span className="text-muted-foreground">
                 {swt("interface.m0584")}{" "}
-                <span className="font-semibold text-foreground tabular-nums">{inScopeCount}</span>
-                {denomTotal > 0 && (
+                <span data-in-scope-count="true" className="font-semibold text-foreground tabular-nums">
+                  {displayScopeCount}
+                </span>
+                {coverageStatus === "ready" && denomTotal > 0 && (
                   <>
                     {" · "}
                     <span className="font-mono font-semibold text-emerald-600 tabular-nums dark:text-emerald-400">
@@ -626,9 +825,25 @@ export function AssetCoverageGraph({
                     </span>
                   </>
                 )}
+                {coverageStatus === "loading" && (
+                  <>
+                    {" · "}
+                    <span data-coverage-loading="true" className="text-muted-foreground">
+                      {t("app.dcGraphLoading")}
+                    </span>
+                  </>
+                )}
+                {coverageStatus === "error" && (
+                  <>
+                    {" · "}
+                    <span className="font-medium text-destructive">{t("app.dcGraphUnknown")}</span>
+                  </>
+                )}
               </span>
             ) : (
-              <span className="text-muted-foreground">{loading ? swt("interface.m0260") : swt("interface.m0586")}</span>
+              <span className="text-muted-foreground">
+                {loading || coverageStatus === "loading" ? swt("interface.m0260") : swt("interface.m0586")}
+              </span>
             )}
             <span className="hidden text-muted-foreground/80 md:inline">{t("app.dcGraphHint")}</span>
           </div>
@@ -637,10 +852,11 @@ export function AssetCoverageGraph({
             variant="ghost"
             size="icon"
             className="size-6 shrink-0"
+            data-coverage-refresh="true"
             onClick={onRefresh}
             title={swt("interface.m0225")}
           >
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            <RefreshCw className={cn("size-3.5", (loading || coverageStatus === "loading") && "animate-spin")} />
           </Button>
         </div>
 
@@ -660,51 +876,84 @@ export function AssetCoverageGraph({
           </span>
         </div>
 
-        {truncated && <p className="mt-1.5 text-[11px] text-muted-foreground">{t("app.dcGraphTruncatedNote")}</p>}
+        {coverageError && (
+          <div
+            role="alert"
+            data-coverage-error="true"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span>{t("app.dcGraphCoverageError")}</span>
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-coverage-retry="true"
+              onClick={onRetryCoverage}
+              className="h-6 px-2 text-[11px]"
+            >
+              {t("app.dcGraphRetry")}
+            </Button>
+          </div>
+        )}
+
+        {graphError && (
+          <div
+            role="alert"
+            data-graph-error="true"
+            className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="size-3.5 shrink-0" />
+              <span>{t("app.dcGraphTopologyError")}</span>
+            </span>
+            <Button type="button" size="sm" variant="outline" onClick={onRefresh} className="h-6 px-2 text-[11px]">
+              {t("app.dcGraphRetry")}
+            </Button>
+          </div>
+        )}
       </div>
 
       <div className="relative min-h-0 flex-1">
-        {computedNodes.length > 0 ? (
-          <ReactFlowProvider>
-            <ReactFlow
-              key={layoutSig}
-              nodes={rfNodes}
-              edges={rfEdges}
-              onNodesChange={onNodesChange}
-              onEdgesChange={onEdgesChange}
-              nodeTypes={NODE_TYPES}
-              onNodeClick={(_evt, node) => {
-                if (node.type === "assetCoverage") {
-                  const data = node.data as AssetNodeData;
-                  onSelectAsset(data.node);
-                } else if (node.type === "foldNode") {
-                  onSelectFold(node.id);
-                }
-              }}
-              nodesConnectable={false}
-              elevateEdgesOnSelect={false}
-              fitView
-              fitViewOptions={{ padding: 0.1, maxZoom: 1.05 }}
-              minZoom={0.2}
-              maxZoom={2}
-              proOptions={{ hideAttribution: true }}
-              className="!bg-[#f0f2f7] dark:!bg-neutral-950"
-            >
-              <Background
-                variant={BackgroundVariant.Dots}
-                gap={18}
-                size={1}
-                className="text-neutral-400/50 dark:text-neutral-700/60"
-              />
-              <Controls
-                showInteractive={false}
-                className="!rounded-lg !border !shadow-sm [&>button]:!border-border [&>button]:!bg-card [&>button:hover]:!bg-accent [&_svg]:!fill-foreground"
-              />
-            </ReactFlow>
-          </ReactFlowProvider>
-        ) : (
-          <div className="flex h-full items-center justify-center bg-[#f0f2f7] text-muted-foreground text-sm dark:bg-neutral-950">
-            {loading ? swt("interface.m0260") : swt("interface.m0586")}
+        <ReactFlowProvider>
+          <ReactFlow
+            nodes={rfNodes}
+            edges={rfEdges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
+            nodeTypes={NODE_TYPES}
+            onNodeClick={(_evt, node) => {
+              if (node.type === "assetCoverage") {
+                const data = node.data as AssetNodeData;
+                onSelectAsset(data.node);
+              }
+            }}
+            nodesConnectable={false}
+            elevateEdgesOnSelect={false}
+            minZoom={0.05}
+            maxZoom={2}
+            proOptions={{ hideAttribution: true }}
+            className="!bg-[#f0f2f7] dark:!bg-neutral-950"
+          >
+            <ViewportFitController taskId={taskId} nodeCount={rfNodes.length} />
+            <Background
+              variant={BackgroundVariant.Dots}
+              gap={18}
+              size={1}
+              className="text-neutral-400/50 dark:text-neutral-700/60"
+            />
+            <Controls
+              showInteractive={false}
+              className="!rounded-lg !border !shadow-sm [&>button]:!border-border [&>button]:!bg-card [&>button:hover]:!bg-accent [&_svg]:!fill-foreground"
+            />
+          </ReactFlow>
+        </ReactFlowProvider>
+
+        {!hasAnyContent && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#f0f2f7]/80 text-muted-foreground text-sm dark:bg-neutral-950/80">
+            {loading || coverageStatus === "loading" ? swt("interface.m0260") : swt("interface.m0586")}
           </div>
         )}
       </div>
@@ -730,131 +979,195 @@ function relationshipBadgeClass(rel: AssetCoverageRelationship): string {
 
 export function AssetDomainBreakdown({
   enabled,
-  rollup,
+  detail,
+  fallbackSummary,
+  loading = false,
+  error = null,
+  onRetry,
   refs,
 }: {
   enabled: boolean;
-  rollup: AssetCoverageRollup | null | undefined;
+  detail: AssetCoverageDetail | null | undefined;
+  fallbackSummary?: AssetCoverageSummary | null;
+  loading?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
   refs: CoverageAssetRefs | null | undefined;
 }) {
   "use no memo";
   const { t } = useI18n();
-  if (!enabled || !rollup) return null;
+  if (!enabled) return null;
 
-  const overallStyle = COVERAGE_STATE_META[rollup.state];
+  const summary = detail?.in_scope && detail.summary ? detail.summary : (fallbackSummary ?? null);
+  const overallStyle = summary ? COVERAGE_STATE_META[summary.state] : null;
 
   return (
     <section data-asset-domain-breakdown="true" className="flex flex-col gap-3 border-b pb-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="font-medium text-muted-foreground text-xs">{t("app.dcGraphRelationshipsTitle")}</h4>
-        <div className="flex items-center gap-1.5">
-          <span className={cn("rounded-full border px-2 py-0.5 font-semibold text-[11px]", overallStyle.badge)}>
-            {t(overallStyle.labelKey)}
-          </span>
-          <span className="font-mono font-semibold text-foreground text-xs tabular-nums">{rollup.summaryText}</span>
-        </div>
+        {summary && overallStyle && (
+          <div className="flex items-center gap-1.5">
+            <span
+              data-sheet-state-badge="true"
+              className={cn("rounded-full border px-2 py-0.5 font-semibold text-[11px]", overallStyle.badge)}
+            >
+              {formatAssetStateBadgeLabel(summary, t)}
+            </span>
+            <span
+              data-sheet-coverage-summary="true"
+              className="font-mono font-semibold text-foreground text-xs tabular-nums"
+            >
+              {formatAssetCoverageCompactSummary(summary)}
+            </span>
+          </div>
+        )}
       </div>
 
-      {(rollup.approvedNACount > 0 || rollup.pendingNACount > 0) && (
-        <p className="rounded-md border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-          {t("app.dcGraphDenomRule", {
-            approved: rollup.approvedNACount,
-            pending: rollup.pendingNACount,
-          })}
+      {loading && !detail && (
+        <div
+          data-sheet-detail-loading="true"
+          className="flex items-center gap-2 rounded-md border bg-muted/30 px-3 py-2 text-muted-foreground text-xs"
+        >
+          <Loader2 className="size-3.5 animate-spin" />
+          <span>{t("app.dcGraphDetailLoading")}</span>
+        </div>
+      )}
+
+      {error && !detail && (
+        <div
+          role="alert"
+          data-sheet-detail-error="true"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs"
+        >
+          <span>{t("app.dcGraphDetailError")}</span>
+          {onRetry && (
+            <Button type="button" size="sm" variant="outline" onClick={onRetry} className="h-6 px-2 text-xs">
+              {t("app.dcGraphRetry")}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {detail?.enabled && !detail.in_scope && (
+        <p className="rounded-md border bg-muted/40 px-2.5 py-2 text-muted-foreground text-xs">
+          {t("app.dcGraphDetailOutOfScope")}
         </p>
       )}
 
-      <div className="flex flex-col gap-2">
-        {rollup.domains.map((dom) => {
-          const ds = domainStatusStyle(dom.effectiveStatus);
-          const style = COVERAGE_STATE_META[ds.state];
-          const rels = resolveDomainRelationshipsWithRefs(dom, refs);
-          const approval = dom.claim ? claimApprovalKind(dom.claim) : "not_required";
-          const retryAfter =
-            dom.claim?.retry_after || dom.claim?.blocked_until || dom.gap?.retry_after || dom.gap?.blocked_until;
+      {detail?.enabled && detail.in_scope && summary && (
+        <>
+          {(summary.approved_na_count > 0 || summary.pending_na_count > 0) && (
+            <p className="rounded-md border bg-muted/40 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+              {t("app.dcGraphDenomRule", {
+                approved: summary.approved_na_count,
+                pending: summary.pending_na_count,
+              })}
+            </p>
+          )}
 
-          return (
-            <div
-              key={dom.domain}
-              data-asset-domain-row={dom.domain}
-              data-domain-status={dom.effectiveStatus}
-              className={cn("flex flex-col gap-1.5 rounded-lg border bg-muted/30 p-2.5 text-xs", style.rowAccent)}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                <span className="font-semibold text-foreground">{dom.domainLabel}</span>
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className={cn("rounded-full border px-2 py-0.5 font-semibold text-[10px]", style.badge)}>
-                    {t(ds.labelKey)}
-                  </span>
-                  {dom.claim?.outcome && (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      {dom.claim.outcome}
-                    </Badge>
-                  )}
-                  {dom.claim?.inherited && dom.claim.source_task_id && (
-                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                      {t("app.dcInheritedFrom", { id: dom.claim.source_task_id })}
-                    </Badge>
-                  )}
-                  {approval === "approved" && (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      {t("app.dcApprovalApproved")}
-                      {dom.claim?.approved_by ? ` (${dom.claim.approved_by})` : ""}
-                    </Badge>
-                  )}
-                  {approval === "pending" && (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      {t("app.dcApprovalPending")}
-                    </Badge>
-                  )}
-                </div>
-              </div>
+          <div className="flex flex-col gap-2">
+            {detail.domains.map((dom) => {
+              const ds = domainStatusStyle(dom.effective_status);
+              const style = COVERAGE_STATE_META[ds.state];
+              const rels = resolveDomainRelationshipsWithRefs(dom, refs);
+              const approval = dom.claim ? claimApprovalKind(dom.claim) : "not_required";
+              const retryAfter =
+                dom.claim?.retry_after || dom.claim?.blocked_until || dom.retry_after || dom.blocked_until;
+              const extraClaims = dom.all_claims && dom.all_claims.length > 1 ? dom.all_claims.length - 1 : 0;
+              const domainLabel = dom.label || formatCoverageDomainLabel(dom.domain);
 
-              {(dom.claim?.method || dom.claim?.reason || dom.gap?.reason) && (
-                <p className="break-words text-[11px] text-muted-foreground leading-relaxed">
-                  {dom.claim?.method || dom.claim?.reason || dom.gap?.reason}
-                </p>
-              )}
-
-              {retryAfter && (dom.baseStatus === "blocked" || dom.baseStatus === "retry_blocked") && (
-                <div className="font-mono text-[10px] text-muted-foreground">
-                  {t("app.dcBlockedUntil")}: {retryAfter}
-                </div>
-              )}
-
-              {rels.length > 0 ? (
-                <div data-domain-relationships={dom.domain} className="flex flex-col gap-1 pt-0.5">
-                  {rels.map((rel) => (
-                    <div
-                      key={`${rel.role}-${rel.id}`}
-                      className="flex flex-col gap-0.5 rounded-md bg-background/80 px-2 py-1"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={cn(
-                            "rounded border px-1.5 py-0 font-medium text-[10px]",
-                            relationshipBadgeClass(rel),
-                          )}
-                        >
-                          {rel.label}
-                        </span>
-                        {rel.inherited && rel.sourceTaskId && (
-                          <span className="text-[10px] text-muted-foreground">
-                            {t("app.dcInheritedFrom", { id: rel.sourceTaskId })}
-                          </span>
-                        )}
-                      </div>
-                      {rel.summary && <span className="break-words text-[11px] text-foreground">{rel.summary}</span>}
+              return (
+                <div
+                  key={dom.domain}
+                  data-asset-domain-row={dom.domain}
+                  data-domain-status={dom.effective_status}
+                  className={cn("flex flex-col gap-1.5 rounded-lg border bg-muted/30 p-2.5 text-xs", style.rowAccent)}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-semibold text-foreground">{domainLabel}</span>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className={cn("rounded-full border px-2 py-0.5 font-semibold text-[10px]", style.badge)}>
+                        {t(ds.labelKey)}
+                      </span>
+                      {dom.claim?.outcome && (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {dom.claim.outcome}
+                        </Badge>
+                      )}
+                      {dom.claim?.inherited && dom.claim.source_task_id && (
+                        <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                          {t("app.dcInheritedFrom", { id: dom.claim.source_task_id })}
+                        </Badge>
+                      )}
+                      {approval === "approved" && (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {t("app.dcApprovalApproved")}
+                          {dom.claim?.approved_by ? ` (${dom.claim.approved_by})` : ""}
+                        </Badge>
+                      )}
+                      {approval === "pending" && (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {t("app.dcApprovalPending")}
+                        </Badge>
+                      )}
                     </div>
-                  ))}
+                  </div>
+
+                  {(dom.claim?.method || dom.claim?.reason || dom.reason) && (
+                    <p className="break-words text-[11px] text-muted-foreground leading-relaxed">
+                      {dom.claim?.method || dom.claim?.reason || dom.reason}
+                    </p>
+                  )}
+
+                  {retryAfter && (dom.base_status === "blocked" || dom.base_status === "retry_blocked") && (
+                    <div className="font-mono text-[10px] text-muted-foreground">
+                      {t("app.dcBlockedUntil")}: {retryAfter}
+                    </div>
+                  )}
+
+                  {extraClaims > 0 && (
+                    <div className="text-[10px] text-muted-foreground">
+                      {t("app.dcGraphExtraClaims", { count: extraClaims })}
+                    </div>
+                  )}
+
+                  {rels.length > 0 ? (
+                    <div data-domain-relationships={dom.domain} className="flex flex-col gap-1 pt-0.5">
+                      {rels.map((rel) => (
+                        <div
+                          key={`${rel.role}-${rel.id}`}
+                          className="flex flex-col gap-0.5 rounded-md bg-background/80 px-2 py-1"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "rounded border px-1.5 py-0 font-medium text-[10px]",
+                                relationshipBadgeClass(rel),
+                              )}
+                            >
+                              {rel.label}
+                            </span>
+                            {rel.inherited && rel.sourceTaskId && (
+                              <span className="text-[10px] text-muted-foreground">
+                                {t("app.dcInheritedFrom", { id: rel.sourceTaskId })}
+                              </span>
+                            )}
+                          </div>
+                          {rel.summary && (
+                            <span className="break-words text-[11px] text-foreground">{rel.summary}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-muted-foreground">{t("app.dcGraphNoDomainActivity")}</p>
+                  )}
                 </div>
-              ) : (
-                <p className="text-[11px] text-muted-foreground">{t("app.dcGraphNoDomainActivity")}</p>
-              )}
-            </div>
-          );
-        })}
-      </div>
+              );
+            })}
+          </div>
+        </>
+      )}
     </section>
   );
 }

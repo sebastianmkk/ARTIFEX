@@ -30,22 +30,28 @@ import {
   AssetCoverageGraph,
   AssetDomainBreakdown,
   COVERAGE_STATE_META,
+  formatAssetStateBadgeLabel,
 } from "@/components/asset-coverage-graph";
 import { DomainCoveragePanel } from "./domain-coverage-panel";
 import { api } from "@/lib/api";
 import {
-  type AssetCoverageRollup,
+  type AssetCoverageDetail,
+  type AssetCoverageState,
+  type AssetCoverageStateTotals,
+  type AssetCoverageSummary,
+  type DomainCoverageLoadStatus,
   type RefCoverageLink,
-  buildAssetCoverageRollups,
   buildAssetRefRelationshipMap,
-  fetchAllDomainCoverageInputs,
+  DEFAULT_GROUP_PAGE_SIZE,
+  emptyLoadedByState,
+  formatAssetCoverageCompactSummary,
+  groupAssetsByState,
+  mergeLoadedStateAssets,
 } from "@/lib/asset-coverage-graph";
-import { MAX_UI_COVERAGE_PAGE_SIZE, isEffectiveDomainCoverage } from "@/lib/domain-coverage";
+import { isEffectiveDomainCoverage } from "@/lib/domain-coverage";
 import type {
   CoverageAssetRef,
   CoverageAssetRefs,
-  CoverageClaimRecord,
-  CoverageGap,
   CoverageGraphEdge,
   CoverageGraphNode,
 } from "@/lib/types";
@@ -307,6 +313,32 @@ function RefList({
   const { t: swt } = useI18n();
 
   if (items.length === 0) return null;
+  if (!showCoverageLinks) {
+    return (
+      <div>
+        <h4 className="text-muted-foreground mb-1 text-xs font-medium">
+          {title}（{items.length}）
+        </h4>
+        <div className="flex flex-col gap-1">
+          {items.map((r) => (
+            <div
+              key={`${r.kind}-${r.id}`}
+              className="flex flex-wrap items-start gap-2 rounded-md bg-muted/50 px-2 py-1.5 text-xs"
+            >
+              <span className="shrink-0 font-mono text-muted-foreground">#{r.id}</span>
+              {r.state && <span className="shrink-0 text-muted-foreground">{r.state}</span>}
+              <span className="min-w-32 flex-1 break-words text-foreground">{r.summary || "—"}</span>
+              {r.inherited && r.source_task_id && (
+                <Badge variant="outline" className="shrink-0">
+                  {swt("interface.m0570")}{r.source_task_id} {swt("interface.m0357")}
+                </Badge>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
   return (
     <div>
       <h4 className="text-muted-foreground mb-1 text-xs font-medium">
@@ -314,7 +346,7 @@ function RefList({
       </h4>
       <div className="flex flex-col gap-1">
         {items.map((r) => {
-          const links = showCoverageLinks ? (linksById?.[r.id] ?? []) : [];
+          const links = linksById?.[r.id] ?? [];
           return (
             <div
               key={`${r.kind}-${r.id}`}
@@ -330,25 +362,23 @@ function RefList({
                   </Badge>
                 )}
               </div>
-              {showCoverageLinks && (
-                <div className="flex flex-wrap items-center gap-1">
-                  {links.length > 0 ? (
-                    links.map((lk) => (
-                      <Badge
-                        key={`${lk.relation}-${lk.domain}-${lk.claimId ?? 0}`}
-                        variant="secondary"
-                        className="px-1.5 py-0 text-[10px]"
-                      >
-                        {lk.label}
-                      </Badge>
-                    ))
-                  ) : (
-                    <span className="text-muted-foreground text-[10px]">
-                      {swt("app.dcGraphRefAnchored")}
-                    </span>
-                  )}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-1">
+                {links.length > 0 ? (
+                  links.map((lk) => (
+                    <Badge
+                      key={`${lk.relation}-${lk.domain}-${lk.claimId ?? 0}`}
+                      variant="secondary"
+                      className="px-1.5 py-0 text-[10px]"
+                    >
+                      {lk.label}
+                    </Badge>
+                  ))
+                ) : (
+                  <span className="text-muted-foreground text-[10px]">
+                    {swt("app.dcGraphRefAnchored")}
+                  </span>
+                )}
+              </div>
             </div>
           );
         })}
@@ -361,15 +391,13 @@ function AssetSheet({
   node,
   taskId,
   domainCoverageEnabled = false,
-  graphRollup = null,
-  assetGaps = [],
+  cardSummary = null,
   onOpenChange,
 }: {
   node: CoverageGraphNode | null;
   taskId: string;
   domainCoverageEnabled?: boolean;
-  graphRollup?: AssetCoverageRollup | null;
-  assetGaps?: CoverageGap[];
+  cardSummary?: AssetCoverageSummary | null;
   onOpenChange: (open: boolean) => void;
 }) {
   "use no memo";
@@ -379,60 +407,67 @@ function AssetSheet({
   const Icon = meta?.icon;
   const raw = node ? JSON.stringify(node, null, 2) : "";
   const [refs, setRefs] = React.useState<CoverageAssetRefs | null>(null);
-  const [freshClaims, setFreshClaims] = React.useState<CoverageClaimRecord[] | null>(null);
+  const [detail, setDetail] = React.useState<AssetCoverageDetail | null>(null);
+  const [detailLoading, setDetailLoading] = React.useState(false);
+  const [detailError, setDetailError] = React.useState<string | null>(null);
+  const [detailRetryTick, setDetailRetryTick] = React.useState(0);
+
+  const assetId = node?.asset_id ?? 0;
+  const showDomainDetail = Boolean(domainCoverageEnabled && node?.in_scope && assetId > 0);
 
   React.useEffect(() => {
     setRefs(null);
-    setFreshClaims(null);
-    if (!node?.asset_id) return;
+    if (!assetId) return;
     let cancelled = false;
     api
-      .taskAssetRefs(taskId, node.asset_id)
+      .taskAssetRefs(taskId, assetId)
       .then((r) => {
         if (!cancelled) setRefs(r);
       })
       .catch(() => {
         /* No references or an error; hide this section. */
       });
-    if (domainCoverageEnabled && node.in_scope) {
-      api
-        .taskCoverageClaims(taskId, {
-          assetId: node.asset_id,
-          pageSize: MAX_UI_COVERAGE_PAGE_SIZE,
-        })
-        .then((page) => {
-          if (!cancelled && page.enabled) setFreshClaims(page.claims ?? []);
-        })
-        .catch(() => {
-          /* Fall back to graph-loaded claims. */
-        });
-    }
     return () => {
       cancelled = true;
     };
-  }, [node, taskId, domainCoverageEnabled]);
+  }, [assetId, taskId]);
 
-  const showDomainDetail = Boolean(domainCoverageEnabled && node?.in_scope && node?.asset_id);
-  const effectiveRollup = React.useMemo(() => {
-    if (!showDomainDetail || !node?.asset_id) return null;
-    if (freshClaims) {
-      return (
-        buildAssetCoverageRollups({
-          nodes: [node],
-          claims: freshClaims,
-          gaps: assetGaps,
-          enabled: true,
-        }).get(node.asset_id) ?? graphRollup
-      );
+  React.useEffect(() => {
+    setDetail(null);
+    setDetailError(null);
+    if (!showDomainDetail || !assetId) {
+      setDetailLoading(false);
+      return;
     }
-    return graphRollup;
-  }, [showDomainDetail, node, freshClaims, assetGaps, graphRollup]);
+    let cancelled = false;
+    setDetailLoading(true);
+    api
+      .taskCoverageAssetDetail(taskId, assetId)
+      .then((d) => {
+        if (!cancelled) setDetail(d);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDetailError(err instanceof Error && err.message ? err.message : "failed");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDetailLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [assetId, taskId, showDomainDetail, detailRetryTick]);
 
+  const domainActiveForSheet = showDomainDetail && detail?.enabled !== false;
+  const effectiveSummary =
+    domainActiveForSheet ? (detail?.in_scope && detail.summary ? detail.summary : cardSummary) : null;
   const refLinks = React.useMemo(
-    () => (showDomainDetail ? buildAssetRefRelationshipMap(effectiveRollup, refs) : null),
-    [showDomainDetail, effectiveRollup, refs],
+    () => (domainActiveForSheet ? buildAssetRefRelationshipMap(detail, refs) : null),
+    [domainActiveForSheet, detail, refs],
   );
-  const stateStyle = effectiveRollup ? COVERAGE_STATE_META[effectiveRollup.state] : null;
+  const stateStyle = effectiveSummary ? COVERAGE_STATE_META[effectiveSummary.state] : null;
+  const hasRefs = Boolean(refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0));
 
   return (
     <Sheet open={node !== null} onOpenChange={onOpenChange}>
@@ -440,7 +475,7 @@ function AssetSheet({
         side="right"
         className={cn(
           "flex w-full flex-col gap-0 p-0",
-          showDomainDetail ? "data-[side=right]:sm:max-w-lg" : "data-[side=right]:sm:max-w-md",
+          domainActiveForSheet ? "data-[side=right]:sm:max-w-lg" : "data-[side=right]:sm:max-w-md",
         )}
       >
         {node && meta && Icon && (
@@ -453,14 +488,16 @@ function AssetSheet({
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <SheetTitle className="leading-tight">{meta.label}</SheetTitle>
-                    {effectiveRollup && stateStyle && (
+                    {effectiveSummary && stateStyle && (
                       <span
+                        data-sheet-header-badge="true"
                         className={cn(
                           "rounded-full border px-2 py-0.5 text-[10px] font-semibold",
                           stateStyle.badge,
                         )}
                       >
-                        {swt(stateStyle.labelKey)} · {effectiveRollup.summaryText}
+                        {formatAssetStateBadgeLabel(effectiveSummary, swt)} ·{" "}
+                        {formatAssetCoverageCompactSummary(effectiveSummary)}
                       </span>
                     )}
                   </div>
@@ -472,12 +509,18 @@ function AssetSheet({
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex w-full min-w-0 flex-col gap-4 p-4">
-                <AssetDomainBreakdown
-                  enabled={showDomainDetail}
-                  rollup={effectiveRollup}
-                  refs={refs}
-                />
-                {refs && (refs.intents.length > 0 || refs.facts.length > 0 || refs.findings.length > 0) && (
+                {domainActiveForSheet && (
+                  <AssetDomainBreakdown
+                    enabled={domainActiveForSheet}
+                    detail={detail}
+                    fallbackSummary={cardSummary}
+                    loading={detailLoading}
+                    error={detailError}
+                    onRetry={() => setDetailRetryTick((n) => n + 1)}
+                    refs={refs}
+                  />
+                )}
+                {domainActiveForSheet && hasRefs && refs && (
                   <section
                     data-asset-linked-refs="true"
                     className="flex flex-col gap-3 border-b pb-4"
@@ -486,19 +529,19 @@ function AssetSheet({
                       title={swt("interface.m0577")}
                       items={refs.intents}
                       linksById={refLinks?.intentLinks}
-                      showCoverageLinks={showDomainDetail}
+                      showCoverageLinks
                     />
                     <RefList
                       title={swt("interface.m0578")}
                       items={refs.facts}
                       linksById={refLinks?.factLinks}
-                      showCoverageLinks={showDomainDetail}
+                      showCoverageLinks
                     />
                     <RefList
                       title={swt("interface.m0579")}
                       items={refs.findings}
                       linksById={refLinks?.findingLinks}
-                      showCoverageLinks={showDomainDetail}
+                      showCoverageLinks
                     />
                   </section>
                 )}
@@ -530,6 +573,13 @@ function AssetSheet({
                     {node.asset_id ? <span className="font-mono text-xs">{node.asset_id}</span> : undefined}
                   </DetailRow>
                 </section>
+                {!domainActiveForSheet && hasRefs && refs && (
+                  <section className="flex flex-col gap-3 border-t pt-3">
+                    <RefList title={swt("interface.m0577")} items={refs.intents} />
+                    <RefList title={swt("interface.m0578")} items={refs.facts} />
+                    <RefList title={swt("interface.m0579")} items={refs.findings} />
+                  </section>
+                )}
                 <section className="border-t pt-3">
                   <h4 className="text-muted-foreground mb-1.5 text-xs font-medium">{swt("interface.m0580")}</h4>
                   <pre className="bg-muted/50 text-foreground max-w-full overflow-hidden rounded-md border p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
@@ -610,6 +660,43 @@ function FoldSheet({
 }
 
 // ---------------------------------------------------------------------------
+type DomainCoverageGraphState = {
+  status: DomainCoverageLoadStatus;
+  totalAssets: number;
+  stateTotals: AssetCoverageStateTotals[];
+  loadedByState: Record<AssetCoverageState, AssetCoverageSummary[]>;
+  statePages: Record<AssetCoverageState, number>;
+  stateHasMore: Partial<Record<AssetCoverageState, boolean>>;
+  loadingStates: Partial<Record<AssetCoverageState, boolean>>;
+  stateErrors: Partial<Record<AssetCoverageState, string>>;
+  error: string | null;
+};
+
+function initialStatePages(): Record<AssetCoverageState, number> {
+  return {
+    in_flight: 1,
+    blocked: 1,
+    partial: 1,
+    covered: 1,
+    untested: 1,
+    not_applicable: 1,
+  };
+}
+
+function initialCoverageState(effectiveDomain: boolean): DomainCoverageGraphState {
+  return {
+    status: effectiveDomain ? "loading" : "disabled",
+    totalAssets: 0,
+    stateTotals: [],
+    loadedByState: emptyLoadedByState(),
+    statePages: initialStatePages(),
+    stateHasMore: {},
+    loadingStates: {},
+    stateErrors: {},
+    error: null,
+  };
+}
+
 function GraphInner({
   taskId,
   coverageEnabled = true,
@@ -627,23 +714,19 @@ function GraphInner({
     nodes: CoverageGraphNode[];
     edges: CoverageGraphEdge[];
   } | null>(null);
-  const [domainData, setDomainData] = React.useState<{
-    enabled: boolean;
-    claims: CoverageClaimRecord[];
-    gaps: CoverageGap[];
-    truncated: boolean;
-  }>({
-    enabled: effectiveDomain,
-    claims: [],
-    gaps: [],
-    truncated: false,
-  });
+  const [graphLoading, setGraphLoading] = React.useState(true);
+  const [graphError, setGraphError] = React.useState<string | null>(null);
+  const [coverageState, setCoverageState] = React.useState<DomainCoverageGraphState>(() =>
+    initialCoverageState(effectiveDomain),
+  );
   const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
   const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
   const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
-  const [loading, setLoading] = React.useState(true);
 
-  const reqSeqRef = React.useRef(0);
+  const graphSeqRef = React.useRef(0);
+  const covSeqRef = React.useRef(0);
+  const statePagesRef = React.useRef<Record<AssetCoverageState, number>>(initialStatePages());
+  const loadingStatesRef = React.useRef<Partial<Record<AssetCoverageState, boolean>>>({});
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
   const renderMapRef = React.useRef<Map<string, RenderNode>>(new Map());
@@ -652,71 +735,152 @@ function GraphInner({
     edges: [],
   });
 
-  const showDomainGraph = effectiveDomain && domainData.enabled;
+  const showDomainSurface = effectiveDomain && coverageState.status !== "disabled";
 
-  const fetchGraph = React.useCallback(() => {
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    const graphPromise = api.taskCoverageGraph(taskId);
-    const domainPromise = effectiveDomain
-      ? fetchAllDomainCoverageInputs(taskId, api, {
-          coverageEnabled,
-          domainCoverageEnabled,
-        })
-      : Promise.resolve({
-          enabled: false,
-          claims: [] as CoverageClaimRecord[],
-          gaps: [] as CoverageGap[],
-          claimsTruncated: false,
-          gapsTruncated: false,
-        });
-
-    Promise.all([graphPromise, domainPromise])
-      .then(([g, dom]) => {
-        if (seq !== reqSeqRef.current) return;
+  const fetchGraphTopology = React.useCallback(() => {
+    const seq = ++graphSeqRef.current;
+    setGraphLoading(true);
+    setGraphError(null);
+    api
+      .taskCoverageGraph(taskId)
+      .then((g) => {
+        if (seq !== graphSeqRef.current) return;
         const nodes = coverageEnabled ? (g.nodes ?? []) : (g.nodes ?? []).map((n) => ({ ...n, tested: false }));
         setData({ nodes, edges: g.edges ?? [] });
-        setDomainData({
-          enabled: dom.enabled,
-          claims: dom.claims,
-          gaps: dom.gaps,
-          truncated: dom.claimsTruncated || dom.gapsTruncated,
-        });
+        setGraphError(null);
       })
-      .catch(() => {
-        /* Retain the previous data. */
+      .catch((err) => {
+        if (seq !== graphSeqRef.current) return;
+        setGraphError(err instanceof Error && err.message ? err.message : "failed");
       })
       .finally(() => {
-        if (seq === reqSeqRef.current) setLoading(false);
+        if (seq === graphSeqRef.current) setGraphLoading(false);
       });
-  }, [taskId, coverageEnabled, domainCoverageEnabled, effectiveDomain]);
+  }, [taskId, coverageEnabled]);
+
+  const fetchCoverageAssets = React.useCallback(() => {
+    const seq = ++covSeqRef.current;
+    loadingStatesRef.current = {};
+    if (!effectiveDomain) {
+      statePagesRef.current = initialStatePages();
+      setCoverageState(initialCoverageState(false));
+      return;
+    }
+    setCoverageState((prev) => ({
+      ...prev,
+      status: prev.status === "ready" ? "ready" : "loading",
+      loadingStates: {},
+      stateErrors: {},
+      error: null,
+    }));
+    api
+      .taskCoverageAssets(taskId, { perStateLimit: DEFAULT_GROUP_PAGE_SIZE })
+      .then((resp) => {
+        if (seq !== covSeqRef.current) return;
+        if (!resp.enabled) {
+          statePagesRef.current = initialStatePages();
+          setCoverageState(initialCoverageState(false));
+          return;
+        }
+        const pages = initialStatePages();
+        statePagesRef.current = pages;
+        setCoverageState({
+          status: "ready",
+          totalAssets: resp.total_assets,
+          stateTotals: resp.state_totals ?? [],
+          loadedByState: groupAssetsByState(resp.assets ?? []),
+          statePages: pages,
+          stateHasMore: resp.state_has_more ?? {},
+          loadingStates: {},
+          stateErrors: {},
+          error: null,
+        });
+      })
+      .catch((err) => {
+        if (seq !== covSeqRef.current) return;
+        const message = err instanceof Error && err.message ? err.message : "failed";
+        setCoverageState((prev) => ({
+          ...prev,
+          status: prev.status === "ready" ? "ready" : "error",
+          error: message,
+        }));
+      });
+  }, [taskId, effectiveDomain]);
+
+  const loadMoreForState = React.useCallback(
+    (state: AssetCoverageState) => {
+      if (!effectiveDomain || loadingStatesRef.current[state]) return;
+      const baseSeq = covSeqRef.current;
+      const nextPage = (statePagesRef.current[state] ?? 1) + 1;
+      loadingStatesRef.current = { ...loadingStatesRef.current, [state]: true };
+      setCoverageState((prev) => ({
+        ...prev,
+        loadingStates: { ...prev.loadingStates, [state]: true },
+        stateErrors: { ...prev.stateErrors, [state]: undefined },
+      }));
+      api
+        .taskCoverageAssets(taskId, { state, page: nextPage, pageSize: DEFAULT_GROUP_PAGE_SIZE })
+        .then((resp) => {
+          if (baseSeq !== covSeqRef.current) return;
+          if (!resp.enabled) {
+            setCoverageState(initialCoverageState(false));
+            return;
+          }
+          statePagesRef.current = { ...statePagesRef.current, [state]: nextPage };
+          setCoverageState((prev) => ({
+            ...prev,
+            totalAssets: resp.total_assets,
+            stateTotals: resp.state_totals ?? prev.stateTotals,
+            loadedByState: {
+              ...prev.loadedByState,
+              [state]: mergeLoadedStateAssets(prev.loadedByState[state] ?? [], resp.assets ?? []),
+            },
+            statePages: { ...prev.statePages, [state]: nextPage },
+            stateHasMore: { ...prev.stateHasMore, [state]: resp.has_more },
+            loadingStates: { ...prev.loadingStates, [state]: false },
+            stateErrors: { ...prev.stateErrors, [state]: undefined },
+          }));
+        })
+        .catch((err) => {
+          if (baseSeq !== covSeqRef.current) return;
+          const message = err instanceof Error && err.message ? err.message : "failed";
+          setCoverageState((prev) => ({
+            ...prev,
+            loadingStates: { ...prev.loadingStates, [state]: false },
+            stateErrors: { ...prev.stateErrors, [state]: message },
+          }));
+        })
+        .finally(() => {
+          if (baseSeq === covSeqRef.current) {
+            loadingStatesRef.current = { ...loadingStatesRef.current, [state]: false };
+          }
+        });
+    },
+    [taskId, effectiveDomain],
+  );
+
+  const fetchAll = React.useCallback(() => {
+    fetchGraphTopology();
+    if (effectiveDomain) fetchCoverageAssets();
+  }, [fetchGraphTopology, fetchCoverageAssets, effectiveDomain]);
 
   React.useEffect(() => {
-    setDomainData((prev) =>
-      effectiveDomain
-        ? { ...prev, enabled: true }
-        : { enabled: false, claims: [], gaps: [], truncated: false },
-    );
-    fetchGraph();
-  }, [fetchGraph, effectiveDomain]);
+    setData(null);
+    setSelectedAsset(null);
+    setSelectedFoldId(null);
+    statePagesRef.current = initialStatePages();
+    loadingStatesRef.current = {};
+    setCoverageState(initialCoverageState(effectiveDomain));
+    fetchGraphTopology();
+    if (effectiveDomain) fetchCoverageAssets();
+  }, [taskId, effectiveDomain, fetchGraphTopology, fetchCoverageAssets]);
 
   const { renderNodes, renderEdges } = React.useMemo(
     () =>
-      data
+      !showDomainSurface && data
         ? computeVisible(data.nodes, data.edges, expanded)
         : { renderNodes: [] as RenderNode[], renderEdges: [] as CoverageGraphEdge[] },
-    [swLocale, data, expanded],
-  );
-
-  const rollups = React.useMemo(
-    () =>
-      buildAssetCoverageRollups({
-        nodes: data?.nodes ?? [],
-        claims: domainData.claims,
-        gaps: domainData.gaps,
-        enabled: showDomainGraph,
-      }),
-    [data, domainData, showDomainGraph],
+    [swLocale, showDomainSurface, data, expanded],
   );
 
   const sig = React.useMemo(
@@ -744,7 +908,7 @@ function GraphInner({
 
   // Only mount G6 in classic (domain coverage off) mode.
   React.useEffect(() => {
-    if (showDomainGraph) return;
+    if (showDomainSurface) return;
     let destroyed = false;
     let graph: G6Graph | null = null;
     void (async () => {
@@ -817,12 +981,12 @@ function GraphInner({
       graph?.destroy();
       graphRef.current = null;
     };
-  }, [applyData, showDomainGraph]);
+  }, [applyData, showDomainSurface]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: sig intentionally triggers relayout
   React.useEffect(() => {
-    if (!showDomainGraph) applyData();
-  }, [sig, applyData, showDomainGraph]);
+    if (!showDomainSurface) applyData();
+  }, [sig, applyData, showDomainSurface]);
 
   const showMore = React.useCallback((groupId: string) => {
     setExpanded((prev) => {
@@ -844,30 +1008,40 @@ function GraphInner({
   const tested = data?.nodes.filter((n) => n.in_scope && n.tested).length ?? 0;
   const inScope = data?.nodes.filter((n) => n.in_scope).length ?? 0;
 
-  const selectedRollup =
-    showDomainGraph && selectedAsset?.asset_id ? (rollups.get(selectedAsset.asset_id) ?? null) : null;
-  const selectedAssetGaps = React.useMemo(
-    () =>
-      showDomainGraph && selectedAsset?.asset_id
-        ? domainData.gaps.filter((g) => g.asset_id === selectedAsset.asset_id)
-        : [],
-    [showDomainGraph, selectedAsset, domainData.gaps],
-  );
+  const selectedCardSummary = React.useMemo(() => {
+    if (!showDomainSurface || !selectedAsset?.asset_id) return null;
+    for (const list of Object.values(coverageState.loadedByState)) {
+      const found = list.find((item) => item.asset_id === selectedAsset.asset_id);
+      if (found) return found;
+    }
+    return null;
+  }, [showDomainSurface, selectedAsset, coverageState.loadedByState]);
+
+  const graphStatus: "loading" | "ready" | "error" =
+    coverageState.status === "ready" ? "ready" : coverageState.status === "error" ? "error" : "loading";
 
   return (
     <div className="relative h-full w-full">
-      {showDomainGraph ? (
+      {showDomainSurface ? (
         <AssetCoverageGraph
-          renderNodes={renderNodes}
-          renderEdges={renderEdges}
-          rollups={rollups}
+          taskId={taskId}
+          graphNodes={data?.nodes ?? []}
+          graphEdges={data?.edges ?? []}
+          coverageStatus={graphStatus}
+          stateTotals={coverageState.stateTotals}
+          loadedByState={coverageState.loadedByState}
+          stateHasMore={coverageState.stateHasMore}
+          loadingStates={coverageState.loadingStates}
+          stateErrors={coverageState.stateErrors}
+          totalAssets={coverageState.totalAssets}
           inScopeCount={inScope}
-          totalCount={total}
-          loading={loading}
-          truncated={domainData.truncated}
-          onRefresh={fetchGraph}
+          loading={graphLoading}
+          coverageError={coverageState.error}
+          graphError={graphError}
+          onRefresh={fetchAll}
+          onRetryCoverage={fetchCoverageAssets}
           onSelectAsset={setSelectedAsset}
-          onSelectFold={setSelectedFoldId}
+          onLoadMoreState={loadMoreForState}
         />
       ) : (
         <>
@@ -887,10 +1061,10 @@ function GraphInner({
                   )}
                 </span>
               ) : (
-                <span className="text-muted-foreground">{loading ? swt("interface.m0260") : swt("interface.m0586")}</span>
+                <span className="text-muted-foreground">{graphLoading ? swt("interface.m0260") : swt("interface.m0586")}</span>
               )}
-              <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title={swt("interface.m0225")}>
-                <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+              <Button variant="ghost" size="icon" className="size-6" onClick={fetchAll} title={swt("interface.m0225")}>
+                <RefreshCw className={cn("size-3.5", graphLoading && "animate-spin")} />
               </Button>
             </div>
             <div className="flex flex-wrap gap-x-3 gap-y-1.5">
@@ -928,9 +1102,8 @@ function GraphInner({
       <AssetSheet
         node={selectedAsset}
         taskId={taskId}
-        domainCoverageEnabled={showDomainGraph}
-        graphRollup={selectedRollup}
-        assetGaps={selectedAssetGaps}
+        domainCoverageEnabled={showDomainSurface}
+        cardSummary={selectedCardSummary}
         onOpenChange={(o) => !o && setSelectedAsset(null)}
       />
       <FoldSheet

@@ -1,33 +1,29 @@
-import {
-  COVERAGE_DOMAIN_LABELS,
-  claimApprovalKind,
-  formatCoverageDomainLabel,
-  isEffectiveDomainCoverage,
-  MAX_UI_COVERAGE_PAGE_SIZE,
-} from "./domain-coverage.ts";
+import { claimApprovalKind, formatCoverageDomainLabel } from "./domain-coverage.ts";
 import type {
+  AssetCoverageDetail,
+  AssetCoverageDomainDetail,
+  AssetCoverageState,
+  AssetCoverageStateTotals,
+  AssetCoverageSummary,
+  AssetDomainEffectiveStatus,
   CoverageAssetRefs,
-  CoverageClaimPage,
   CoverageClaimRecord,
-  CoverageGap,
-  CoverageGapPage,
   CoverageGraphEdge,
   CoverageGraphNode,
 } from "./types.ts";
 
-export type AssetCoverageState = "in_flight" | "blocked" | "partial" | "covered" | "untested" | "not_applicable";
+export type {
+  AssetCoverageDetail,
+  AssetCoverageDomainDetail,
+  AssetCoverageState,
+  AssetCoverageStateTotals,
+  AssetCoverageSummary,
+  AssetDomainEffectiveStatus,
+};
 
-export type AssetDomainBaseStatus = "covered" | "not_applicable" | "partial" | "blocked" | "retry_blocked" | "untested";
+export type DomainCoverageLoadStatus = "disabled" | "loading" | "ready" | "error";
 
-export type AssetDomainEffectiveStatus =
-  | "covered"
-  | "in_flight"
-  | "retry_blocked"
-  | "blocked"
-  | "partial"
-  | "pending_na"
-  | "not_applicable"
-  | "untested";
+export type BlockedRetryStatus = "none" | "partial" | "all";
 
 export const ASSET_COVERAGE_STATE_ORDER: readonly AssetCoverageState[] = [
   "in_flight",
@@ -38,18 +34,8 @@ export const ASSET_COVERAGE_STATE_ORDER: readonly AssetCoverageState[] = [
   "not_applicable",
 ];
 
-const DOMAIN_CANONICAL_ORDER = new Map<string, number>(Object.keys(COVERAGE_DOMAIN_LABELS).map((k, idx) => [k, idx]));
-
-const DOMAIN_ATTENTION_ORDER: Readonly<Record<AssetDomainEffectiveStatus, number>> = {
-  in_flight: 0,
-  retry_blocked: 1,
-  blocked: 2,
-  partial: 3,
-  pending_na: 4,
-  covered: 5,
-  not_applicable: 6,
-  untested: 7,
-};
+export const DEFAULT_GROUP_PAGE_SIZE = 24;
+export const MAX_CARD_DOMAIN_BADGES = 4;
 
 export interface AssetCoverageRelationship {
   kind: "claim" | "intent" | "evidence";
@@ -61,42 +47,6 @@ export interface AssetCoverageRelationship {
   outcome?: string;
   inherited?: boolean;
   sourceTaskId?: number;
-}
-
-export interface AssetDomainDetail {
-  domain: string;
-  domainLabel: string;
-  baseStatus: AssetDomainBaseStatus;
-  effectiveStatus: AssetDomainEffectiveStatus;
-  inFlight: boolean;
-  pendingNA: boolean;
-  retryable: boolean;
-  claim: CoverageClaimRecord | null;
-  allClaims: CoverageClaimRecord[];
-  gap: CoverageGap | null;
-  relationships: AssetCoverageRelationship[];
-}
-
-export interface AssetCoverageRollup {
-  assetId: number;
-  state: AssetCoverageState;
-  hasRetryableBlocked: boolean;
-  totalApplicable: number;
-  denominator: number;
-  coveredCount: number;
-  partialCount: number;
-  blockedCount: number;
-  retryBlockedCount: number;
-  untestedCount: number;
-  approvedNACount: number;
-  pendingNACount: number;
-  inFlightCount: number;
-  summaryText: string;
-  domains: AssetDomainDetail[];
-  claimCount: number;
-  intentIds: number[];
-  evidenceIds: number[];
-  findingCount: number;
 }
 
 export interface RefCoverageLink {
@@ -112,6 +62,8 @@ export interface AssetRefRelationshipMap {
   factLinks: Record<number, RefCoverageLink[]>;
   findingLinks: Record<number, RefCoverageLink[]>;
 }
+
+const WIDE_CHAR_RE = /[\u1100-\u115F\u2E80-\u9FFF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE6F\uFF00-\uFFEF]/;
 
 function firstNonEmpty(...values: Array<string | null | undefined>): string {
   for (const v of values) {
@@ -130,6 +82,12 @@ export function isRetryBlocked(
   if (!raw) return false;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+export function getBlockedRetryStatus(blockedCount: number, retryBlockedCount: number): BlockedRetryStatus {
+  if (blockedCount <= 0 || retryBlockedCount <= 0) return "none";
+  if (retryBlockedCount >= blockedCount) return "all";
+  return "partial";
 }
 
 export function deriveAssetCoverageState(counts: {
@@ -155,32 +113,66 @@ export function deriveAssetCoverageState(counts: {
   return "untested";
 }
 
-export function formatAssetCoverageCompactSummary(rollup: {
-  totalApplicable: number;
+export function formatAssetCoverageCompactSummary(summary: {
+  total_applicable: number;
   denominator: number;
-  coveredCount: number;
-  approvedNACount: number;
+  covered_count: number;
+  approved_na_count: number;
 }): string {
-  if (rollup.totalApplicable <= 0) return "—";
-  if (rollup.approvedNACount > 0) {
-    return `${rollup.coveredCount}/${rollup.denominator} · ${rollup.approvedNACount} N/A`;
+  if (summary.total_applicable <= 0) return "—";
+  if (summary.approved_na_count > 0) {
+    return `${summary.covered_count}/${summary.denominator} · ${summary.approved_na_count} N/A`;
   }
-  return `${rollup.coveredCount}/${rollup.denominator}`;
+  return `${summary.covered_count}/${summary.denominator}`;
 }
 
-function claimSortRank(a: CoverageClaimRecord, b: CoverageClaimRecord): number {
-  if (a.inherited !== b.inherited) return a.inherited ? 1 : -1;
-  const ta = Date.parse(a.updated_at || "") || 0;
-  const tb = Date.parse(b.updated_at || "") || 0;
-  if (ta !== tb) return tb - ta;
-  return b.id - a.id;
+export function emptyLoadedByState(): Record<AssetCoverageState, AssetCoverageSummary[]> {
+  return {
+    in_flight: [],
+    blocked: [],
+    partial: [],
+    covered: [],
+    untested: [],
+    not_applicable: [],
+  };
 }
 
-function buildDomainRelationships(
-  claim: CoverageClaimRecord | null,
-  gap: CoverageGap | null,
-): AssetCoverageRelationship[] {
+export function groupAssetsByState(
+  assets: ReadonlyArray<AssetCoverageSummary>,
+): Record<AssetCoverageState, AssetCoverageSummary[]> {
+  const grouped = emptyLoadedByState();
+  for (const a of assets) {
+    if (a.state in grouped) grouped[a.state].push(a);
+  }
+  return grouped;
+}
+
+export function mergeLoadedStateAssets(
+  existing: ReadonlyArray<AssetCoverageSummary>,
+  incoming: ReadonlyArray<AssetCoverageSummary>,
+): AssetCoverageSummary[] {
+  const byId = new Map<number, AssetCoverageSummary>();
+  const order: number[] = [];
+  for (const item of existing) {
+    if (!byId.has(item.asset_id)) order.push(item.asset_id);
+    byId.set(item.asset_id, item);
+  }
+  for (const item of incoming) {
+    if (!byId.has(item.asset_id)) order.push(item.asset_id);
+    byId.set(item.asset_id, item);
+  }
+  const out: AssetCoverageSummary[] = [];
+  for (const id of order) {
+    const item = byId.get(id);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+export function buildDomainRelationships(domain: AssetCoverageDomainDetail): AssetCoverageRelationship[] {
   const rels: AssetCoverageRelationship[] = [];
+  const claim: CoverageClaimRecord | undefined = domain.claim;
+
   if (claim) {
     const parts = [claim.status];
     if (claim.outcome) parts.push(claim.outcome);
@@ -198,31 +190,22 @@ function buildDomainRelationships(
       inherited: claim.inherited,
       sourceTaskId: claim.source_task_id,
     });
-  } else if (gap?.pending_na_claim_id && gap.pending_na_claim_id > 0) {
-    rels.push({
-      kind: "claim",
-      role: "claim",
-      id: gap.pending_na_claim_id,
-      label: `Claim #${gap.pending_na_claim_id} (not_applicable · pending approval)`,
-      summary: gap.reason || "",
-      state: "not_applicable",
-    });
   }
 
-  if (gap && (gap.in_flight || gap.reserved) && gap.reserved_intent_id && gap.reserved_intent_id > 0) {
-    const st = gap.reserved_intent_state ? ` (${gap.reserved_intent_state})` : "";
+  if (domain.in_flight && domain.reserved_intent_id && domain.reserved_intent_id > 0) {
+    const st = domain.reserved_intent_state ? ` (${domain.reserved_intent_state})` : "";
     rels.push({
       kind: "intent",
       role: "reserved_intent",
-      id: gap.reserved_intent_id,
-      label: `Reserved by Intent #${gap.reserved_intent_id}${st}`,
-      summary: gap.reserved_intent_summary || "",
-      state: gap.reserved_intent_state,
+      id: domain.reserved_intent_id,
+      label: `Reserved by Intent #${domain.reserved_intent_id}${st}`,
+      summary: domain.reserved_intent_summary ?? "",
+      state: domain.reserved_intent_state,
     });
   }
 
   if (claim?.intent_id && claim.intent_id > 0) {
-    const sameAsReserved = gap && (gap.in_flight || gap.reserved) && gap.reserved_intent_id === claim.intent_id;
+    const sameAsReserved = domain.in_flight && domain.reserved_intent_id === claim.intent_id;
     if (!sameAsReserved) {
       rels.push({
         kind: "intent",
@@ -236,7 +219,7 @@ function buildDomainRelationships(
     }
   }
 
-  const evId = claim?.evidence_node_id ?? gap?.pending_na_evidence_node_id;
+  const evId = claim?.evidence_node_id;
   if (evId && evId > 0) {
     const kind = (claim?.evidence_kind ?? "").toLowerCase();
     let role: AssetCoverageRelationship["role"] = "evidence_node";
@@ -262,295 +245,29 @@ function buildDomainRelationships(
   return rels;
 }
 
-export function buildAssetCoverageRollups(input: {
-  nodes: ReadonlyArray<CoverageGraphNode>;
-  claims: ReadonlyArray<CoverageClaimRecord>;
-  gaps: ReadonlyArray<CoverageGap>;
-  enabled: boolean;
-  nowMs?: number;
-}): Map<number, AssetCoverageRollup> {
-  const out = new Map<number, AssetCoverageRollup>();
-  if (!input.enabled) return out;
-  const nowMs = input.nowMs ?? Date.now();
-
-  const claimsByAsset = new Map<number, Map<string, CoverageClaimRecord[]>>();
-  for (const claim of input.claims) {
-    const dom = claim.domain.trim().toLowerCase();
-    if (!claim.asset_id || !dom) continue;
-    let byDom = claimsByAsset.get(claim.asset_id);
-    if (!byDom) {
-      byDom = new Map();
-      claimsByAsset.set(claim.asset_id, byDom);
-    }
-    const list = byDom.get(dom);
-    if (list) list.push(claim);
-    else byDom.set(dom, [claim]);
-  }
-
-  const gapsByAsset = new Map<number, Map<string, CoverageGap>>();
-  for (const gap of input.gaps) {
-    const dom = gap.domain.trim().toLowerCase();
-    if (!gap.asset_id || !dom) continue;
-    let byDom = gapsByAsset.get(gap.asset_id);
-    if (!byDom) {
-      byDom = new Map();
-      gapsByAsset.set(gap.asset_id, byDom);
-    }
-    byDom.set(dom, gap);
-  }
-
-  for (const node of input.nodes) {
-    if (!node.in_scope || !node.asset_id || node.asset_id <= 0) continue;
-    const assetId = node.asset_id;
-    const assetClaims = claimsByAsset.get(assetId);
-    const assetGaps = gapsByAsset.get(assetId);
-
-    const domainKeys = new Set<string>();
-    if (assetClaims) for (const k of assetClaims.keys()) domainKeys.add(k);
-    if (assetGaps) for (const k of assetGaps.keys()) domainKeys.add(k);
-
-    const domains: AssetDomainDetail[] = [];
-    let coveredCount = 0;
-    let partialCount = 0;
-    let blockedCount = 0;
-    let retryBlockedCount = 0;
-    let untestedCount = 0;
-    let approvedNACount = 0;
-    let pendingNACount = 0;
-    let inFlightCount = 0;
-    let claimCount = 0;
-    let findingCount = 0;
-    const intentSet = new Set<number>();
-    const evidenceSet = new Set<number>();
-
-    for (const dom of domainKeys) {
-      const list = [...(assetClaims?.get(dom) ?? [])].sort(claimSortRank);
-      const gap = assetGaps?.get(dom) ?? null;
-
-      // Mirror db/domain_coverage.go claim folding precedence.
-      const coveredClaim = list.find((c) => c.status === "covered") ?? null;
-      const localApprovedNA =
-        list.find((c) => !c.inherited && c.status === "not_applicable" && claimApprovalKind(c) === "approved") ?? null;
-      const localPartial = list.find((c) => !c.inherited && c.status === "partial") ?? null;
-      const localBlocked = list.find((c) => !c.inherited && c.status === "blocked") ?? null;
-      const localPendingNA =
-        list.find((c) => !c.inherited && c.status === "not_applicable" && claimApprovalKind(c) === "pending") ?? null;
-
-      let claim: CoverageClaimRecord | null = null;
-      let baseStatus: AssetDomainBaseStatus = "untested";
-      let pendingNA = false;
-      let retryable = false;
-
-      if (coveredClaim) {
-        claim = coveredClaim;
-        baseStatus = "covered";
-        coveredCount++;
-      } else if (localApprovedNA) {
-        claim = localApprovedNA;
-        baseStatus = "not_applicable";
-        approvedNACount++;
-      } else if (localPartial || gap?.status === "partial") {
-        claim = localPartial;
-        baseStatus = "partial";
-        partialCount++;
-      } else if (localBlocked || gap?.status === "blocked") {
-        claim = localBlocked;
-        retryable = isRetryBlocked(
-          localBlocked?.blocked_until ?? gap?.blocked_until,
-          localBlocked?.retry_after ?? gap?.retry_after,
-          nowMs,
-        );
-        baseStatus = retryable ? "retry_blocked" : "blocked";
-        blockedCount++;
-        if (retryable) retryBlockedCount++;
-      } else {
-        claim = localPendingNA;
-        pendingNA = Boolean(localPendingNA || gap?.pending_na_approval);
-        baseStatus = "untested";
-        untestedCount++;
-        if (pendingNA) pendingNACount++;
-      }
-
-      const inFlight = Boolean(
-        gap && (gap.in_flight || gap.reserved) && baseStatus !== "covered" && baseStatus !== "not_applicable",
-      );
-      if (inFlight) inFlightCount++;
-
-      let effectiveStatus: AssetDomainEffectiveStatus;
-      if (baseStatus === "covered") effectiveStatus = "covered";
-      else if (baseStatus === "not_applicable") effectiveStatus = "not_applicable";
-      else if (inFlight) effectiveStatus = "in_flight";
-      else if (baseStatus === "retry_blocked") effectiveStatus = "retry_blocked";
-      else if (baseStatus === "blocked") effectiveStatus = "blocked";
-      else if (baseStatus === "partial") effectiveStatus = "partial";
-      else if (pendingNA) effectiveStatus = "pending_na";
-      else effectiveStatus = "untested";
-
-      if (claim) claimCount++;
-      if (claim?.outcome === "finding" || claim?.evidence_kind === "finding") findingCount++;
-      if (claim?.intent_id && claim.intent_id > 0) intentSet.add(claim.intent_id);
-      if (inFlight && gap?.reserved_intent_id && gap.reserved_intent_id > 0) {
-        intentSet.add(gap.reserved_intent_id);
-      }
-      const evId = claim?.evidence_node_id ?? gap?.pending_na_evidence_node_id;
-      if (evId && evId > 0) evidenceSet.add(evId);
-
-      domains.push({
-        domain: dom,
-        domainLabel: formatCoverageDomainLabel(dom),
-        baseStatus,
-        effectiveStatus,
-        inFlight,
-        pendingNA,
-        retryable,
-        claim,
-        allClaims: list,
-        gap,
-        relationships: buildDomainRelationships(claim, gap),
-      });
-    }
-
-    domains.sort((a, b) => {
-      const pa = DOMAIN_ATTENTION_ORDER[a.effectiveStatus];
-      const pb = DOMAIN_ATTENTION_ORDER[b.effectiveStatus];
-      if (pa !== pb) return pa - pb;
-      const ca = DOMAIN_CANONICAL_ORDER.get(a.domain) ?? 99;
-      const cb = DOMAIN_CANONICAL_ORDER.get(b.domain) ?? 99;
-      if (ca !== cb) return ca - cb;
-      return a.domain.localeCompare(b.domain);
-    });
-
-    const totalApplicable = domains.length;
-    const denominator = Math.max(0, totalApplicable - approvedNACount);
-    const state = deriveAssetCoverageState({
-      totalApplicable,
-      denominator,
-      coveredCount,
-      partialCount,
-      blockedCount,
-      approvedNACount,
-      inFlightCount,
-    });
-
-    out.set(assetId, {
-      assetId,
-      state,
-      hasRetryableBlocked: retryBlockedCount > 0,
-      totalApplicable,
-      denominator,
-      coveredCount,
-      partialCount,
-      blockedCount,
-      retryBlockedCount,
-      untestedCount,
-      approvedNACount,
-      pendingNACount,
-      inFlightCount,
-      summaryText: formatAssetCoverageCompactSummary({
-        totalApplicable,
-        denominator,
-        coveredCount,
-        approvedNACount,
-      }),
-      domains,
-      claimCount,
-      intentIds: [...intentSet].sort((a, b) => a - b),
-      evidenceIds: [...evidenceSet].sort((a, b) => a - b),
-      findingCount,
-    });
-  }
-
-  return out;
-}
-
-function pushRefLink(target: Record<number, RefCoverageLink[]>, id: number, link: RefCoverageLink) {
-  const existing = target[id];
-  if (
-    existing?.some(
-      (item) => item.domain === link.domain && item.relation === link.relation && item.claimId === link.claimId,
-    )
-  ) {
-    return;
-  }
-  if (existing) existing.push(link);
-  else target[id] = [link];
-}
-
-export function buildAssetRefRelationshipMap(
-  rollup: AssetCoverageRollup | null | undefined,
-  refs: CoverageAssetRefs | null | undefined,
-): AssetRefRelationshipMap {
-  const intentLinks: Record<number, RefCoverageLink[]> = {};
-  const factLinks: Record<number, RefCoverageLink[]> = {};
-  const findingLinks: Record<number, RefCoverageLink[]> = {};
-  if (!rollup) return { intentLinks, factLinks, findingLinks };
-
-  const findingIdSet = new Set((refs?.findings ?? []).map((f) => f.id));
-  const factIdSet = new Set((refs?.facts ?? []).map((f) => f.id));
-
-  for (const dom of rollup.domains) {
-    if (dom.inFlight && dom.gap?.reserved_intent_id && dom.gap.reserved_intent_id > 0) {
-      pushRefLink(intentLinks, dom.gap.reserved_intent_id, {
-        domain: dom.domain,
-        domainLabel: dom.domainLabel,
-        relation: "reserves",
-        label: `Reserves ${dom.domainLabel} (In-flight)`,
-      });
-    }
-    if (dom.claim?.intent_id && dom.claim.intent_id > 0) {
-      pushRefLink(intentLinks, dom.claim.intent_id, {
-        domain: dom.domain,
-        domainLabel: dom.domainLabel,
-        claimId: dom.claim.id,
-        relation: "covers",
-        label: `Covers ${dom.domainLabel} (Claim #${dom.claim.id})`,
-      });
-    }
-    const evId = dom.claim?.evidence_node_id ?? dom.gap?.pending_na_evidence_node_id;
-    if (evId && evId > 0) {
-      const claimId = dom.claim?.id ?? dom.gap?.pending_na_claim_id;
-      const evKind = (dom.claim?.evidence_kind || "").toLowerCase();
-      const link: RefCoverageLink = {
-        domain: dom.domain,
-        domainLabel: dom.domainLabel,
-        claimId,
-        relation: "evidence_for",
-        label: claimId ? `Evidence for ${dom.domainLabel} (Claim #${claimId})` : `Evidence for ${dom.domainLabel}`,
-      };
-      if (findingIdSet.has(evId) || evKind === "finding") {
-        pushRefLink(findingLinks, evId, link);
-      }
-      if (factIdSet.has(evId) || evKind === "fact" || (!findingIdSet.has(evId) && evKind !== "finding")) {
-        pushRefLink(factLinks, evId, link);
-      }
-    }
-  }
-
-  return { intentLinks, factLinks, findingLinks };
-}
-
 export function resolveDomainRelationshipsWithRefs(
-  domain: AssetDomainDetail,
+  domain: AssetCoverageDomainDetail,
   refs: CoverageAssetRefs | null | undefined,
 ): AssetCoverageRelationship[] {
-  if (!refs) return domain.relationships;
+  const base = buildDomainRelationships(domain);
+  if (!refs) return base;
   const intentsById = new Map(refs.intents.map((r) => [r.id, r]));
   const factsById = new Map(refs.facts.map((r) => [r.id, r]));
   const findingsById = new Map(refs.findings.map((r) => [r.id, r]));
 
-  return domain.relationships.map((rel) => {
+  return base.map((rel) => {
     if (rel.kind === "intent") {
       const ref = intentsById.get(rel.id);
       if (!ref) return rel;
       const state = rel.state || ref.state;
-      const baseLabel =
+      const label =
         rel.role === "reserved_intent"
           ? `Reserved by Intent #${rel.id}${state ? ` (${state})` : ""}`
           : `Tested by Intent #${rel.id}${state ? ` (${state})` : ""}`;
       return {
         ...rel,
         state,
-        label: baseLabel,
+        label,
         summary: rel.summary || ref.summary || "",
       };
     }
@@ -580,128 +297,131 @@ export function resolveDomainRelationshipsWithRefs(
   });
 }
 
-export interface DomainCoverageFetchClient {
-  taskCoverageClaims: (
-    id: string,
-    params?: { page?: number; pageSize?: number; assetId?: number },
-  ) => Promise<CoverageClaimPage>;
-  taskCoverageGaps: (
-    id: string,
-    params?: { status?: string; page?: number; pageSize?: number; cursor?: string },
-  ) => Promise<CoverageGapPage>;
+function pushRefLink(target: Record<number, RefCoverageLink[]>, id: number, link: RefCoverageLink) {
+  const existing = target[id];
+  if (
+    existing?.some(
+      (item) => item.domain === link.domain && item.relation === link.relation && item.claimId === link.claimId,
+    )
+  ) {
+    return;
+  }
+  if (existing) existing.push(link);
+  else target[id] = [link];
 }
 
-export interface DomainCoverageInputs {
-  enabled: boolean;
-  claims: CoverageClaimRecord[];
-  gaps: CoverageGap[];
-  claimsTruncated: boolean;
-  gapsTruncated: boolean;
+export function buildAssetRefRelationshipMap(
+  detail: AssetCoverageDetail | null | undefined,
+  refs: CoverageAssetRefs | null | undefined,
+): AssetRefRelationshipMap {
+  const intentLinks: Record<number, RefCoverageLink[]> = {};
+  const factLinks: Record<number, RefCoverageLink[]> = {};
+  const findingLinks: Record<number, RefCoverageLink[]> = {};
+  if (!detail?.enabled || !detail.in_scope) return { intentLinks, factLinks, findingLinks };
+
+  const findingIdSet = new Set((refs?.findings ?? []).map((f) => f.id));
+  const factIdSet = new Set((refs?.facts ?? []).map((f) => f.id));
+
+  for (const dom of detail.domains) {
+    const domainLabel = dom.label || formatCoverageDomainLabel(dom.domain);
+    if (dom.in_flight && dom.reserved_intent_id && dom.reserved_intent_id > 0) {
+      pushRefLink(intentLinks, dom.reserved_intent_id, {
+        domain: dom.domain,
+        domainLabel,
+        relation: "reserves",
+        label: `Reserves ${domainLabel} (In-flight)`,
+      });
+    }
+    let claimsToLink: CoverageClaimRecord[] = [];
+    if (dom.all_claims && dom.all_claims.length > 0) claimsToLink = dom.all_claims;
+    else if (dom.claim) claimsToLink = [dom.claim];
+    for (const c of claimsToLink) {
+      if (c.intent_id && c.intent_id > 0) {
+        pushRefLink(intentLinks, c.intent_id, {
+          domain: dom.domain,
+          domainLabel,
+          claimId: c.id,
+          relation: "covers",
+          label: `Covers ${domainLabel} (Claim #${c.id})`,
+        });
+      }
+      if (c.evidence_node_id && c.evidence_node_id > 0) {
+        const evKind = (c.evidence_kind ?? "").toLowerCase();
+        const link: RefCoverageLink = {
+          domain: dom.domain,
+          domainLabel,
+          claimId: c.id,
+          relation: "evidence_for",
+          label: `Evidence for ${domainLabel} (Claim #${c.id})`,
+        };
+        if (findingIdSet.has(c.evidence_node_id) || evKind === "finding") {
+          pushRefLink(findingLinks, c.evidence_node_id, link);
+        }
+        if (
+          factIdSet.has(c.evidence_node_id) ||
+          evKind === "fact" ||
+          (!findingIdSet.has(c.evidence_node_id) && evKind !== "finding")
+        ) {
+          pushRefLink(factLinks, c.evidence_node_id, link);
+        }
+      }
+    }
+  }
+
+  return { intentLinks, factLinks, findingLinks };
 }
-
-const MAX_GRAPH_FETCH_PAGES = 10;
-
-export async function fetchAllDomainCoverageInputs(
-  taskId: string,
-  client: DomainCoverageFetchClient,
-  flags: { coverageEnabled?: boolean; domainCoverageEnabled?: boolean; maxPages?: number },
-): Promise<DomainCoverageInputs> {
-  if (!isEffectiveDomainCoverage(flags.coverageEnabled, flags.domainCoverageEnabled)) {
-    return { enabled: false, claims: [], gaps: [], claimsTruncated: false, gapsTruncated: false };
-  }
-  const maxPages = Math.max(1, flags.maxPages ?? MAX_GRAPH_FETCH_PAGES);
-
-  const claims: CoverageClaimRecord[] = [];
-  let claimsEnabled = true;
-  let claimsTruncated = false;
-  for (let page = 1; page <= maxPages; page++) {
-    const resp = await client.taskCoverageClaims(taskId, {
-      page,
-      pageSize: MAX_UI_COVERAGE_PAGE_SIZE,
-    });
-    if (!resp.enabled) {
-      claimsEnabled = false;
-      break;
-    }
-    claims.push(...(resp.claims ?? []));
-    if (!resp.has_more) break;
-    if (page === maxPages) claimsTruncated = true;
-  }
-
-  if (!claimsEnabled) {
-    return { enabled: false, claims: [], gaps: [], claimsTruncated: false, gapsTruncated: false };
-  }
-
-  const gaps: CoverageGap[] = [];
-  let gapsEnabled = true;
-  let gapsTruncated = false;
-  let cursor = "";
-  for (let page = 1; page <= maxPages; page++) {
-    const resp = await client.taskCoverageGaps(taskId, {
-      status: "all_open",
-      page: cursor ? undefined : page,
-      pageSize: MAX_UI_COVERAGE_PAGE_SIZE,
-      cursor: cursor || undefined,
-    });
-    if (!resp.enabled) {
-      gapsEnabled = false;
-      break;
-    }
-    gaps.push(...(resp.gaps ?? []));
-    if (!resp.has_more) break;
-    if (page === maxPages) {
-      gapsTruncated = true;
-      break;
-    }
-    if (resp.next_cursor) {
-      if (resp.next_cursor === cursor) break;
-      cursor = resp.next_cursor;
-    }
-  }
-
-  if (!gapsEnabled) {
-    return { enabled: false, claims: [], gaps: [], claimsTruncated: false, gapsTruncated: false };
-  }
-
-  return { enabled: true, claims, gaps, claimsTruncated, gapsTruncated };
-}
-
-export type LayoutRenderNode =
-  | { fold: false; key: string; kind: CoverageGraphNode["kind"]; node: CoverageGraphNode }
-  | {
-      fold: true;
-      key: string;
-      groupId: string;
-      parentKey: string;
-      kind: CoverageGraphNode["kind"];
-      hidden: CoverageGraphNode[];
-    };
 
 export interface CoverageGroupBox {
   id: string;
-  state: AssetCoverageState;
+  kind: "state" | "unknown";
+  state?: AssetCoverageState;
+  unknownStatus?: "loading" | "error";
   x: number;
   y: number;
   width: number;
   height: number;
   assetCount: number;
+  loadedCount: number;
   coveredSum: number;
   denominatorSum: number;
   approvedNASum: number;
   inFlightSum: number;
+  blockedSum: number;
   retryBlockedSum: number;
 }
 
-export interface CoverageLayoutItem {
+export interface CoveragePagerItem {
   id: string;
-  renderNode: LayoutRenderNode;
+  kind: "pager";
+  parentGroupId: string;
+  state?: AssetCoverageState;
+  isUnknown?: boolean;
+  loadedCount: number;
+  totalCount: number;
+  remainingCount: number;
+  nextBatchCount: number;
+  loading: boolean;
+  error?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CoverageAssetLayoutItem {
+  id: string;
+  kind: "asset";
+  node: CoverageGraphNode;
+  summary: AssetCoverageSummary | null;
+  coverageStatus: "ready" | "loading" | "error";
   parentGroupId: string | null;
   x: number;
   y: number;
   width: number;
   height: number;
-  rollup: AssetCoverageRollup | null;
 }
+
+export type CoverageLayoutItem = CoverageAssetLayoutItem | CoveragePagerItem;
 
 export interface CoverageGroupLayout {
   groups: CoverageGroupBox[];
@@ -709,34 +429,50 @@ export interface CoverageGroupLayout {
   edges: CoverageGraphEdge[];
 }
 
-export const MAX_CARD_DOMAIN_BADGES = 4;
 const CARD_W = 312;
 const CONTEXT_CARD_W = 224;
 const CONTEXT_CARD_H = 58;
 const CARD_GAP_X = 20;
 const CARD_GAP_Y = 18;
 const GROUP_PAD_X = 24;
-const GROUP_PAD_TOP = 56;
+const GROUP_PAD_TOP = 64;
 const GROUP_PAD_BOTTOM = 20;
+const GROUP_MIN_W = 384;
 const GROUP_GAP_X = 36;
 const GROUP_GAP_Y = 32;
+const GROUP_PAGER_H = 56;
 
 function gridColumnsForCount(count: number): number {
   if (count <= 1) return 1;
   if (count <= 4) return 2;
-  return 3;
+  if (count < 12) return 3;
+  return 4;
 }
 
-function estimateAssetCardHeight(rollup: AssetCoverageRollup | null): number {
-  if (!rollup) return 92;
-  const visible = rollup.domains.slice(0, MAX_CARD_DOMAIN_BADGES);
-  const extra = rollup.domains.length > MAX_CARD_DOMAIN_BADGES ? 1 : 0;
-  // Estimate wrapped badge rows against the 288px inner card width.
+export function estimateTextWidthPx(text: string, asciiPx = 6.5, widePx = 12): number {
+  let width = 0;
+  for (const ch of text) {
+    width += WIDE_CHAR_RE.test(ch) ? widePx : asciiPx;
+  }
+  return width;
+}
+
+export function estimateAssetCardHeight(
+  summary: AssetCoverageSummary | null,
+  options?: { locale?: string; extraBadgeLabel?: string },
+): number {
+  const cjk = options?.locale?.toLowerCase().startsWith("zh") ?? false;
+  if (!summary) return cjk ? 104 : 94;
+
+  const visible = summary.domains.slice(0, MAX_CARD_DOMAIN_BADGES);
+  const extra = summary.domains.length > MAX_CARD_DOMAIN_BADGES ? 1 : 0;
   let rows = visible.length + extra > 0 ? 1 : 0;
   let lineW = 0;
   const maxLineW = CARD_W - 28;
+
   for (const d of visible) {
-    const pillW = Math.min(136, 26 + d.domainLabel.length * 6.2);
+    const label = d.label || formatCoverageDomainLabel(d.domain);
+    const pillW = Math.min(136, 28 + estimateTextWidthPx(label, 6.6, 11.8));
     if (lineW > 0 && lineW + 4 + pillW > maxLineW) {
       rows++;
       lineW = pillW;
@@ -745,114 +481,333 @@ function estimateAssetCardHeight(rollup: AssetCoverageRollup | null): number {
     }
   }
   if (extra > 0) {
-    const extraW = 58;
+    const extraW = Math.max(60, 18 + estimateTextWidthPx(options?.extraBadgeLabel ?? "+9 more", 6.6, 11.8));
     if (lineW > 0 && lineW + 4 + extraW > maxLineW) rows++;
   }
-  const hasRelRow = rollup.claimCount > 0 || rollup.intentIds.length > 0 || rollup.evidenceIds.length > 0;
-  return 88 + (hasRelRow ? 22 : 0) + rows * 25;
+
+  const hasRelRow = summary.claim_record_count > 0 || summary.intent_count > 0 || summary.finding_domain_count > 0;
+
+  const baseHeader = cjk ? 78 : 72;
+  const summaryRow = cjk ? 28 : 24;
+  const relRowH = cjk ? 24 : 20;
+  const relRow = hasRelRow ? relRowH : 0;
+  const badgeRowH = cjk ? 28 : 25;
+  const safetyPad = cjk ? 14 : 10;
+
+  return baseHeader + summaryRow + relRow + rows * badgeRowH + safetyPad;
 }
 
-export function buildCoverageGroupLayout(
-  renderNodes: ReadonlyArray<LayoutRenderNode>,
-  renderEdges: ReadonlyArray<CoverageGraphEdge>,
-  rollups: ReadonlyMap<number, AssetCoverageRollup>,
-): CoverageGroupLayout {
-  const companyContext: LayoutRenderNode[] = [];
-  const otherContext: LayoutRenderNode[] = [];
-  const byState = new Map<AssetCoverageState, Array<{ rn: LayoutRenderNode; rollup: AssetCoverageRollup | null }>>();
+const VALID_NODE_KINDS = new Set<CoverageGraphNode["kind"]>([
+  "company",
+  "root_domain",
+  "subdomain",
+  "ip",
+  "service",
+  "app",
+  "endpoint",
+]);
 
-  for (const rn of renderNodes) {
-    if (rn.fold || !rn.node.in_scope || !rn.node.asset_id) {
-      if (!rn.fold && rn.node.kind === "company") companyContext.push(rn);
-      else otherContext.push(rn);
-      continue;
+function fallbackNodeFromSummary(summary: AssetCoverageSummary): CoverageGraphNode {
+  const kind: CoverageGraphNode["kind"] = VALID_NODE_KINDS.has(summary.asset_type as CoverageGraphNode["kind"])
+    ? (summary.asset_type as CoverageGraphNode["kind"])
+    : "endpoint";
+  return {
+    key: `a:${summary.asset_id}`,
+    kind,
+    label: summary.asset_label || `#${summary.asset_id}`,
+    tested: summary.covered_count > 0,
+    in_scope: true,
+    asset_id: summary.asset_id,
+    url: kind === "endpoint" || kind === "service" ? summary.asset_label : undefined,
+    domain: kind === "root_domain" || kind === "subdomain" ? summary.asset_label : undefined,
+    ip: kind === "ip" ? summary.asset_label : undefined,
+  };
+}
+
+export function buildCoverageGroupLayout(input: {
+  graphNodes: ReadonlyArray<CoverageGraphNode>;
+  graphEdges: ReadonlyArray<CoverageGraphEdge>;
+  coverageStatus: "loading" | "ready" | "error";
+  stateTotals: ReadonlyArray<AssetCoverageStateTotals>;
+  loadedByState: Readonly<Partial<Record<AssetCoverageState, ReadonlyArray<AssetCoverageSummary>>>>;
+  stateHasMore?: Readonly<Partial<Record<AssetCoverageState, boolean>>>;
+  loadingStates?: Readonly<Partial<Record<AssetCoverageState, boolean>>>;
+  stateErrors?: Readonly<Partial<Record<AssetCoverageState, string>>>;
+  coverageStale?: boolean;
+  unknownVisibleLimit?: number;
+  pageSize?: number;
+  locale?: string;
+}): CoverageGroupLayout {
+  const pageSize = Math.max(1, input.pageSize ?? DEFAULT_GROUP_PAGE_SIZE);
+  const graphByAssetId = new Map<number, CoverageGraphNode>();
+  const companyContext: CoverageGraphNode[] = [];
+  const otherContext: CoverageGraphNode[] = [];
+  const inScopeGraphNodes: CoverageGraphNode[] = [];
+
+  for (const n of input.graphNodes) {
+    if (n.asset_id && n.asset_id > 0) graphByAssetId.set(n.asset_id, n);
+    if (!n.in_scope || !n.asset_id) {
+      if (n.kind === "company") companyContext.push(n);
+      else otherContext.push(n);
+    } else {
+      inScopeGraphNodes.push(n);
     }
-    const rollup = rollups.get(rn.node.asset_id) ?? null;
-    const state: AssetCoverageState = rollup?.state ?? "untested";
-    const bucket = byState.get(state);
-    if (bucket) bucket.push({ rn, rollup });
-    else byState.set(state, [{ rn, rollup }]);
   }
 
   const groups: CoverageGroupBox[] = [];
   const items: CoverageLayoutItem[] = [];
+  const visibleNodeIds = new Set<string>();
 
-  const activeStates = ASSET_COVERAGE_STATE_ORDER.filter((s) => (byState.get(s)?.length ?? 0) > 0);
-  const groupCols = gridColumnsForCount(activeStates.length);
+  type MeasuredGroup = {
+    box: Omit<CoverageGroupBox, "x" | "y">;
+    children: CoverageLayoutItem[];
+  };
+  const measured: MeasuredGroup[] = [];
 
-  const measured = activeStates.map((state) => {
-    const entries = [...(byState.get(state) ?? [])].sort((a, b) => {
-      const la = a.rn.fold ? a.rn.key : a.rn.node.label;
-      const lb = b.rn.fold ? b.rn.key : b.rn.node.label;
-      return la.localeCompare(lb);
-    });
-    const innerCols = gridColumnsForCount(entries.length);
-    const rowCount = Math.ceil(entries.length / innerCols);
-    const rowHeights: number[] = Array.from({ length: rowCount }, () => 0);
-    const entryHeights = entries.map((e) => estimateAssetCardHeight(e.rollup));
-    entries.forEach((_e, idx) => {
-      const r = Math.floor(idx / innerCols);
-      rowHeights[r] = Math.max(rowHeights[r], entryHeights[idx]);
-    });
+  if (input.coverageStatus === "ready") {
+    const totalsByState = new Map<AssetCoverageState, AssetCoverageStateTotals>();
+    for (const t of input.stateTotals) totalsByState.set(t.state, t);
 
-    const rowY: number[] = [];
-    let curY = GROUP_PAD_TOP;
-    for (let r = 0; r < rowCount; r++) {
-      rowY.push(curY);
-      curY += rowHeights[r] + (r < rowCount - 1 ? CARD_GAP_Y : 0);
+    const loadedAssetIds = new Set<number>();
+    let anyStateHasMore = false;
+    for (const state of ASSET_COVERAGE_STATE_ORDER) {
+      const loaded = input.loadedByState[state] ?? [];
+      for (const s of loaded) loadedAssetIds.add(s.asset_id);
+      const tot = totalsByState.get(state);
+      const totalCount = Math.max(tot?.asset_count ?? 0, loaded.length);
+      if (input.stateHasMore?.[state] || totalCount > loaded.length) anyStateHasMore = true;
     }
 
-    const width = GROUP_PAD_X * 2 + innerCols * CARD_W + (innerCols - 1) * CARD_GAP_X;
-    const height = curY + GROUP_PAD_BOTTOM;
-    const groupId = `group:${state}`;
+    // Only classify unmatched in-scope graph nodes as outside domain scope when all states loaded cleanly.
+    // When a coverage refresh failed (coverageStale), surface unmatched in-scope nodes as unknown instead of out-of-scope.
+    const staleUnknownNodes: CoverageGraphNode[] = [];
+    if (!anyStateHasMore) {
+      for (const n of inScopeGraphNodes) {
+        if (n.asset_id && !loadedAssetIds.has(n.asset_id)) {
+          if (input.coverageStale) staleUnknownNodes.push(n);
+          else otherContext.push(n);
+        }
+      }
+    }
 
-    let coveredSum = 0;
-    let denominatorSum = 0;
-    let approvedNASum = 0;
-    let inFlightSum = 0;
-    let retryBlockedSum = 0;
-    const children: CoverageLayoutItem[] = entries.map((e, idx) => {
+    for (const state of ASSET_COVERAGE_STATE_ORDER) {
+      const loaded = input.loadedByState[state] ?? [];
+      const tot = totalsByState.get(state);
+      const totalCount = Math.max(tot?.asset_count ?? 0, loaded.length);
+      if (totalCount === 0 && loaded.length === 0) continue;
+
+      const innerCols = gridColumnsForCount(Math.max(1, loaded.length));
+      const innerGridW = innerCols * CARD_W + (innerCols - 1) * CARD_GAP_X;
+      const width = Math.max(GROUP_MIN_W, GROUP_PAD_X * 2 + innerGridW);
+      const contentPadX = Math.floor((width - innerGridW) / 2);
+      const rowCount = Math.ceil(loaded.length / innerCols);
+      const rowHeights = Array.from({ length: rowCount }, () => 0);
+      const entryHeights = loaded.map((s) => estimateAssetCardHeight(s, { locale: input.locale }));
+      loaded.forEach((_s, idx) => {
+        const r = Math.floor(idx / innerCols);
+        rowHeights[r] = Math.max(rowHeights[r], entryHeights[idx]);
+      });
+
+      const rowY: number[] = [];
+      let curY = GROUP_PAD_TOP;
+      for (let r = 0; r < rowCount; r++) {
+        rowY.push(curY);
+        curY += rowHeights[r] + (r < rowCount - 1 ? CARD_GAP_Y : 0);
+      }
+
+      const groupId = `group:${state}`;
+      const children: CoverageLayoutItem[] = loaded.map((summary, idx) => {
+        const col = idx % innerCols;
+        const row = Math.floor(idx / innerCols);
+        const node = graphByAssetId.get(summary.asset_id) ?? fallbackNodeFromSummary(summary);
+        visibleNodeIds.add(node.key);
+        return {
+          id: node.key,
+          kind: "asset",
+          node,
+          summary,
+          coverageStatus: "ready",
+          parentGroupId: groupId,
+          x: contentPadX + col * (CARD_W + CARD_GAP_X),
+          y: rowY[row],
+          width: CARD_W,
+          height: entryHeights[idx],
+        };
+      });
+
+      const remainingCount = Math.max(0, totalCount - loaded.length);
+      const stateErr = input.stateErrors?.[state];
+      const showPager = remainingCount > 0 || Boolean(input.stateHasMore?.[state]) || Boolean(stateErr);
+      if (showPager) {
+        const pagerY = rowCount > 0 ? curY + CARD_GAP_Y : GROUP_PAD_TOP;
+        const pagerW = width - GROUP_PAD_X * 2;
+        children.push({
+          id: `pager:${state}`,
+          kind: "pager",
+          parentGroupId: groupId,
+          state,
+          loadedCount: loaded.length,
+          totalCount,
+          remainingCount,
+          nextBatchCount: remainingCount > 0 ? Math.min(remainingCount, pageSize) : pageSize,
+          loading: Boolean(input.loadingStates?.[state]),
+          error: stateErr,
+          x: GROUP_PAD_X,
+          y: pagerY,
+          width: pagerW,
+          height: GROUP_PAGER_H,
+        });
+        curY = pagerY + GROUP_PAGER_H;
+      }
+
+      measured.push({
+        box: {
+          id: groupId,
+          kind: "state",
+          state,
+          width,
+          height: curY + GROUP_PAD_BOTTOM,
+          assetCount: totalCount,
+          loadedCount: loaded.length,
+          coveredSum: tot?.covered_sum ?? loaded.reduce((s, a) => s + a.covered_count, 0),
+          denominatorSum: tot?.denominator_sum ?? loaded.reduce((s, a) => s + a.denominator, 0),
+          approvedNASum: tot?.approved_na_sum ?? loaded.reduce((s, a) => s + a.approved_na_count, 0),
+          inFlightSum: tot?.in_flight_sum ?? loaded.reduce((s, a) => s + a.in_flight_count, 0),
+          blockedSum: tot?.blocked_sum ?? loaded.reduce((s, a) => s + a.blocked_count, 0),
+          retryBlockedSum: tot?.retry_blocked_sum ?? loaded.reduce((s, a) => s + a.retry_blocked_count, 0),
+        },
+        children,
+      });
+    }
+
+    if (staleUnknownNodes.length > 0) {
+      const sorted = [...staleUnknownNodes].sort(
+        (a, b) => a.label.localeCompare(b.label) || (a.asset_id ?? 0) - (b.asset_id ?? 0),
+      );
+      const innerCols = gridColumnsForCount(sorted.length);
+      const innerGridW = innerCols * CARD_W + (innerCols - 1) * CARD_GAP_X;
+      const width = Math.max(GROUP_MIN_W, GROUP_PAD_X * 2 + innerGridW);
+      const contentPadX = Math.floor((width - innerGridW) / 2);
+      const cardH = estimateAssetCardHeight(null, { locale: input.locale });
+      const rowCount = Math.ceil(sorted.length / innerCols);
+      const groupId = "group:unknown";
+      const children: CoverageLayoutItem[] = sorted.map((node, idx) => {
+        const col = idx % innerCols;
+        const row = Math.floor(idx / innerCols);
+        visibleNodeIds.add(node.key);
+        return {
+          id: node.key,
+          kind: "asset",
+          node,
+          summary: null,
+          coverageStatus: "error",
+          parentGroupId: groupId,
+          x: contentPadX + col * (CARD_W + CARD_GAP_X),
+          y: GROUP_PAD_TOP + row * (cardH + CARD_GAP_Y),
+          width: CARD_W,
+          height: cardH,
+        };
+      });
+      const curY = GROUP_PAD_TOP + rowCount * cardH + Math.max(0, rowCount - 1) * CARD_GAP_Y;
+      measured.push({
+        box: {
+          id: groupId,
+          kind: "unknown",
+          unknownStatus: "error",
+          width,
+          height: curY + GROUP_PAD_BOTTOM,
+          assetCount: sorted.length,
+          loadedCount: sorted.length,
+          coveredSum: 0,
+          denominatorSum: 0,
+          approvedNASum: 0,
+          inFlightSum: 0,
+          blockedSum: 0,
+          retryBlockedSum: 0,
+        },
+        children,
+      });
+    }
+  } else if (inScopeGraphNodes.length > 0) {
+    // Loading or error fallback: keep all in-scope graph assets visible in a neutral container.
+    const sorted = [...inScopeGraphNodes].sort(
+      (a, b) => a.label.localeCompare(b.label) || (a.asset_id ?? 0) - (b.asset_id ?? 0),
+    );
+    const limit = Math.max(pageSize, input.unknownVisibleLimit ?? pageSize);
+    const shown = sorted.slice(0, limit);
+    const innerCols = gridColumnsForCount(shown.length);
+    const innerGridW = innerCols * CARD_W + (innerCols - 1) * CARD_GAP_X;
+    const width = Math.max(GROUP_MIN_W, GROUP_PAD_X * 2 + innerGridW);
+    const contentPadX = Math.floor((width - innerGridW) / 2);
+    const cardH = estimateAssetCardHeight(null, { locale: input.locale });
+    const rowCount = Math.ceil(shown.length / innerCols);
+    const groupId = "group:unknown";
+
+    const children: CoverageLayoutItem[] = shown.map((node, idx) => {
       const col = idx % innerCols;
       const row = Math.floor(idx / innerCols);
-      if (e.rollup) {
-        coveredSum += e.rollup.coveredCount;
-        denominatorSum += e.rollup.denominator;
-        approvedNASum += e.rollup.approvedNACount;
-        inFlightSum += e.rollup.inFlightCount;
-        retryBlockedSum += e.rollup.retryBlockedCount;
-      }
+      visibleNodeIds.add(node.key);
       return {
-        id: e.rn.key,
-        renderNode: e.rn,
+        id: node.key,
+        kind: "asset",
+        node,
+        summary: null,
+        coverageStatus: input.coverageStatus,
         parentGroupId: groupId,
-        x: GROUP_PAD_X + col * (CARD_W + CARD_GAP_X),
-        y: rowY[row],
+        x: contentPadX + col * (CARD_W + CARD_GAP_X),
+        y: GROUP_PAD_TOP + row * (cardH + CARD_GAP_Y),
         width: CARD_W,
-        height: entryHeights[idx],
-        rollup: e.rollup,
+        height: cardH,
       };
     });
 
-    return {
-      groupId,
-      state,
-      width,
-      height,
-      assetCount: entries.length,
-      coveredSum,
-      denominatorSum,
-      approvedNASum,
-      inFlightSum,
-      retryBlockedSum,
-      children,
-    };
-  });
+    let curY = GROUP_PAD_TOP + rowCount * cardH + Math.max(0, rowCount - 1) * CARD_GAP_Y;
+    const remainingCount = Math.max(0, sorted.length - shown.length);
+    if (remainingCount > 0) {
+      const pagerY = curY + CARD_GAP_Y;
+      children.push({
+        id: "pager:unknown",
+        kind: "pager",
+        parentGroupId: groupId,
+        isUnknown: true,
+        loadedCount: shown.length,
+        totalCount: sorted.length,
+        remainingCount,
+        nextBatchCount: Math.min(remainingCount, pageSize),
+        loading: false,
+        x: GROUP_PAD_X,
+        y: pagerY,
+        width: width - GROUP_PAD_X * 2,
+        height: GROUP_PAGER_H,
+      });
+      curY = pagerY + GROUP_PAGER_H;
+    }
 
-  // Compute total grid width so top context rows center cleanly above the coverage groups.
+    measured.push({
+      box: {
+        id: groupId,
+        kind: "unknown",
+        unknownStatus: input.coverageStatus,
+        width,
+        height: curY + GROUP_PAD_BOTTOM,
+        assetCount: sorted.length,
+        loadedCount: shown.length,
+        coveredSum: 0,
+        denominatorSum: 0,
+        approvedNASum: 0,
+        inFlightSum: 0,
+        blockedSum: 0,
+        retryBlockedSum: 0,
+      },
+      children,
+    });
+  }
+
+  const groupCols = gridColumnsForCount(measured.length);
   let gridWidth = 0;
   for (let i = 0; i < measured.length; i += groupCols) {
     const rowSlice = measured.slice(i, i + groupCols);
-    const w = rowSlice.reduce((sum, g, idx) => sum + g.width + (idx > 0 ? GROUP_GAP_X : 0), 0);
+    const w = rowSlice.reduce((sum, g, idx) => sum + g.box.width + (idx > 0 ? GROUP_GAP_X : 0), 0);
     gridWidth = Math.max(gridWidth, w);
   }
 
@@ -864,18 +819,21 @@ export function buildCoverageGroupLayout(
       const cols = Math.min(tier.length, 4);
       const tierWidth = cols * CONTEXT_CARD_W + (cols - 1) * CARD_GAP_X;
       const startX = gridWidth > tierWidth ? Math.round((gridWidth - tierWidth) / 2) : 0;
-      tier.forEach((rn, idx) => {
+      tier.forEach((node, idx) => {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
+        visibleNodeIds.add(node.key);
         items.push({
-          id: rn.key,
-          renderNode: rn,
+          id: node.key,
+          kind: "asset",
+          node,
+          summary: null,
+          coverageStatus: input.coverageStatus,
           parentGroupId: null,
           x: startX + col * (CONTEXT_CARD_W + CARD_GAP_X),
           y: tierY + row * (CONTEXT_CARD_H + CARD_GAP_Y),
           width: CONTEXT_CARD_W,
           height: CONTEXT_CARD_H,
-          rollup: null,
         });
       });
       const tierRows = Math.ceil(tier.length / cols);
@@ -884,36 +842,20 @@ export function buildCoverageGroupLayout(
     groupsTopY = tierY + 14;
   }
 
-  // Pack measured groups into non-overlapping rows with uniform row heights.
   let rowY = groupsTopY;
   for (let i = 0; i < measured.length; i += groupCols) {
     const rowSlice = measured.slice(i, i + groupCols);
-    const maxH = Math.max(...rowSlice.map((g) => g.height));
+    const maxH = Math.max(...rowSlice.map((g) => g.box.height));
     let curX = 0;
     for (const g of rowSlice) {
-      groups.push({
-        id: g.groupId,
-        state: g.state,
-        x: curX,
-        y: rowY,
-        width: g.width,
-        height: maxH,
-        assetCount: g.assetCount,
-        coveredSum: g.coveredSum,
-        denominatorSum: g.denominatorSum,
-        approvedNASum: g.approvedNASum,
-        inFlightSum: g.inFlightSum,
-        retryBlockedSum: g.retryBlockedSum,
-      });
+      groups.push({ ...g.box, x: curX, y: rowY });
       items.push(...g.children);
-      curX += g.width + GROUP_GAP_X;
+      curX += g.box.width + GROUP_GAP_X;
     }
     rowY += maxH + GROUP_GAP_Y;
   }
 
-  return {
-    groups,
-    items,
-    edges: [...renderEdges],
-  };
+  const edges = input.graphEdges.filter((e) => visibleNodeIds.has(e.src) && visibleNodeIds.has(e.dst));
+
+  return { groups, items, edges };
 }

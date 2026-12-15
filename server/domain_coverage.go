@@ -313,6 +313,110 @@ func (s *Server) taskCoverageClaims(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// taskCoverageAssets returns bounded per-asset coverage summaries plus exact server-computed
+// state totals across all declared-scope assets.
+func (s *Server) taskCoverageAssets(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, http.StatusServiceUnavailable, locale.Text(responseLanguage(w), "Asset store is unavailable"))
+		return
+	}
+	pageNum, pageSize, err := parseCoveragePagination(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	if state != "" && !db.ValidAssetCoverageState(state) {
+		writeErr(w, http.StatusBadRequest, "invalid state filter")
+		return
+	}
+	perStateLimit := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("per_state_limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeErr(w, http.StatusBadRequest, "per_state_limit must be a positive integer")
+			return
+		}
+		if v > db.MaxAPICoveragePerStateLimit {
+			v = db.MaxAPICoveragePerStateLimit
+		}
+		perStateLimit = v
+	}
+	if state != "" && perStateLimit > 0 {
+		writeErr(w, http.StatusBadRequest, "state and per_state_limit cannot be combined")
+		return
+	}
+
+	if !t.EffectiveDomainCoverage() {
+		writeJSON(w, http.StatusOK, db.EmptyAssetCoverageSummaryPage(pageNum, pageSize, perStateLimit))
+		return
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	res, err := as.ListAssetCoverageSummaries(taskID, db.AssetCoverageSummaryFilter{
+		State:         state,
+		Page:          pageNum,
+		PageSize:      pageSize,
+		PerStateLimit: perStateLimit,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrCoverageInvalidFilter) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// taskCoverageAssetDetail returns the authoritative per-domain breakdown for a single asset.
+func (s *Server) taskCoverageAssetDetail(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, http.StatusServiceUnavailable, locale.Text(responseLanguage(w), "Asset store is unavailable"))
+		return
+	}
+	assetID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("assetId")), 10, 64)
+	if err != nil || assetID <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid asset id")
+		return
+	}
+
+	if !t.EffectiveDomainCoverage() {
+		writeJSON(w, http.StatusOK, &db.AssetCoverageDetail{
+			Enabled: false,
+			InScope: false,
+			AssetID: assetID,
+			Domains: []db.AssetCoverageDomainDetail{},
+		})
+		return
+	}
+
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	res, err := as.GetAssetCoverageDetail(taskID, assetID)
+	if err != nil {
+		if errors.Is(err, db.ErrCoverageInvalidFilter) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) authenticatedCoverageApprover(r *http.Request) (string, bool) {
 	if key := apiKeyPrincipal(r); key != nil {
 		return fmt.Sprintf("%s (api_key:%d)", key.Owner, key.ID), true

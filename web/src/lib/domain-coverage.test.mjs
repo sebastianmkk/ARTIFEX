@@ -84,8 +84,35 @@ test("zero denominator, all N/A, all blocked, partial, and in-flight-only states
 test("approval states and page size bounds are normalized", () => {
   assert.equal(claimApprovalKind({ status: "covered", approval_state: "not_required" }), "not_required");
   assert.equal(claimApprovalKind({ status: "not_applicable", approval_state: "pending" }), "pending");
+  // Approved N/A strictly requires both non-empty approved_by AND approved_at.
   assert.equal(
     claimApprovalKind({ status: "not_applicable", approval_state: "approved", approved_by: "planner" }),
+    "pending",
+  );
+  assert.equal(
+    claimApprovalKind({
+      status: "not_applicable",
+      approval_state: "approved",
+      approved_at: "2026-12-15T10:00:00Z",
+    }),
+    "pending",
+  );
+  assert.equal(
+    claimApprovalKind({
+      status: "not_applicable",
+      approval_state: "approved",
+      approved_by: "   ",
+      approved_at: "2026-12-15T10:00:00Z",
+    }),
+    "pending",
+  );
+  assert.equal(
+    claimApprovalKind({
+      status: "not_applicable",
+      approval_state: "approved",
+      approved_by: "planner",
+      approved_at: "2026-12-15T10:00:00Z",
+    }),
     "approved",
   );
   assert.equal(clampCoveragePageSize(undefined), 20);
@@ -329,11 +356,24 @@ test("canApproveCoverageClaim gates approval strictly to local pending N/A claim
       status: "not_applicable",
       approval_state: "approved",
       approved_by: "ARTIFEX",
+      approved_at: "2026-12-15T10:00:00Z",
       inherited: false,
       reason: "stateless read endpoint",
       evidence_node_id: 42,
     }),
     false,
+  );
+  // Missing approved_at keeps the claim pending and approvable.
+  assert.equal(
+    canApproveCoverageClaim({
+      status: "not_applicable",
+      approval_state: "approved",
+      approved_by: "ARTIFEX",
+      inherited: false,
+      reason: "stateless read endpoint",
+      evidence_node_id: 42,
+    }),
+    true,
   );
   assert.equal(
     canApproveCoverageClaim({

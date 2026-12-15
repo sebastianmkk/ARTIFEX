@@ -40,6 +40,8 @@ import type {
   ConversationWorkspaceCleanResult,
   ConversationWorkspaceListing,
   ConvTokenSummary,
+  AssetCoverageDetail,
+  AssetCoverageSummaryPage,
   CoverageAssetRefs,
   CoverageClaimPage,
   CoverageClaimRecord,
@@ -402,6 +404,25 @@ export const api = {
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // Approximate asset coverage: in-scope assets touched by facts, with total/tested counts per type.
   taskCoverage: (id: string) => get<TaskCoverageResponse>(`/tasks/${id}/coverage`),
+  taskCoverageAssets: (
+    id: string,
+    params?: {
+      state?: string;
+      page?: number;
+      pageSize?: number;
+      perStateLimit?: number;
+    },
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.state) q.set("state", params.state);
+    if (params?.page) q.set("page", String(params.page));
+    if (params?.pageSize) q.set("page_size", String(params.pageSize));
+    if (params?.perStateLimit) q.set("per_state_limit", String(params.perStateLimit));
+    const qs = q.toString();
+    return get<AssetCoverageSummaryPage>(`/tasks/${id}/coverage/assets${qs ? `?${qs}` : ""}`);
+  },
+  taskCoverageAssetDetail: (id: string, assetId: number) =>
+    get<AssetCoverageDetail>(`/tasks/${id}/coverage/assets/${assetId}`),
   taskCoverageGaps: (
     id: string,
     params?: {

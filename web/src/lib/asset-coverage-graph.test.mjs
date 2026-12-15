@@ -4,13 +4,19 @@ import * as appMessages from "../i18n/messages/app.ts";
 import * as assetCoverageModule from "./asset-coverage-graph.ts";
 import {
   ASSET_COVERAGE_STATE_ORDER,
-  buildAssetCoverageRollups,
   buildAssetRefRelationshipMap,
   buildCoverageGroupLayout,
+  buildDomainRelationships,
+  DEFAULT_GROUP_PAGE_SIZE,
   deriveAssetCoverageState,
-  fetchAllDomainCoverageInputs,
+  emptyLoadedByState,
+  estimateAssetCardHeight,
+  estimateTextWidthPx,
   formatAssetCoverageCompactSummary,
+  getBlockedRetryStatus,
+  groupAssetsByState,
   isRetryBlocked,
+  mergeLoadedStateAssets,
 } from "./asset-coverage-graph.ts";
 import * as domainCoverageModule from "./domain-coverage.ts";
 import assert from "node:assert/strict";
@@ -20,14 +26,66 @@ import vm from "node:vm";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
 
+const ENDPOINT_DOMAINS = [
+  "authentication",
+  "access_control",
+  "injection",
+  "xss",
+  "ssrf",
+  "file_deserialization",
+  "business_logic",
+  "exposure",
+];
+
 function makeNode(id, overrides = {}) {
   return {
     key: `a:${id}`,
     kind: "endpoint",
-    label: `https://app.example.com/path-${id}`,
+    label: `https://app.example.com/api/item-${String(id).padStart(3, "0")}`,
     tested: false,
     in_scope: true,
     asset_id: id,
+    ...overrides,
+  };
+}
+
+function makeChip(domain, effectiveStatus = "untested", overrides = {}) {
+  const baseStatus = effectiveStatus === "in_flight" || effectiveStatus === "pending_na" ? "untested" : effectiveStatus;
+  return {
+    domain,
+    label: domainCoverageModule.formatCoverageDomainLabel(domain),
+    base_status: baseStatus,
+    effective_status: effectiveStatus,
+    in_flight: effectiveStatus === "in_flight",
+    pending_na: effectiveStatus === "pending_na",
+    retryable: effectiveStatus === "retry_blocked",
+    ...overrides,
+  };
+}
+
+function makeSummary(assetId, overrides = {}) {
+  const domains = overrides.domains ?? ENDPOINT_DOMAINS.map((d) => makeChip(d, "untested"));
+  return {
+    asset_id: assetId,
+    asset_type: "endpoint",
+    asset_label: `https://app.example.com/api/item-${String(assetId).padStart(3, "0")}`,
+    state: "untested",
+    total_applicable: domains.length,
+    denominator: domains.length,
+    covered_count: 0,
+    partial_count: 0,
+    blocked_count: 0,
+    retry_blocked_count: 0,
+    untested_count: domains.length,
+    approved_na_count: 0,
+    pending_na_count: 0,
+    in_flight_count: 0,
+    claimed_domain_count: 0,
+    claim_record_count: 0,
+    intent_count: 0,
+    evidence_count: 0,
+    finding_domain_count: 0,
+    domains,
     ...overrides,
   };
 }
@@ -51,512 +109,39 @@ function makeClaim(overrides = {}) {
   };
 }
 
-function makeGap(overrides = {}) {
-  return {
-    asset_id: 101,
-    type: "endpoint",
-    label: "https://app.example.com/login",
-    domain: "xss",
-    status: "untested",
-    ...overrides,
-  };
+function computeStateTotals(summaries) {
+  const byState = new Map(
+    ASSET_COVERAGE_STATE_ORDER.map((state) => [
+      state,
+      {
+        state,
+        asset_count: 0,
+        total_applicable: 0,
+        covered_sum: 0,
+        denominator_sum: 0,
+        approved_na_sum: 0,
+        pending_na_sum: 0,
+        in_flight_sum: 0,
+        blocked_sum: 0,
+        retry_blocked_sum: 0,
+      },
+    ]),
+  );
+  for (const s of summaries) {
+    const t = byState.get(s.state);
+    t.asset_count++;
+    t.total_applicable += s.total_applicable;
+    t.covered_sum += s.covered_count;
+    t.denominator_sum += s.denominator;
+    t.approved_na_sum += s.approved_na_count;
+    t.pending_na_sum += s.pending_na_count;
+    t.in_flight_sum += s.in_flight_count;
+    t.blocked_sum += s.blocked_count;
+    t.retry_blocked_sum += s.retry_blocked_count;
+  }
+  return ASSET_COVERAGE_STATE_ORDER.map((s) => byState.get(s));
 }
 
-test("deriveAssetCoverageState enforces strict precedence: in_flight > blocked > partial > covered > not_applicable > untested", () => {
-  assert.deepEqual(ASSET_COVERAGE_STATE_ORDER, [
-    "in_flight",
-    "blocked",
-    "partial",
-    "covered",
-    "untested",
-    "not_applicable",
-  ]);
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 4,
-      denominator: 4,
-      coveredCount: 1,
-      partialCount: 1,
-      blockedCount: 1,
-      approvedNACount: 0,
-      inFlightCount: 1,
-    }),
-    "in_flight",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 4,
-      denominator: 4,
-      coveredCount: 2,
-      partialCount: 1,
-      blockedCount: 1,
-      approvedNACount: 0,
-      inFlightCount: 0,
-    }),
-    "blocked",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 3,
-      denominator: 3,
-      coveredCount: 0,
-      partialCount: 1,
-      blockedCount: 0,
-      approvedNACount: 0,
-      inFlightCount: 0,
-    }),
-    "partial",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 3,
-      denominator: 3,
-      coveredCount: 1,
-      partialCount: 0,
-      blockedCount: 0,
-      approvedNACount: 0,
-      inFlightCount: 0,
-    }),
-    "partial",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 3,
-      denominator: 2,
-      coveredCount: 2,
-      partialCount: 0,
-      blockedCount: 0,
-      approvedNACount: 1,
-      inFlightCount: 0,
-    }),
-    "covered",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 2,
-      denominator: 0,
-      coveredCount: 0,
-      partialCount: 0,
-      blockedCount: 0,
-      approvedNACount: 2,
-      inFlightCount: 0,
-    }),
-    "not_applicable",
-  );
-
-  assert.equal(
-    deriveAssetCoverageState({
-      totalApplicable: 2,
-      denominator: 2,
-      coveredCount: 0,
-      partialCount: 0,
-      blockedCount: 0,
-      approvedNACount: 0,
-      inFlightCount: 0,
-    }),
-    "untested",
-  );
-});
-
-test("isRetryBlocked classifies past retry_after/blocked_until timestamps as retryable", () => {
-  assert.equal(isRetryBlocked("2026-12-15T11:59:59Z", undefined, NOW), true);
-  assert.equal(isRetryBlocked("2026-12-15T12:00:00Z", undefined, NOW), true);
-  assert.equal(isRetryBlocked("2026-12-15T12:05:00Z", undefined, NOW), false);
-  assert.equal(isRetryBlocked(undefined, "2026-12-15T11:30:00Z", NOW), true);
-  assert.equal(isRetryBlocked("not-a-date", undefined, NOW), false);
-  assert.equal(isRetryBlocked(undefined, undefined, NOW), false);
-});
-
-test("N/A denominator rules exclude only approved N/A and keep pending N/A as untested", () => {
-  const nodes = [makeNode(101), makeNode(102), makeNode(103)];
-  const claims = [
-    // Asset 101: 1 covered + 1 approved N/A + 1 pending N/A -> denominator = 2, covered = 1 => partial
-    makeClaim({ id: 1, asset_id: 101, domain: "authentication", status: "covered", outcome: "no_issue" }),
-    makeClaim({
-      id: 2,
-      asset_id: 101,
-      domain: "file_deserialization",
-      status: "not_applicable",
-      approval_state: "approved",
-      approved_by: "ARTIFEX",
-      reason: "no upload surface",
-    }),
-    makeClaim({
-      id: 3,
-      asset_id: 101,
-      domain: "ssrf",
-      status: "not_applicable",
-      approval_state: "pending",
-      reason: "proposed N/A awaiting approval",
-      evidence_node_id: 401,
-    }),
-    // Asset 102: all approved N/A -> denominator = 0 => not_applicable
-    makeClaim({
-      id: 4,
-      asset_id: 102,
-      domain: "exposure",
-      status: "not_applicable",
-      approval_state: "approved",
-      approved_by: "ARTIFEX",
-    }),
-    makeClaim({
-      id: 5,
-      asset_id: 102,
-      domain: "service_surface",
-      status: "not_applicable",
-      approval_state: "approved",
-      approved_by: "ARTIFEX",
-    }),
-    // Asset 103: only pending N/A -> denominator = 1, untested = 1 => untested (never N/A)
-    makeClaim({
-      id: 6,
-      asset_id: 103,
-      domain: "exposure",
-      status: "not_applicable",
-      approval_state: "pending",
-      reason: "awaiting review",
-    }),
-  ];
-  const gaps = [
-    makeGap({
-      asset_id: 101,
-      domain: "ssrf",
-      status: "untested",
-      pending_na_approval: true,
-      pending_na_claim_id: 3,
-      pending_na_evidence_node_id: 401,
-    }),
-    makeGap({
-      asset_id: 103,
-      domain: "exposure",
-      status: "untested",
-      pending_na_approval: true,
-      pending_na_claim_id: 6,
-    }),
-  ];
-
-  const rollups = buildAssetCoverageRollups({ nodes, claims, gaps, enabled: true, nowMs: NOW });
-
-  const r101 = rollups.get(101);
-  assert.equal(r101.state, "partial");
-  assert.equal(r101.totalApplicable, 3);
-  assert.equal(r101.approvedNACount, 1);
-  assert.equal(r101.pendingNACount, 1);
-  assert.equal(r101.denominator, 2);
-  assert.equal(r101.coveredCount, 1);
-  assert.equal(r101.untestedCount, 1);
-  assert.equal(formatAssetCoverageCompactSummary(r101), "1/2 · 1 N/A");
-  assert.equal(r101.domains.find((d) => d.domain === "ssrf").effectiveStatus, "pending_na");
-
-  const r102 = rollups.get(102);
-  assert.equal(r102.state, "not_applicable");
-  assert.equal(r102.denominator, 0);
-  assert.equal(r102.approvedNACount, 2);
-  assert.equal(formatAssetCoverageCompactSummary(r102), "0/0 · 2 N/A");
-
-  const r103 = rollups.get(103);
-  assert.equal(r103.state, "untested");
-  assert.equal(r103.denominator, 1);
-  assert.equal(r103.pendingNACount, 1);
-  assert.equal(formatAssetCoverageCompactSummary(r103), "0/1");
-});
-
-test("buildAssetCoverageRollups returns empty map when feature flag is off and ignores out-of-scope nodes", () => {
-  const nodes = [
-    { key: "c:1", kind: "company", label: "Acme", tested: false, in_scope: false, company_id: 1 },
-    makeNode(101),
-  ];
-  const off = buildAssetCoverageRollups({
-    nodes,
-    claims: [makeClaim({ asset_id: 101 })],
-    gaps: [makeGap({ asset_id: 101 })],
-    enabled: false,
-    nowMs: NOW,
-  });
-  assert.equal(off.size, 0);
-
-  const on = buildAssetCoverageRollups({
-    nodes,
-    claims: [makeClaim({ asset_id: 101 })],
-    gaps: [],
-    enabled: true,
-    nowMs: NOW,
-  });
-  assert.equal(on.size, 1);
-  assert.equal(on.has(101), true);
-});
-
-test("buildAssetCoverageRollups handles multiple assets, multiple domains, inherited covered precedence, retryable blocked, and in-flight reservations", () => {
-  const nodes = [
-    makeNode(1, { kind: "service", label: "https://api.example.com" }),
-    makeNode(2, { kind: "endpoint", label: "https://api.example.com/login" }),
-    makeNode(3, { kind: "endpoint", label: "https://api.example.com/upload" }),
-    makeNode(4, { kind: "subdomain", label: "static.example.com" }),
-  ];
-  const claims = [
-    // Asset 1: inherited covered wins over local partial on authentication; xss is covered -> fully covered
-    makeClaim({
-      id: 11,
-      task_id: 5,
-      inherited: true,
-      source_task_id: 5,
-      asset_id: 1,
-      domain: "authentication",
-      status: "covered",
-      outcome: "finding",
-      intent_id: 50,
-      intent_summary: "Check OAuth bypass",
-      evidence_node_id: 500,
-      evidence_kind: "finding",
-      evidence_summary: "JWT alg none accepted",
-    }),
-    makeClaim({
-      id: 12,
-      asset_id: 1,
-      domain: "authentication",
-      status: "partial",
-    }),
-    makeClaim({
-      id: 13,
-      asset_id: 1,
-      domain: "xss",
-      status: "covered",
-      outcome: "no_issue",
-      intent_id: 51,
-      evidence_node_id: 501,
-      evidence_kind: "fact",
-      evidence_summary: "HTML entities escaped",
-    }),
-    // Asset 2: covered authentication + in-flight injection -> in_flight
-    makeClaim({ id: 21, asset_id: 2, domain: "authentication", status: "covered", outcome: "no_issue" }),
-    // Asset 3: retryable blocked file_deserialization + partial business_logic -> blocked (with hasRetryableBlocked)
-    makeClaim({
-      id: 31,
-      asset_id: 3,
-      domain: "file_deserialization",
-      status: "blocked",
-      reason: "WAF 429 cooldown",
-      blocked_until: "2026-12-15T11:50:00Z",
-      retry_after: "2026-12-15T11:50:00Z",
-      intent_id: 60,
-    }),
-    makeClaim({ id: 32, asset_id: 3, domain: "business_logic", status: "partial", reason: "need second role" }),
-  ];
-  const gaps = [
-    makeGap({
-      asset_id: 2,
-      domain: "injection",
-      status: "untested",
-      in_flight: true,
-      reserved: true,
-      reserved_intent_id: 88,
-      reserved_intent_summary: "Test SQLi on login username",
-      reserved_intent_state: "running",
-    }),
-    makeGap({
-      asset_id: 3,
-      domain: "file_deserialization",
-      status: "blocked",
-      blocked_until: "2026-12-15T11:50:00Z",
-      retry_after: "2026-12-15T11:50:00Z",
-      reason: "WAF 429 cooldown",
-    }),
-    makeGap({ asset_id: 3, domain: "business_logic", status: "partial", reason: "need second role" }),
-    makeGap({ asset_id: 4, domain: "exposure", status: "untested" }),
-    makeGap({ asset_id: 4, domain: "service_surface", status: "untested" }),
-  ];
-
-  const rollups = buildAssetCoverageRollups({ nodes, claims, gaps, enabled: true, nowMs: NOW });
-
-  assert.equal(rollups.get(1).state, "covered");
-  assert.equal(rollups.get(1).coveredCount, 2);
-  assert.equal(rollups.get(1).denominator, 2);
-  assert.equal(rollups.get(1).findingCount, 1);
-
-  assert.equal(rollups.get(2).state, "in_flight");
-  assert.equal(rollups.get(2).inFlightCount, 1);
-  assert.deepEqual(rollups.get(2).intentIds, [88]);
-
-  assert.equal(rollups.get(3).state, "blocked");
-  assert.equal(rollups.get(3).hasRetryableBlocked, true);
-  assert.equal(rollups.get(3).retryBlockedCount, 1);
-  assert.equal(rollups.get(3).domains[0].effectiveStatus, "retry_blocked");
-
-  assert.equal(rollups.get(4).state, "untested");
-  assert.equal(rollups.get(4).denominator, 2);
-  assert.equal(rollups.get(4).summaryText, "0/2");
-});
-
-test("relationship labels connect domains to claims, intents, and facts/findings/evidence without inventing links", () => {
-  const nodes = [makeNode(101)];
-  const claims = [
-    makeClaim({
-      id: 70,
-      asset_id: 101,
-      domain: "authentication",
-      status: "covered",
-      outcome: "finding",
-      intent_id: 801,
-      intent_summary: "Verify JWT signature validation",
-      evidence_node_id: 901,
-      evidence_kind: "finding",
-      evidence_summary: "Forged JWT accepted by /admin",
-    }),
-    makeClaim({
-      id: 71,
-      asset_id: 101,
-      domain: "exposure",
-      status: "covered",
-      outcome: "no_issue",
-      intent_id: 802,
-      evidence_node_id: 902,
-      evidence_kind: "fact",
-      evidence_summary: "No debug endpoints exposed",
-    }),
-  ];
-  const gaps = [
-    makeGap({
-      asset_id: 101,
-      domain: "xss",
-      status: "untested",
-      in_flight: true,
-      reserved: true,
-      reserved_intent_id: 803,
-      reserved_intent_summary: "Probe reflected XSS in search q",
-      reserved_intent_state: "running",
-    }),
-  ];
-
-  const rollups = buildAssetCoverageRollups({ nodes, claims, gaps, enabled: true, nowMs: NOW });
-  const r = rollups.get(101);
-
-  const auth = r.domains.find((d) => d.domain === "authentication");
-  assert.deepEqual(
-    auth.relationships.map((rel) => `${rel.role}:#${rel.id}`),
-    ["claim:#70", "claim_intent:#801", "evidence_finding:#901"],
-  );
-  assert.match(auth.relationships[0].label, /Claim #70/);
-  assert.match(auth.relationships[1].label, /Intent #801/);
-  assert.match(auth.relationships[2].label, /Finding #901/);
-
-  const xss = r.domains.find((d) => d.domain === "xss");
-  assert.deepEqual(
-    xss.relationships.map((rel) => `${rel.role}:#${rel.id}`),
-    ["reserved_intent:#803"],
-  );
-  assert.match(xss.relationships[0].label, /Intent #803/);
-
-  const refs = {
-    intents: [
-      { id: 801, kind: "intent", state: "done", summary: "Verify JWT signature validation" },
-      { id: 803, kind: "intent", state: "running", summary: "Probe reflected XSS in search q" },
-      { id: 899, kind: "intent", state: "done", summary: "General recon" },
-    ],
-    facts: [{ id: 902, kind: "fact", state: "active", summary: "No debug endpoints exposed" }],
-    findings: [{ id: 901, kind: "finding", state: "confirmed", summary: "Forged JWT accepted by /admin" }],
-  };
-
-  const refMap = buildAssetRefRelationshipMap(r, refs);
-  assert.equal(refMap.intentLinks[801][0].relation, "covers");
-  assert.equal(refMap.intentLinks[801][0].domainLabel, "Authentication");
-  assert.equal(refMap.intentLinks[801][0].claimId, 70);
-  assert.equal(refMap.intentLinks[803][0].relation, "reserves");
-  assert.equal(refMap.intentLinks[803][0].domainLabel, "XSS");
-  assert.equal(refMap.intentLinks[899], undefined);
-  assert.equal(refMap.factLinks[902][0].relation, "evidence_for");
-  assert.equal(refMap.findingLinks[901][0].relation, "evidence_for");
-});
-
-test("fetchAllDomainCoverageInputs skips API calls when flag is off and honors server enabled=false", async () => {
-  let calls = 0;
-  const fakeApi = {
-    taskCoverageClaims: async () => {
-      calls++;
-      return { enabled: true, claims: [], total: 0, page: 1, page_size: 100, has_more: false };
-    },
-    taskCoverageGaps: async () => {
-      calls++;
-      return { enabled: true, gaps: [], total: 0, page: 1, page_size: 100, has_more: false };
-    },
-  };
-
-  const offRes = await fetchAllDomainCoverageInputs("10", fakeApi, {
-    coverageEnabled: true,
-    domainCoverageEnabled: false,
-  });
-  assert.equal(offRes.enabled, false);
-  assert.equal(calls, 0);
-
-  const serverOffApi = {
-    taskCoverageClaims: async () => ({
-      enabled: false,
-      claims: [],
-      total: 0,
-      page: 1,
-      page_size: 100,
-      has_more: false,
-    }),
-    taskCoverageGaps: async () => ({ enabled: false, gaps: [], total: 0, page: 1, page_size: 100, has_more: false }),
-  };
-  const serverOff = await fetchAllDomainCoverageInputs("10", serverOffApi, {
-    coverageEnabled: true,
-    domainCoverageEnabled: true,
-  });
-  assert.equal(serverOff.enabled, false);
-  assert.deepEqual(serverOff.claims, []);
-  assert.deepEqual(serverOff.gaps, []);
-});
-
-test("buildCoverageGroupLayout puts assets into non-overlapping coverage-state group containers and preserves only existing edges", () => {
-  const company = { key: "c:1", kind: "company", label: "Acme", tested: false, in_scope: false, company_id: 1 };
-  const a1 = makeNode(1, { kind: "service", label: "https://api.example.com" });
-  const a2 = makeNode(2, { kind: "endpoint", label: "https://api.example.com/login" });
-  const renderNodes = [
-    { fold: false, key: company.key, kind: company.kind, node: company },
-    { fold: false, key: a1.key, kind: a1.kind, node: a1 },
-    { fold: false, key: a2.key, kind: a2.kind, node: a2 },
-  ];
-  const renderEdges = [
-    { src: "a:1", dst: "c:1" },
-    { src: "a:2", dst: "a:1" },
-  ];
-  const rollups = buildAssetCoverageRollups({
-    nodes: [company, a1, a2],
-    claims: [makeClaim({ asset_id: 1, domain: "exposure", status: "covered" })],
-    gaps: [makeGap({ asset_id: 2, domain: "xss", status: "untested" })],
-    enabled: true,
-    nowMs: NOW,
-  });
-
-  const layout = buildCoverageGroupLayout(renderNodes, renderEdges, rollups);
-  const groups = layout.groups;
-  assert.deepEqual(
-    groups.map((g) => g.state),
-    ["covered", "untested"],
-  );
-  // Out-of-scope company node stays outside coverage groups.
-  const companyItem = layout.items.find((it) => it.id === "c:1");
-  assert.equal(companyItem.parentGroupId, null);
-  const a1Item = layout.items.find((it) => it.id === "a:1");
-  const a2Item = layout.items.find((it) => it.id === "a:2");
-  assert.equal(a1Item.parentGroupId, "group:covered");
-  assert.equal(a2Item.parentGroupId, "group:untested");
-  // Group containers must not overlap.
-  const [g0, g1] = groups;
-  const overlaps =
-    g0.x < g1.x + g1.width && g1.x < g0.x + g0.width && g0.y < g1.y + g1.height && g1.y < g0.y + g0.height;
-  assert.equal(overlaps, false);
-  // Exact existing edges only — zero invented edges.
-  assert.deepEqual(layout.edges, renderEdges);
-});
-
-// ---- Cycle 2: React component & tab integration tests ----
 function transpile(relPath) {
   return ts.transpileModule(readFileSync(new URL(relPath, import.meta.url), "utf8"), {
     compilerOptions: {
@@ -672,22 +257,26 @@ function textOf(node) {
   return textOf(node.props?.children);
 }
 
-function translateTest(key, vars) {
-  if (key.startsWith("app.")) {
-    const raw = appMessages.en[key.slice(4)] ?? key;
-    if (!vars) return raw;
-    return raw.replace(/\{(\w+)\}/g, (_m, k) => (k in vars ? String(vars[k]) : `{${k}}`));
-  }
-  return key;
+function translateTest(locale = "en") {
+  const table = locale === "zh" ? appMessages.zh : appMessages.en;
+  return (key, vars) => {
+    if (key.startsWith("app.")) {
+      const raw = table[key.slice(4)] ?? key;
+      if (!vars) return raw;
+      return raw.replace(/\{(\w+)\}/g, (_m, k) => (k in vars ? String(vars[k]) : `{${k}}`));
+    }
+    return key;
+  };
 }
 
-function mountAssetCoverageComponent() {
+function mountAssetCoverageComponent({ locale = "en", fitViewSpy = () => undefined } = {}) {
   const helpers = makeReact();
+  const tFn = translateTest(locale);
   const extra = {
     "@/lib/asset-coverage-graph": assetCoverageModule,
     "@/lib/domain-coverage": domainCoverageModule,
-    "@/i18n": { useI18n: () => ({ t: translateTest, locale: "en" }) },
-    "@/i18n/runtime": { translate: translateTest },
+    "@/i18n": { useI18n: () => ({ t: tFn, locale }) },
+    "@/i18n/runtime": { translate: tFn },
     "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
     "@xyflow/react": {
       Background: "Background",
@@ -697,6 +286,7 @@ function mountAssetCoverageComponent() {
       Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
       ReactFlow: "ReactFlow",
       ReactFlowProvider: "ReactFlowProvider",
+      useReactFlow: () => ({ fitView: fitViewSpy }),
       useNodesState: (initial) => {
         const [val, setVal] = helpers.react.useState(initial);
         return [val, setVal, () => undefined];
@@ -713,326 +303,629 @@ function mountAssetCoverageComponent() {
     react: helpers.react,
     extra,
   });
-  return { ui, helpers };
+  return { ui, helpers, tFn };
 }
 
-test("CoverageGroupNode renders a large rounded thick-bordered container with dark-mode support", () => {
-  const { ui, helpers } = mountAssetCoverageComponent();
-  helpers.begin();
-  const tree = ui.CoverageGroupNode({
-    data: {
-      group: {
-        id: "group:covered",
-        state: "covered",
-        x: 0,
-        y: 0,
-        width: 620,
-        height: 300,
-        assetCount: 2,
-        coveredSum: 4,
-        denominatorSum: 4,
-        approvedNASum: 1,
-        inFlightSum: 0,
-        retryBlockedSum: 0,
-      },
-    },
-  });
-  const container = walk(tree).find((n) => n.props?.["data-coverage-group"] === "covered");
-  assert.ok(container, "coverage group container renders");
-  assert.match(container.props.className, /rounded-3xl/);
-  assert.match(container.props.className, /border-\[4px\]/);
-  assert.match(container.props.className, /border-emerald-500/);
-  assert.match(container.props.className, /dark:border-emerald-400/);
-  const text = textOf(container);
-  assert.match(text, /Covered/);
-  assert.match(text, /2 assets/);
-  assert.match(text, /4\/4/);
+test("deriveAssetCoverageState and getBlockedRetryStatus enforce exact precedence and mixed retry semantics", () => {
+  assert.deepEqual(ASSET_COVERAGE_STATE_ORDER, [
+    "in_flight",
+    "blocked",
+    "partial",
+    "covered",
+    "untested",
+    "not_applicable",
+  ]);
+  assert.equal(
+    deriveAssetCoverageState({
+      totalApplicable: 8,
+      denominator: 8,
+      coveredCount: 1,
+      partialCount: 0,
+      blockedCount: 0,
+      approvedNACount: 0,
+      inFlightCount: 0,
+    }),
+    "partial",
+  );
+  assert.equal(
+    deriveAssetCoverageState({
+      totalApplicable: 8,
+      denominator: 6,
+      coveredCount: 6,
+      partialCount: 0,
+      blockedCount: 0,
+      approvedNACount: 2,
+      inFlightCount: 0,
+    }),
+    "covered",
+  );
+  assert.equal(
+    deriveAssetCoverageState({
+      totalApplicable: 8,
+      denominator: 0,
+      coveredCount: 0,
+      partialCount: 0,
+      blockedCount: 0,
+      approvedNACount: 8,
+      inFlightCount: 0,
+    }),
+    "not_applicable",
+  );
+
+  assert.equal(getBlockedRetryStatus(2, 0), "none");
+  assert.equal(getBlockedRetryStatus(2, 1), "partial");
+  assert.equal(getBlockedRetryStatus(2, 2), "all");
+  assert.equal(getBlockedRetryStatus(0, 0), "none");
+
+  assert.equal(isRetryBlocked("2026-12-15T11:59:59Z", undefined, NOW), true);
+  assert.equal(isRetryBlocked("2026-12-15T12:05:00Z", undefined, NOW), false);
 });
 
-test("AssetCoverageNode shows state border, compact summary, relationship cue, and capped domain badges", () => {
-  const { ui, helpers } = mountAssetCoverageComponent();
-  const node = makeNode(101, { kind: "endpoint", label: "https://api.example.com/v1/orders" });
-  const claims = [
-    makeClaim({
-      id: 1,
-      asset_id: 101,
-      domain: "authentication",
-      status: "covered",
-      outcome: "finding",
-      intent_id: 50,
-      evidence_node_id: 90,
-      evidence_kind: "finding",
-    }),
-    makeClaim({ id: 2, asset_id: 101, domain: "access_control", status: "partial", intent_id: 51 }),
-    makeClaim({
-      id: 3,
-      asset_id: 101,
-      domain: "file_deserialization",
-      status: "not_applicable",
-      approval_state: "approved",
-      approved_by: "ARTIFEX",
-    }),
-  ];
-  const gaps = [
-    makeGap({ asset_id: 101, domain: "access_control", status: "partial" }),
-    makeGap({ asset_id: 101, domain: "xss", status: "untested" }),
-    makeGap({ asset_id: 101, domain: "injection", status: "untested" }),
-    makeGap({ asset_id: 101, domain: "ssrf", status: "untested" }),
-  ];
-  const rollup = buildAssetCoverageRollups({ nodes: [node], claims, gaps, enabled: true, nowMs: NOW }).get(101);
-
-  helpers.begin();
-  const tree = ui.AssetCoverageNode({
-    data: { node, rollup, kindLabel: "Endpoint", iconBg: "bg-rose-500", Icon: "Link2" },
-    selected: false,
-  });
-  const card = walk(tree).find((n) => n.props?.["data-asset-node"] === "101");
-  assert.ok(card);
-  assert.equal(card.props["data-coverage-state"], "partial");
-  assert.match(card.props.className, /border-2/);
-  assert.match(card.props.className, /border-amber-500/);
-  assert.match(card.props.className, /dark:border-amber-400/);
-
-  const summary = walk(tree).find((n) => n.props?.["data-coverage-summary"] === "true");
-  assert.match(textOf(summary), /1\/5 · 1 N\/A/);
-
-  const badges = walk(tree).filter((n) => n.props?.["data-domain-badge"]);
-  assert.equal(badges.length, assetCoverageModule.MAX_CARD_DOMAIN_BADGES);
-  assert.match(textOf(card), /\+2 more/);
-});
-
-test("AssetCoverageGraph places group nodes before child asset nodes, renders 6-state legend, and preserves exact edges", () => {
-  const { ui, helpers } = mountAssetCoverageComponent();
-  const a1 = makeNode(1, { kind: "service", label: "https://api.example.com" });
-  const a2 = makeNode(2, { kind: "endpoint", label: "https://api.example.com/login" });
-  const renderNodes = [
-    { fold: false, key: a1.key, kind: a1.kind, node: a1 },
-    { fold: false, key: a2.key, kind: a2.kind, node: a2 },
-  ];
-  const renderEdges = [{ src: "a:2", dst: "a:1" }];
-  const rollups = buildAssetCoverageRollups({
-    nodes: [a1, a2],
-    claims: [makeClaim({ asset_id: 1, domain: "exposure", status: "covered" })],
-    gaps: [
-      makeGap({
-        asset_id: 2,
-        domain: "xss",
-        status: "untested",
-        in_flight: true,
-        reserved: true,
-        reserved_intent_id: 77,
-      }),
-    ],
-    enabled: true,
-    nowMs: NOW,
-  });
-
-  helpers.begin();
-  const tree = ui.AssetCoverageGraph({
-    renderNodes,
-    renderEdges,
-    rollups,
-    inScopeCount: 2,
-    totalCount: 2,
-    loading: false,
-    truncated: false,
-    onRefresh: () => undefined,
-    onSelectAsset: () => undefined,
-    onSelectFold: () => undefined,
-  });
-
-  const legend = walk(tree).find((n) => n.props?.["data-coverage-legend"] === "true");
-  assert.ok(legend, "coverage-state legend renders");
-  const legendText = textOf(legend);
-  for (const label of [/In-flight/, /Blocked \/ Retry/, /Partial/, /Covered/, /Untested/, /N\/A/]) {
-    assert.match(legendText, label);
+test("large scope (>20 assets and >1000 applicable pairs) shows exact server counts, no false Covered, and explicit pagination without FOLD_LIMIT omission", () => {
+  // 135 endpoints * 8 domains = 1,080 applicable pairs.
+  const nodes = [];
+  const allSummaries = [];
+  for (let i = 1; i <= 135; i++) {
+    nodes.push(makeNode(i));
+    if (i <= 31) {
+      // 1 covered + 7 untested -> must stay partial (1/8), never falsely covered.
+      allSummaries.push(
+        makeSummary(i, {
+          state: "partial",
+          total_applicable: 8,
+          denominator: 8,
+          covered_count: 1,
+          untested_count: 7,
+          claimed_domain_count: 1,
+          claim_record_count: 1,
+          domains: [
+            makeChip("authentication", "covered"),
+            ...ENDPOINT_DOMAINS.slice(1).map((d) => makeChip(d, "untested")),
+          ],
+        }),
+      );
+    } else if (i === 32) {
+      allSummaries.push(
+        makeSummary(i, {
+          state: "covered",
+          total_applicable: 8,
+          denominator: 6,
+          covered_count: 6,
+          approved_na_count: 2,
+          untested_count: 0,
+          claimed_domain_count: 8,
+          claim_record_count: 9,
+          finding_domain_count: 1,
+        }),
+      );
+    } else {
+      allSummaries.push(makeSummary(i, { state: "untested" }));
+    }
   }
 
-  const rf = walk(tree).find((n) => n.type === "ReactFlow");
-  assert.ok(rf, "ReactFlow graph renders");
-  const rfNodes = rf.props.nodes;
-  const firstChildIdx = rfNodes.findIndex((n) => n.parentId);
-  const lastGroupIdx = rfNodes.reduce((acc, n, i) => (n.type === "coverageGroup" ? i : acc), -1);
-  assert.ok(lastGroupIdx >= 0 && firstChildIdx > lastGroupIdx, "all parent group nodes precede their child nodes");
-  assert.equal(rf.props.edges.length, 1);
-  assert.equal(rf.props.edges[0].id, "a:2->a:1");
+  const stateTotals = computeStateTotals(allSummaries);
+  const totalPairs = stateTotals.reduce((acc, s) => acc + s.total_applicable, 0);
+  assert.equal(totalPairs, 1080);
+
+  // Page 1 bounded by DEFAULT_GROUP_PAGE_SIZE (24 per state).
+  const groupedFull = groupAssetsByState(allSummaries);
+  const page1ByState = {
+    ...emptyLoadedByState(),
+    partial: groupedFull.partial.slice(0, DEFAULT_GROUP_PAGE_SIZE),
+    covered: groupedFull.covered,
+    untested: groupedFull.untested.slice(0, DEFAULT_GROUP_PAGE_SIZE),
+  };
+
+  const layout1 = buildCoverageGroupLayout({
+    graphNodes: nodes,
+    graphEdges: [],
+    coverageStatus: "ready",
+    stateTotals,
+    loadedByState: page1ByState,
+    stateHasMore: { partial: true, untested: true, covered: false },
+    pageSize: DEFAULT_GROUP_PAGE_SIZE,
+  });
+
+  const partialGroup = layout1.groups.find((g) => g.state === "partial");
+  const untestedGroup = layout1.groups.find((g) => g.state === "untested");
+  const coveredGroup = layout1.groups.find((g) => g.state === "covered");
+  assert.equal(partialGroup.assetCount, 31, "partial group reports full 31 count, not FOLD_LIMIT=20 or page size 24");
+  assert.equal(partialGroup.loadedCount, 24);
+  assert.equal(untestedGroup.assetCount, 103);
+  assert.equal(coveredGroup.assetCount, 1);
+
+  // Unloaded in-scope assets in paged groups must NOT leak into context nodes outside groups!
+  const contextItems = layout1.items.filter((it) => it.kind === "asset" && it.parentGroupId === null);
+  assert.equal(contextItems.length, 0);
+
+  // Explicit pager nodes exist for paged groups with exact remaining counts.
+  const partialPager = layout1.items.find((it) => it.kind === "pager" && it.state === "partial");
+  assert.ok(partialPager);
+  assert.equal(partialPager.loadedCount, 24);
+  assert.equal(partialPager.totalCount, 31);
+  assert.equal(partialPager.remainingCount, 7);
+  assert.equal(partialPager.nextBatchCount, 7);
+
+  // Load page 2 of partial and merge: all 31 partial assets are rendered with zero omissions/duplicates.
+  const mergedPartial = mergeLoadedStateAssets(
+    page1ByState.partial,
+    groupedFull.partial.slice(DEFAULT_GROUP_PAGE_SIZE),
+  );
+  assert.equal(mergedPartial.length, 31);
+  const layout2 = buildCoverageGroupLayout({
+    graphNodes: nodes,
+    graphEdges: [],
+    coverageStatus: "ready",
+    stateTotals,
+    loadedByState: { ...page1ByState, partial: mergedPartial },
+    stateHasMore: { partial: false, untested: true, covered: false },
+    pageSize: DEFAULT_GROUP_PAGE_SIZE,
+  });
+  const partialAssetsAfter = layout2.items.filter((it) => it.kind === "asset" && it.parentGroupId === "group:partial");
+  assert.equal(partialAssetsAfter.length, 31);
+  assert.equal(
+    layout2.items.some((it) => it.kind === "pager" && it.state === "partial"),
+    false,
+    "pager disappears once all assets in group are loaded",
+  );
+  // Every partial asset still shows 1/8, never falsely Covered!
+  for (const item of partialAssetsAfter) {
+    assert.equal(item.summary.state, "partial");
+    assert.equal(formatAssetCoverageCompactSummary(item.summary), "1/8");
+  }
 });
 
-test("AssetDomainBreakdown renders per-domain statuses and explicit claim/intent/evidence relationships, and omits when flag off", () => {
-  const { ui, helpers } = mountAssetCoverageComponent();
-  const node = makeNode(101);
-  const claims = [
-    makeClaim({
-      id: 70,
-      asset_id: 101,
-      domain: "authentication",
-      status: "covered",
-      outcome: "finding",
-      intent_id: 801,
-      intent_summary: "Verify JWT signature validation",
-      evidence_node_id: 901,
-      evidence_kind: "finding",
-      evidence_summary: "Forged JWT accepted",
-      method: "Tampered alg=none token",
-    }),
-  ];
-  const gaps = [
-    makeGap({
-      asset_id: 101,
-      domain: "xss",
-      status: "untested",
-      in_flight: true,
-      reserved: true,
-      reserved_intent_id: 803,
-      reserved_intent_summary: "Probe reflected XSS",
-      reserved_intent_state: "running",
-    }),
-  ];
-  const rollup = buildAssetCoverageRollups({ nodes: [node], claims, gaps, enabled: true, nowMs: NOW }).get(101);
-  const refs = {
-    intents: [
-      { id: 801, kind: "intent", state: "done", summary: "Verify JWT signature validation" },
-      { id: 803, kind: "intent", state: "running", summary: "Probe reflected XSS" },
+test("card and sheet agree on blocked retry badges (none, mixed, all), N/A approval rules, and accurate record vs domain labels", () => {
+  const { ui, helpers, tFn } = mountAssetCoverageComponent();
+
+  const allRetrySummary = makeSummary(10, {
+    state: "blocked",
+    blocked_count: 2,
+    retry_blocked_count: 2,
+    claimed_domain_count: 2,
+    claim_record_count: 3,
+    intent_count: 2,
+    finding_domain_count: 1,
+    domains: [makeChip("injection", "retry_blocked"), makeChip("ssrf", "retry_blocked")],
+  });
+  const mixedRetrySummary = makeSummary(11, {
+    state: "blocked",
+    blocked_count: 2,
+    retry_blocked_count: 1,
+    domains: [makeChip("injection", "retry_blocked"), makeChip("xss", "blocked")],
+  });
+  const activeBlockedSummary = makeSummary(12, {
+    state: "blocked",
+    blocked_count: 2,
+    retry_blocked_count: 0,
+    domains: [makeChip("injection", "blocked"), makeChip("xss", "blocked")],
+  });
+
+  assert.equal(ui.formatAssetStateBadgeLabel(allRetrySummary, tFn), "Retry ready");
+  assert.equal(ui.formatAssetStateBadgeLabel(mixedRetrySummary, tFn), "Blocked · 1/2 retry");
+  assert.equal(ui.formatAssetStateBadgeLabel(activeBlockedSummary, tFn), "Blocked");
+
+  // Card displays explicit record vs domain labels.
+  helpers.begin();
+  const cardTree = ui.AssetCoverageNode({
+    data: {
+      node: makeNode(10),
+      summary: allRetrySummary,
+      coverageStatus: "ready",
+      kindLabel: "Endpoint",
+      iconBg: "bg-rose-500",
+      Icon: "Link2",
+    },
+  });
+  const cardText = textOf(cardTree);
+  assert.match(cardText, /Retry ready/);
+  assert.match(cardText, /3 claim records/);
+  assert.match(cardText, /2 linked intents/);
+  assert.match(cardText, /1 finding domain/);
+
+  // Sheet header badge and breakdown agree with mixed retry card and enforce approved_by AND approved_at!
+  const detail = {
+    enabled: true,
+    in_scope: true,
+    asset_id: 11,
+    summary: mixedRetrySummary,
+    domains: [
+      {
+        domain: "injection",
+        label: "Injection",
+        base_status: "retry_blocked",
+        effective_status: "retry_blocked",
+        retryable: true,
+        claim: makeClaim({
+          id: 41,
+          asset_id: 11,
+          domain: "injection",
+          status: "blocked",
+          reason: "WAF 429 expired",
+          blocked_until: "2026-12-15T11:00:00Z",
+        }),
+        all_claims: [
+          makeClaim({ id: 41, asset_id: 11, domain: "injection", status: "blocked" }),
+          makeClaim({ id: 40, asset_id: 11, domain: "injection", status: "partial" }),
+        ],
+      },
+      {
+        domain: "business_logic",
+        label: "Business Logic",
+        base_status: "untested",
+        effective_status: "pending_na",
+        pending_na: true,
+        claim: makeClaim({
+          id: 42,
+          asset_id: 11,
+          domain: "business_logic",
+          status: "not_applicable",
+          approval_state: "approved",
+          approved_by: "ARTIFEX",
+          // Missing approved_at -> must render as pending approval, never approved!
+          reason: "stateless",
+        }),
+      },
+      {
+        domain: "file_deserialization",
+        label: "File & Deserialization",
+        base_status: "not_applicable",
+        effective_status: "not_applicable",
+        claim: makeClaim({
+          id: 43,
+          asset_id: 11,
+          domain: "file_deserialization",
+          status: "not_applicable",
+          approval_state: "approved",
+          approved_by: "ARTIFEX",
+          approved_at: "2026-12-15T10:30:00Z",
+          reason: "no uploads",
+        }),
+      },
     ],
-    facts: [],
-    findings: [{ id: 901, kind: "finding", state: "confirmed", summary: "Forged JWT accepted" }],
+  };
+
+  // buildDomainRelationships enforces approved_by AND approved_at on N/A labels.
+  const pendingRels = buildDomainRelationships(detail.domains[1]);
+  assert.match(pendingRels[0].label, /pending approval/);
+  const approvedRels = buildDomainRelationships(detail.domains[2]);
+  assert.match(approvedRels[0].label, /approved/);
+  assert.doesNotMatch(approvedRels[0].label, /pending approval/);
+
+  helpers.begin();
+  const sheetTree = ui.AssetDomainBreakdown({ enabled: true, detail, refs: { intents: [], facts: [], findings: [] } });
+  const sheetText = textOf(sheetTree);
+  assert.match(sheetText, /Blocked · 1\/2 retry/);
+  assert.match(sheetText, /\+1 additional claim record/);
+
+  const refMap = buildAssetRefRelationshipMap(detail, { intents: [], facts: [], findings: [] });
+  assert.deepEqual(refMap, { intentLinks: {}, factLinks: {}, findingLinks: {} });
+});
+
+test("CJK row-height estimation accounts for full-width characters and keeps stacked rows non-overlapping", () => {
+  const latinWidth = estimateTextWidthPx("XSS");
+  const cjkWidth = estimateTextWidthPx("跨站腳本攻擊");
+  assert.ok(cjkWidth > latinWidth * 2, "CJK width estimate must exceed Latin width");
+
+  const cjkSummary = makeSummary(1, {
+    state: "partial",
+    covered_count: 1,
+    claim_record_count: 3,
+    intent_count: 2,
+    finding_domain_count: 1,
+    domains: [
+      makeChip("authentication", "covered", { label: "身分驗證與工作階段管理" }),
+      makeChip("access_control", "partial", { label: "存取控制與權限檢查" }),
+      makeChip("file_deserialization", "blocked", { label: "檔案上傳與反序列化" }),
+      makeChip("business_logic", "untested", { label: "商業邏輯與流程驗證" }),
+      makeChip("xss", "untested", { label: "跨站腳本" }),
+    ],
+  });
+  const enHeight = estimateAssetCardHeight(cjkSummary, { locale: "en" });
+  const zhHeight = estimateAssetCardHeight(cjkSummary, { locale: "zh" });
+  assert.ok(zhHeight > enHeight, `zh card height (${zhHeight}) must exceed en card height (${enHeight})`);
+
+  const nodes = [1, 2, 3, 4, 5].map((id) => makeNode(id));
+  const summaries = nodes.map((n) => ({ ...cjkSummary, asset_id: n.asset_id }));
+  const layout = buildCoverageGroupLayout({
+    graphNodes: nodes,
+    graphEdges: [],
+    coverageStatus: "ready",
+    stateTotals: computeStateTotals(summaries),
+    loadedByState: { ...emptyLoadedByState(), partial: summaries },
+    locale: "zh",
+  });
+  const cards = layout.items.filter((it) => it.kind === "asset");
+  const row0 = cards[0];
+  const row1 = cards[3];
+  assert.ok(row1.y >= row0.y + row0.height, "row 1 must start below row 0 estimated height");
+});
+
+test("AssetCoverageGraph preserves ReactFlow instance and viewport across coverage refreshes", () => {
+  let fitViewCalls = 0;
+  const { ui, helpers } = mountAssetCoverageComponent({
+    fitViewSpy: () => {
+      fitViewCalls++;
+    },
+  });
+
+  const nodes = [makeNode(1), makeNode(2)];
+  const s1 = [makeSummary(1, { state: "untested" }), makeSummary(2, { state: "untested" })];
+  const baseProps = {
+    taskId: "42",
+    graphNodes: nodes,
+    graphEdges: [{ src: "a:2", dst: "a:1" }],
+    coverageStatus: "ready",
+    stateTotals: computeStateTotals(s1),
+    loadedByState: groupAssetsByState(s1),
+    stateHasMore: {},
+    loadingStates: {},
+    stateErrors: {},
+    totalAssets: 2,
+    inScopeCount: 2,
+    loading: false,
+    coverageError: null,
+    graphError: null,
+    onRefresh: () => undefined,
+    onRetryCoverage: () => undefined,
+    onSelectAsset: () => undefined,
+    onLoadMoreState: () => undefined,
   };
 
   helpers.begin();
-  const offTree = ui.AssetDomainBreakdown({ enabled: false, rollup, refs });
-  assert.equal(offTree, null, "flag-off omits domain breakdown");
+  const tree1 = ui.AssetCoverageGraph(baseProps);
+  helpers.drain();
+  const rf1 = walk(tree1).find((n) => n.type === "ReactFlow");
+  assert.ok(rf1);
+  assert.equal(rf1.props.key, undefined, "ReactFlow must not carry a data-dependent key that forces remount");
 
-  helpers.begin();
-  const onTree = ui.AssetDomainBreakdown({ enabled: true, rollup, refs });
-  const section = walk(onTree).find((n) => n.props?.["data-asset-domain-breakdown"] === "true");
-  assert.ok(section);
-  const text = textOf(section);
-  assert.match(text, /Authentication/);
-  assert.match(text, /XSS/);
-  assert.match(text, /Claim #70/);
-  assert.match(text, /Intent #801/);
-  assert.match(text, /Finding #901/);
-  assert.match(text, /Intent #803/);
-  assert.match(text, /Tampered alg=none token/);
-});
-
-test("CoverageGraphTab respects feature flags and keeps DomainCoveragePanel behavior unchanged", () => {
-  const helpers = makeReact();
-  let claimsCalls = 0;
-  let gapsCalls = 0;
-  const tabMod = loadComponent("../app/(main)/function/tasks/detail/_tabs/coverage-graph-tab.tsx", {
-    react: helpers.react,
+  // Run ViewportFitController on initial non-empty render -> fitView called once.
+  const ctrl1 = walk(tree1).find((n) => typeof n.type === "function" && n.type.name === "ViewportFitController");
+  assert.ok(ctrl1);
+  const ctrlHelpers = makeReact();
+  const ctrlUi = loadComponent("../components/asset-coverage-graph.tsx", {
+    react: ctrlHelpers.react,
     extra: {
       "@/lib/asset-coverage-graph": assetCoverageModule,
       "@/lib/domain-coverage": domainCoverageModule,
-      "@/components/asset-coverage-graph": {
-        AssetCoverageGraph: "AssetCoverageGraph",
-        AssetDomainBreakdown: "AssetDomainBreakdown",
-        COVERAGE_STATE_META: {},
-      },
-      "./domain-coverage-panel": { DomainCoveragePanel: "DomainCoveragePanel" },
-      "@/lib/api": {
-        api: {
-          taskCoverageGraph: async () => ({ nodes: [], edges: [] }),
-          taskCoverageClaims: async () => {
-            claimsCalls++;
-            return { enabled: true, claims: [], total: 0, page: 1, page_size: 100, has_more: false };
-          },
-          taskCoverageGaps: async () => {
-            gapsCalls++;
-            return { enabled: true, gaps: [], total: 0, page: 1, page_size: 100, has_more: false };
-          },
-          taskAssetRefs: async () => ({ intents: [], facts: [], findings: [] }),
-        },
-      },
-      "@/i18n": { useI18n: () => ({ t: translateTest, locale: "en" }) },
-      "@/i18n/runtime": { translate: translateTest },
+      "@/i18n": { useI18n: () => ({ t: translateTest("en"), locale: "en" }) },
+      "@/i18n/runtime": { translate: translateTest("en") },
       "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
+      "@xyflow/react": {
+        Background: "Background",
+        BackgroundVariant: { Dots: "dots" },
+        Controls: "Controls",
+        Handle: "Handle",
+        Position: { Top: "top", Bottom: "bottom" },
+        ReactFlow: "ReactFlow",
+        ReactFlowProvider: "ReactFlowProvider",
+        useReactFlow: () => ({ fitView: () => fitViewCalls++ }),
+        useNodesState: (init) => [init, () => undefined, () => undefined],
+        useEdgesState: (init) => [init, () => undefined, () => undefined],
+      },
+      "@xyflow/react/dist/style.css": {},
       "lucide-react": new Proxy({}, { get: (_t, key) => String(key) }),
     },
   });
+  ctrlHelpers.begin();
+  const innerTree1 = ctrlUi.AssetCoverageGraph(baseProps);
+  const fitNode1 = walk(innerTree1).find(
+    (n) => typeof n.type === "function" && n.type.name === "ViewportFitController",
+  );
+  fitNode1.type(fitNode1.props);
+  ctrlHelpers.drain();
+  assert.equal(fitViewCalls, 1, "initial non-empty load fits viewport once");
 
-  // Flag OFF: no DomainCoveragePanel, no AssetCoverageGraph, no claims/gaps requests.
-  helpers.begin();
-  const offTree = tabMod.CoverageGraphTab({
-    taskId: "10",
-    coverageEnabled: true,
-    domainCoverageEnabled: false,
+  // Refresh with updated coverage states: ReactFlow stays mounted and fitView is NOT called again!
+  const s2 = [
+    makeSummary(1, { state: "covered", covered_count: 8, untested_count: 0 }),
+    makeSummary(2, { state: "partial", covered_count: 2, untested_count: 6 }),
+  ];
+  ctrlHelpers.begin();
+  const innerTree2 = ctrlUi.AssetCoverageGraph({
+    ...baseProps,
+    stateTotals: computeStateTotals(s2),
+    loadedByState: groupAssetsByState(s2),
   });
+  const fitNode2 = walk(innerTree2).find(
+    (n) => typeof n.type === "function" && n.type.name === "ViewportFitController",
+  );
+  fitNode2.type(fitNode2.props);
+  ctrlHelpers.drain();
+  assert.equal(fitViewCalls, 1, "coverage refresh must preserve user viewport without calling fitView again");
+});
+
+test("CoverageGraphTab uses independent loading, explicit loading/error fallback without blanking, and keeps classic flag-off path intact", async () => {
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  function makeTab(apiImpl) {
+    const helpers = makeReact();
+    const tabMod = loadComponent("../app/(main)/function/tasks/detail/_tabs/coverage-graph-tab.tsx", {
+      react: helpers.react,
+      extra: {
+        "@/lib/asset-coverage-graph": assetCoverageModule,
+        "@/lib/domain-coverage": domainCoverageModule,
+        "@/components/asset-coverage-graph": {
+          AssetCoverageGraph: "AssetCoverageGraph",
+          AssetDomainBreakdown: "AssetDomainBreakdown",
+          COVERAGE_STATE_META: {},
+          formatAssetStateBadgeLabel: () => "Covered",
+        },
+        "./domain-coverage-panel": { DomainCoveragePanel: "DomainCoveragePanel" },
+        "@/lib/api": { api: apiImpl },
+        "@/i18n": { useI18n: () => ({ t: translateTest("en"), locale: "en" }) },
+        "@/i18n/runtime": { translate: translateTest("en") },
+        "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
+        "lucide-react": new Proxy({}, { get: (_t, key) => String(key) }),
+      },
+    });
+    return { helpers, tabMod };
+  }
+
+  // 1. Flag OFF: zero calls to taskCoverageAssets or taskCoverageAssetDetail; classic graph only.
+  let assetsCalls = 0;
+  let detailCalls = 0;
+  const off = makeTab({
+    taskCoverageGraph: async () => ({ nodes: [makeNode(1)], edges: [] }),
+    taskCoverageAssets: async () => {
+      assetsCalls++;
+      return { enabled: true, total_assets: 0, state_totals: [], assets: [], total: 0, has_more: false };
+    },
+    taskCoverageAssetDetail: async () => {
+      detailCalls++;
+      return { enabled: true, in_scope: true, asset_id: 1, domains: [] };
+    },
+    taskAssetRefs: async () => ({ intents: [], facts: [], findings: [] }),
+  });
+  off.helpers.begin();
+  const offTree = off.tabMod.CoverageGraphTab({ taskId: "10", coverageEnabled: true, domainCoverageEnabled: false });
   assert.equal(
     walk(offTree).some((n) => n.type === "DomainCoveragePanel"),
     false,
   );
   const offInner = walk(offTree).find((n) => typeof n.type === "function");
-  assert.ok(offInner);
-  helpers.begin();
+  off.helpers.begin();
   const offInnerTree = offInner.type(offInner.props);
-  helpers.drain();
+  off.helpers.drain();
+  await flush();
   assert.equal(
     walk(offInnerTree).some((n) => n.type === "AssetCoverageGraph"),
     false,
   );
-  assert.equal(claimsCalls, 0);
-  assert.equal(gapsCalls, 0);
+  assert.equal(assetsCalls, 0);
+  assert.equal(detailCalls, 0);
 
-  // Flag ON: renders DomainCoveragePanel alongside AssetCoverageGraph and fetches claims/gaps.
-  const helpersOn = makeReact();
-  const tabModOn = loadComponent("../app/(main)/function/tasks/detail/_tabs/coverage-graph-tab.tsx", {
-    react: helpersOn.react,
-    extra: {
-      "@/lib/asset-coverage-graph": assetCoverageModule,
-      "@/lib/domain-coverage": domainCoverageModule,
-      "@/components/asset-coverage-graph": {
-        AssetCoverageGraph: "AssetCoverageGraph",
-        AssetDomainBreakdown: "AssetDomainBreakdown",
-        COVERAGE_STATE_META: {},
-      },
-      "./domain-coverage-panel": { DomainCoveragePanel: "DomainCoveragePanel" },
-      "@/lib/api": {
-        api: {
-          taskCoverageGraph: async () => ({ nodes: [makeNode(1)], edges: [] }),
-          taskCoverageClaims: async () => {
-            claimsCalls++;
-            return {
-              enabled: true,
-              claims: [makeClaim({ asset_id: 1 })],
-              total: 1,
-              page: 1,
-              page_size: 100,
-              has_more: false,
-            };
-          },
-          taskCoverageGaps: async () => {
-            gapsCalls++;
-            return { enabled: true, gaps: [], total: 0, page: 1, page_size: 100, has_more: false };
-          },
-          taskAssetRefs: async () => ({ intents: [], facts: [], findings: [] }),
-        },
-      },
-      "@/i18n": { useI18n: () => ({ t: translateTest, locale: "en" }) },
-      "@/i18n/runtime": { translate: translateTest },
-      "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
-      "lucide-react": new Proxy({}, { get: (_t, key) => String(key) }),
+  // 2. Flag ON: initial state is explicit "loading" (NOT optimistic "ready"), and a failed coverage request
+  // keeps graphNodes visible with coverageStatus="error" instead of blanking the whole graph!
+  let resolveAssets;
+  let rejectAssets;
+  const errCase = makeTab({
+    taskCoverageGraph: async () => ({ nodes: [makeNode(1), makeNode(2)], edges: [{ src: "a:2", dst: "a:1" }] }),
+    taskCoverageAssets: () =>
+      new Promise((res, rej) => {
+        assetsCalls++;
+        resolveAssets = res;
+        rejectAssets = rej;
+      }),
+    taskCoverageAssetDetail: async () => ({ enabled: false, in_scope: false, asset_id: 1, domains: [] }),
+    taskAssetRefs: async () => ({ intents: [], facts: [], findings: [] }),
+  });
+  errCase.helpers.begin();
+  const onTree = errCase.tabMod.CoverageGraphTab({ taskId: "10", coverageEnabled: true, domainCoverageEnabled: true });
+  const onInner = walk(onTree).find((n) => typeof n.type === "function");
+
+  // Render 1 (before promises settle): status must be "loading", never "ready".
+  errCase.helpers.begin();
+  const r1 = onInner.type(onInner.props);
+  errCase.helpers.drain();
+  const g1 = walk(r1).find((n) => n.type === "AssetCoverageGraph");
+  assert.ok(g1);
+  assert.equal(g1.props.coverageStatus, "loading");
+  assert.equal(assetsCalls, 1, "single bounded initial request instead of 20-request waterfall");
+
+  // Now coverage endpoint fails while graph topology succeeded!
+  rejectAssets(new Error("HTTP 500"));
+  await flush();
+  errCase.helpers.begin();
+  const r2 = onInner.type(onInner.props);
+  const g2 = walk(r2).find((n) => n.type === "AssetCoverageGraph");
+  assert.ok(g2);
+  assert.equal(g2.props.coverageStatus, "error");
+  assert.equal(g2.props.graphNodes.length, 2, "failed coverage request must NOT blank the graph");
+  assert.match(g2.props.coverageError, /500/);
+
+  // 3. Server-disabled response (enabled:false) cleanly falls back to classic G6 graph.
+  const srvOff = makeTab({
+    taskCoverageGraph: async () => ({ nodes: [makeNode(1)], edges: [] }),
+    taskCoverageAssets: async () => ({
+      enabled: false,
+      total_assets: 0,
+      state_totals: [],
+      assets: [],
+      total: 0,
+      has_more: false,
+    }),
+    taskAssetRefs: async () => ({ intents: [], facts: [], findings: [] }),
+  });
+  srvOff.helpers.begin();
+  const srvTree = srvOff.tabMod.CoverageGraphTab({ taskId: "11", coverageEnabled: true, domainCoverageEnabled: true });
+  const srvInner = walk(srvTree).find((n) => typeof n.type === "function");
+  srvOff.helpers.begin();
+  srvInner.type(srvInner.props);
+  srvOff.helpers.drain();
+  await flush();
+  srvOff.helpers.begin();
+  const srvAfter = srvInner.type(srvInner.props);
+  assert.equal(
+    walk(srvAfter).some((n) => n.type === "AssetCoverageGraph"),
+    false,
+    "server enabled:false must fall back to classic graph",
+  );
+  void resolveAssets;
+});
+
+test("loading and error fallback layouts place all in-scope nodes in neutral unknown container without mislabeling as untested", () => {
+  const nodes = Array.from({ length: 30 }, (_, idx) => makeNode(idx + 1));
+  const errLayout = buildCoverageGroupLayout({
+    graphNodes: nodes,
+    graphEdges: [{ src: "a:2", dst: "a:1" }],
+    coverageStatus: "error",
+    stateTotals: [],
+    loadedByState: emptyLoadedByState(),
+    unknownVisibleLimit: DEFAULT_GROUP_PAGE_SIZE,
+  });
+  assert.equal(errLayout.groups.length, 1);
+  assert.equal(errLayout.groups[0].kind, "unknown");
+  assert.equal(errLayout.groups[0].unknownStatus, "error");
+  assert.equal(errLayout.groups[0].assetCount, 30);
+  const pager = errLayout.items.find((it) => it.kind === "pager");
+  assert.ok(pager?.isUnknown && pager.remainingCount === 6);
+
+  const { ui, helpers } = mountAssetCoverageComponent();
+  helpers.begin();
+  const errCard = ui.AssetCoverageNode({
+    data: {
+      node: nodes[0],
+      summary: null,
+      coverageStatus: "error",
+      kindLabel: "Endpoint",
+      iconBg: "bg-rose-500",
+      Icon: "Link2",
     },
   });
-  helpersOn.begin();
-  const onTree = tabModOn.CoverageGraphTab({
-    taskId: "10",
-    coverageEnabled: true,
-    domainCoverageEnabled: true,
+  const cardEl = walk(errCard).find((n) => n.props?.["data-asset-node"] === "1");
+  assert.equal(cardEl.props["data-coverage-state"], "unknown");
+  assert.match(textOf(cardEl), /Unknown/);
+  assert.doesNotMatch(textOf(cardEl), /Untested|Covered/);
+
+  // Refresh failure while retaining prior coverage data must place newly discovered unmatched in-scope
+  // nodes into the neutral unknown group instead of mislabeling them as out-of-scope context.
+  const staleNodes = [makeNode(1), makeNode(2)];
+  const priorSummaries = [makeSummary(1, { state: "covered", covered_count: 8, untested_count: 0 })];
+  const staleLayout = buildCoverageGroupLayout({
+    graphNodes: staleNodes,
+    graphEdges: [],
+    coverageStatus: "ready",
+    coverageStale: true,
+    stateTotals: computeStateTotals(priorSummaries),
+    loadedByState: groupAssetsByState(priorSummaries),
+    stateHasMore: {},
   });
-  assert.equal(
-    walk(onTree).some((n) => n.type === "DomainCoveragePanel"),
-    true,
-  );
-  const onInner = walk(onTree).find((n) => typeof n.type === "function");
-  assert.ok(onInner);
-  helpersOn.begin();
-  const onInnerTree = onInner.type(onInner.props);
-  helpersOn.drain();
-  assert.equal(
-    walk(onInnerTree).some((n) => n.type === "AssetCoverageGraph"),
-    true,
-  );
-  assert.ok(claimsCalls > 0, "flag-on fetches coverage claims");
+  const staleItem2 = staleLayout.items.find((it) => it.kind === "asset" && it.id === "a:2");
+  assert.ok(staleItem2);
+  assert.equal(staleItem2.parentGroupId, "group:unknown");
+  assert.equal(staleItem2.coverageStatus, "error");
+});
+
+test("every dcGraph* i18n key in app.ts is referenced in source code (no unused keys)", () => {
+  const sources = [
+    readFileSync(new URL("../components/asset-coverage-graph.tsx", import.meta.url), "utf8"),
+    readFileSync(new URL("../app/(main)/function/tasks/detail/_tabs/coverage-graph-tab.tsx", import.meta.url), "utf8"),
+  ].join("\n");
+  const graphKeys = Object.keys(appMessages.en).filter((k) => k.startsWith("dcGraph"));
+  assert.ok(graphKeys.length > 0);
+  for (const key of graphKeys) {
+    assert.ok(sources.includes(`app.${key}`), `unused i18n key: app.${key}`);
+    assert.ok(typeof appMessages.zh[key] === "string" && appMessages.zh[key].length > 0, `missing zh key: ${key}`);
+  }
 });

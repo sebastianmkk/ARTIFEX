@@ -311,8 +311,15 @@ func apiKeyRouteScopes(method, path string) []string {
 	if len(parts) == 2 && parts[1] == "coverage" {
 		return []string{scopeMCPRead}
 	}
-	if len(parts) == 3 && parts[1] == "coverage" && (parts[2] == "gaps" || parts[2] == "claims") {
+	if len(parts) == 3 && parts[1] == "coverage" && (parts[2] == "gaps" || parts[2] == "claims" || parts[2] == "assets") {
 		return []string{scopeMCPRead}
+	}
+	if len(parts) == 4 && parts[1] == "coverage" && parts[2] == "assets" {
+		aid, err := strconv.ParseInt(parts[3], 10, 64)
+		if err == nil && aid > 0 && strconv.FormatInt(aid, 10) == parts[3] {
+			return []string{scopeMCPRead}
+		}
+		return nil
 	}
 	if len(parts) == 1 || (len(parts) == 2 && (parts[1] == "status" || parts[1] == "report" || parts[1] == "findings")) {
 		return []string{scopeTasksRead, scopeMCPRead}
