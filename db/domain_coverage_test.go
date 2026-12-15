@@ -1711,3 +1711,77 @@ func TestDomainCoverageReservationReacquisitionAfterExpiryPurge(t *testing.T) {
 		t.Fatalf("sibling reservation lost during concurrent purge: rows=%d err=%v", siblingRows, err)
 	}
 }
+
+func TestDomainCoverageNewTaskDefaultAndStoredFalsePreserved(t *testing.T) {
+	d := openDomainCovTestDB(t)
+	as := d.Assets()
+
+	// Omitting both switches on a new task defaults asset + domain coverage ON.
+	defaultTask, err := d.CreateTaskWithOptions("default-domain-on", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(defaultTask.ID) })
+	if !defaultTask.CoverageEnabled || !defaultTask.DomainCoverageEnabled {
+		t.Fatalf("new task defaults = (%v,%v), want (true,true)", defaultTask.CoverageEnabled, defaultTask.DomainCoverageEnabled)
+	}
+	storedDefault, err := d.GetTask(defaultTask.ID)
+	if err != nil || storedDefault == nil || !storedDefault.DomainCoverageEnabled {
+		t.Fatalf("stored default task: %+v err=%v", storedDefault, err)
+	}
+	if !as.DomainCoverageEnabled(defaultTask.ID) {
+		t.Fatal("effective domain coverage must be enabled for new task default")
+	}
+
+	// Explicit false persists and disables the effective switch.
+	offTask, err := d.CreateTaskWithOptions("explicit-domain-off", "goal", TaskCreateOptions{DomainCoverageEnabled: boolPtr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(offTask.ID) })
+	if !offTask.CoverageEnabled || offTask.DomainCoverageEnabled {
+		t.Fatalf("explicit false task flags = (%v,%v), want (true,false)", offTask.CoverageEnabled, offTask.DomainCoverageEnabled)
+	}
+	if as.DomainCoverageEnabled(offTask.ID) {
+		t.Fatal("effective domain coverage must stay disabled for explicit false")
+	}
+
+	// coverage_enabled=false alone forces domain coverage off without needing an explicit false.
+	noCoverageTask, err := d.CreateTaskWithOptions("coverage-disabled", "goal", TaskCreateOptions{CoverageEnabled: boolPtr(false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(noCoverageTask.ID) })
+	if noCoverageTask.CoverageEnabled || noCoverageTask.DomainCoverageEnabled {
+		t.Fatalf("coverage-disabled task flags = (%v,%v), want (false,false)", noCoverageTask.CoverageEnabled, noCoverageTask.DomainCoverageEnabled)
+	}
+	if as.DomainCoverageEnabled(noCoverageTask.ID) {
+		t.Fatal("coverage_enabled=false must disable effective domain coverage")
+	}
+	if _, err := d.CreateTaskWithOptions("contradictory", "goal", TaskCreateOptions{CoverageEnabled: boolPtr(false), DomainCoverageEnabled: boolPtr(true)}); !errors.Is(err, ErrDomainCoverageRequiresCoverage) {
+		t.Fatalf("contradictory flags must fail with ErrDomainCoverageRequiresCoverage, got %v", err)
+	}
+
+	// Schema default is true, but re-applying schema must not backfill existing stored false rows.
+	var columnDefault string
+	if err := d.QueryRow(`SELECT column_default FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='tasks' AND column_name='domain_coverage_enabled'`).Scan(&columnDefault); err != nil || columnDefault != "true" {
+		t.Fatalf("domain_coverage_enabled schema default = %q err=%v, want true", columnDefault, err)
+	}
+	if _, err := d.Exec(`UPDATE tasks SET domain_coverage_enabled=false WHERE id=$1`, defaultTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(schemaSQL); err != nil {
+		t.Fatalf("re-apply schema: %v", err)
+	}
+	preserved, err := d.GetTask(defaultTask.ID)
+	if err != nil || preserved == nil || preserved.DomainCoverageEnabled {
+		t.Fatalf("stored false must survive schema re-apply: %+v err=%v", preserved, err)
+	}
+	if as.DomainCoverageEnabled(defaultTask.ID) {
+		t.Fatal("stored false task must remain effectively disabled after schema re-apply")
+	}
+	stillOff, err := d.GetTask(offTask.ID)
+	if err != nil || stillOff == nil || stillOff.DomainCoverageEnabled {
+		t.Fatalf("explicit false task must remain disabled: %+v err=%v", stillOff, err)
+	}
+}

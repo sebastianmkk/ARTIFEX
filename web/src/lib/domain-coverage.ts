@@ -4,7 +4,7 @@ export const MAX_UI_COVERAGE_PAGE_SIZE = 100;
 export const DEFAULT_UI_COVERAGE_PAGE_SIZE = 20;
 
 export function isEffectiveDomainCoverage(coverageEnabled?: boolean, domainCoverageEnabled?: boolean): boolean {
-  return coverageEnabled !== false && domainCoverageEnabled === true;
+  return coverageEnabled !== false && domainCoverageEnabled !== false;
 }
 
 export function formatCoveragePct(pct: number | null | undefined): string {

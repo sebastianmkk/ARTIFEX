@@ -61,7 +61,7 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // Planner heartbeat interval in seconds.
 	CoverageEnabled       bool                   `json:"coverage_enabled"`        // Asset-coverage flag, fixed at creation and enabled by default.
-	DomainCoverageEnabled bool                   `json:"domain_coverage_enabled"` // Domain-coverage opt-in switch; effective only when coverage_enabled is also true.
+	DomainCoverageEnabled bool                   `json:"domain_coverage_enabled"` // Domain-coverage flag; defaults true for new tasks, effective only when coverage_enabled is also true.
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`

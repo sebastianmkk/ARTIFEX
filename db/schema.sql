@@ -554,7 +554,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
-    domain_coverage_enabled BOOLEAN NOT NULL DEFAULT false,
+    domain_coverage_enabled BOOLEAN NOT NULL DEFAULT true,
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
@@ -589,7 +589,10 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- and exposes add_task_scope/list_untested_assets to agents; false disables all of these (see task_scope.go).
 -- Existing tasks default true. Company links (task_scope kind=company) are independent of this switch.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- Domain coverage defaults ON for new tasks. On older databases ADD COLUMN adds the column with
+-- false so existing tasks are not backfilled; SET DEFAULT true only affects future inserts.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS domain_coverage_enabled BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ALTER COLUMN domain_coverage_enabled SET DEFAULT true;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.

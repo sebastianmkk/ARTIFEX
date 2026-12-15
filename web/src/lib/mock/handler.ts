@@ -1463,6 +1463,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       llm_failover_state: profileIDs.length ? "ready" : "default",
       source_task_ids: sourceTaskIDs,
       company_ids: companyIDs,
+      coverage_enabled: b.coverage_enabled !== false,
+      domain_coverage_enabled: b.domain_coverage_enabled !== false,
     };
     const numericTaskID = nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);

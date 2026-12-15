@@ -164,7 +164,9 @@ type TaskCreateOptions struct {
 	PlanHeartbeatSeconds int
 	// CoverageEnabled controls asset coverage; nil defaults to true so callers unaware of the switch
 	// (orchestration spawn and old APIs) preserve prior behavior. Web task creation may explicitly disable it.
-	CoverageEnabled       *bool
+	CoverageEnabled *bool
+	// DomainCoverageEnabled defaults to true for new tasks when coverage is enabled; explicit false
+	// disables domain-level tracking, tools, and UI. coverage_enabled=false forces it off.
 	DomainCoverageEnabled *bool
 	// InterceptRules are task-level asset rules inserted into task_intercept_rules in the task-creation transaction.
 	InterceptRules []TaskInterceptRuleInput
@@ -238,8 +240,8 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
-	domainCoverageEnabled := opts.DomainCoverageEnabled != nil && *opts.DomainCoverageEnabled
-	if domainCoverageEnabled && !coverageEnabled {
+	domainCoverageEnabled := coverageEnabled && (opts.DomainCoverageEnabled == nil || *opts.DomainCoverageEnabled)
+	if opts.DomainCoverageEnabled != nil && *opts.DomainCoverageEnabled && !coverageEnabled {
 		return nil, ErrDomainCoverageRequiresCoverage
 	}
 	var categoryName string
@@ -403,7 +405,7 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(domain_coverage_enabled,false), first_run_at, deadline_at, COALESCE(auto_redteam,'')`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), COALESCE(domain_coverage_enabled,true), first_run_at, deadline_at, COALESCE(auto_redteam,'')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task

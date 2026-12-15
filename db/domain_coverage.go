@@ -138,14 +138,14 @@ func EffectiveDomainCoverage(coverageEnabled, domainCoverageEnabled bool) bool {
 }
 
 // DomainCoverageEnabled reports the effective domain-coverage switch for a task.
-// Unlike CoverageEnabled, this fails closed so missing/legacy rows never activate writes or queries.
+// Stored false stays disabled; missing values follow the new-task default (true).
 func (s *AssetStore) DomainCoverageEnabled(taskID int64) bool {
 	if s == nil || s.db == nil || taskID <= 0 {
 		return false
 	}
 	var enabled bool
 	err := s.db.QueryRow(
-		`SELECT COALESCE(coverage_enabled, true) AND COALESCE(domain_coverage_enabled, false) FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
+		`SELECT COALESCE(coverage_enabled, true) AND COALESCE(domain_coverage_enabled, true) FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
 		taskID,
 	).Scan(&enabled)
 	return err == nil && enabled
@@ -157,7 +157,7 @@ func DomainCoverageEnabledTx(tx *sql.Tx, taskID int64) (bool, error) {
 	}
 	var enabled bool
 	err := tx.QueryRow(
-		`SELECT COALESCE(coverage_enabled, true) AND COALESCE(domain_coverage_enabled, false) FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
+		`SELECT COALESCE(coverage_enabled, true) AND COALESCE(domain_coverage_enabled, true) FROM tasks WHERE id=$1 AND deleted_at IS NULL`,
 		taskID,
 	).Scan(&enabled)
 	if err == sql.ErrNoRows {

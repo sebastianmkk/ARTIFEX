@@ -61,7 +61,7 @@ export interface Task {
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // Coverage feature switch set at creation, on by default; false disables calculation/display.
-  domain_coverage_enabled?: boolean; // Domain-level coverage opt-in switch; effective only when coverage_enabled is true.
+  domain_coverage_enabled?: boolean; // Domain coverage on by default for new tasks; explicit false or coverage_enabled=false disables it.
 }
 
 export interface TaskCategory {

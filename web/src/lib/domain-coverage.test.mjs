@@ -20,8 +20,11 @@ import {
 
 test("effective domain coverage flag follows coverage_enabled && domain_coverage_enabled", () => {
   assert.equal(isEffectiveDomainCoverage(true, true), true);
+  assert.equal(isEffectiveDomainCoverage(true, undefined), true);
+  assert.equal(isEffectiveDomainCoverage(undefined, undefined), true);
   assert.equal(isEffectiveDomainCoverage(undefined, true), true);
   assert.equal(isEffectiveDomainCoverage(true, false), false);
+  assert.equal(isEffectiveDomainCoverage(false, undefined), false);
   assert.equal(isEffectiveDomainCoverage(false, true), false);
   assert.equal(isEffectiveDomainCoverage(false, false), false);
 });

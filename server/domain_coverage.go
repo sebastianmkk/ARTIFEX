@@ -37,6 +37,9 @@ func (s *Server) seedBuiltinToolByKey(key string) bool {
 func (s *Server) seedDomainCoverageTools() {
 	const flagV1 = "domain_coverage_tools_v1"
 	const flagV2 = "domain_coverage_tools_v2"
+	const flagV3 = "domain_coverage_tools_v3"
+	const spawnDomainDesc = "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default true; set false to disable."
+	const spawnDomainLegacyDesc = "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false."
 	if value, _, _ := s.m.pg.GetSetting(flagV1); value != "true" {
 		if !s.seedBuiltinToolByKey("list_coverage_gaps") {
 			return
@@ -113,7 +116,7 @@ func (s *Server) seedDomainCoverageTools() {
 				if _, exists := props["domain_coverage_enabled"]; !exists {
 					props["domain_coverage_enabled"] = map[string]any{
 						"type":        "boolean",
-						"description": "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.",
+						"description": spawnDomainDesc,
 					}
 					changed = true
 				}
@@ -132,6 +135,21 @@ func (s *Server) seedDomainCoverageTools() {
 			return
 		}
 		_ = s.m.pg.SetSetting(flagV2, "true")
+	}
+
+	if value, _, _ := s.m.pg.GetSetting(flagV3); value != "true" {
+		if row, err := s.m.pg.GetTool("spawn_task"); err == nil && row != nil && row.System {
+			var schema map[string]any
+			if json.Unmarshal(row.Schema, &schema) == nil && schema != nil {
+				prop, _ := objectProperty(schema, "properties")["domain_coverage_enabled"].(map[string]any)
+				if desc, _ := prop["description"].(string); desc == spawnDomainLegacyDesc {
+					prop["description"] = spawnDomainDesc
+					raw, _ := json.Marshal(schema)
+					_, _ = s.m.pg.Exec(`UPDATE tools SET schema=$1::jsonb,updated_at=now() WHERE key='spawn_task' AND system AND schema=$2::jsonb`, string(raw), string(row.Schema))
+				}
+			}
+		}
+		_ = s.m.pg.SetSetting(flagV3, "true")
 	}
 }
 

@@ -276,6 +276,9 @@ func TestAgentDomainCoverageToolsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.DeleteTask(offTask.ID) })
+	if as.DomainCoverageEnabled(offTask.ID) {
+		t.Fatal("explicit domain_coverage_enabled=false must stay effectively disabled")
+	}
 	if _, err := as.AddAgentScope(offTask.ID, "root_domain", suffix, "test", "manual"); err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +286,7 @@ func TestAgentDomainCoverageToolsEndToEnd(t *testing.T) {
 	offPlanner.SetAssetStore(as, as.Companies())
 	offPlanner.SetTaskID(offTask.ID)
 	offPlanner.SetCoverageEnabled(true)
-	offPlanner.SetDomainCoverageEnabled(false)
+	offPlanner.SetDomainCoverageEnabled(as.DomainCoverageEnabled(offTask.ID))
 	for _, tool := range offPlanner.DropCoverageTools(offPlanner.PlannerTools()) {
 		if tool.Name() == "list_coverage_gaps" {
 			t.Fatal("DropCoverageTools must drop list_coverage_gaps when domain coverage is off")
@@ -299,7 +302,7 @@ func TestAgentDomainCoverageToolsEndToEnd(t *testing.T) {
 	offWorker.SetAssetStore(as, as.Companies())
 	offWorker.SetTaskID(offTask.ID)
 	offWorker.SetCoverageEnabled(true)
-	offWorker.SetDomainCoverageEnabled(false)
+	offWorker.SetDomainCoverageEnabled(as.DomainCoverageEnabled(offTask.ID))
 	offRes, err := offWorker.recordFact().Call(context.Background(), json.RawMessage(fmt.Sprintf(`{
 		"summary": "stray coverage while off",
 		"evidence": "200 OK",

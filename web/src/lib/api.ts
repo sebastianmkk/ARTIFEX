@@ -305,7 +305,7 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 is normalized by the backend to 600 seconds (10 minutes).
       coverage_enabled: input.coverageEnabled ?? true, // Enabled by default; false disables asset coverage.
-      ...(input.domainCoverageEnabled !== undefined ? { domain_coverage_enabled: input.domainCoverageEnabled } : {}),
+      domain_coverage_enabled: input.domainCoverageEnabled ?? true, // Enabled by default for new tasks; explicit false hides domain coverage tools/UI.
       intercept_rules: input.interceptRules ?? [], // Task-specific asset interception rules.
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),

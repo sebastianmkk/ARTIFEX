@@ -62,7 +62,7 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled       bool               `json:"coverage_enabled"`        // Asset-coverage feature flag, fixed at creation.
-	DomainCoverageEnabled bool               `json:"domain_coverage_enabled"` // Domain-coverage opt-in flag.
+	DomainCoverageEnabled bool               `json:"domain_coverage_enabled"` // Domain-coverage flag; defaults true for new tasks, false when coverage_enabled is false or explicitly disabled.
 }
 
 // FindingSeverityDTO counts task findings by critical/high/medium/low severity.

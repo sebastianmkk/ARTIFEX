@@ -118,6 +118,73 @@ func TestDomainCoverageToolSchemaMigrationPreservesCustomizations(t *testing.T) 
 		t.Fatalf("v2 migration failed to seed approve_coverage_claim on v1 DB: %+v", apprToolV2)
 	}
 
+	// v3 migration updates the legacy spawn_task default description while preserving custom prose.
+	spawnTool := s.toolSpawnTask()
+	spawnSeedSchema, err := json.Marshal(spawnTool.InputSchema())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.SeedTool(spawnTool.Name(), spawnTool.Description(), spawnSeedSchema, json.RawMessage(`["mainagent"]`)); err != nil {
+		t.Fatalf("seed spawn_task: %v", err)
+	}
+	spawnRow, err := pg.GetTool("spawn_task")
+	if err != nil || spawnRow == nil {
+		t.Fatalf("spawn_task missing: %v", err)
+	}
+	var spawnSchema map[string]any
+	if err := json.Unmarshal(spawnRow.Schema, &spawnSchema); err != nil {
+		t.Fatalf("spawn_task schema: %v", err)
+	}
+	spawnProps, _ := spawnSchema["properties"].(map[string]any)
+	domainProp, _ := spawnProps["domain_coverage_enabled"].(map[string]any)
+	if domainProp == nil {
+		t.Fatal("spawn_task missing domain_coverage_enabled property")
+	}
+	setSpawnDomainDesc := func(desc string) {
+		t.Helper()
+		domainProp["description"] = desc
+		raw, err := json.Marshal(spawnSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pg.Exec(`UPDATE tools SET schema=$1::jsonb WHERE key='spawn_task'`, string(raw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spawnDomainDesc := func() string {
+		t.Helper()
+		row, err := pg.GetTool("spawn_task")
+		if err != nil || row == nil {
+			t.Fatalf("load spawn_task: %v", err)
+		}
+		var schema map[string]any
+		if err := json.Unmarshal(row.Schema, &schema); err != nil {
+			t.Fatal(err)
+		}
+		prop, _ := schema["properties"].(map[string]any)["domain_coverage_enabled"].(map[string]any)
+		desc, _ := prop["description"].(string)
+		return desc
+	}
+	const legacySpawnDomainDesc = "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false."
+	const newSpawnDomainDesc = "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default true; set false to disable."
+	setSpawnDomainDesc(legacySpawnDomainDesc)
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='domain_coverage_tools_v3'`); err != nil {
+		t.Fatal(err)
+	}
+	s.seedDomainCoverageTools()
+	if got := spawnDomainDesc(); got != newSpawnDomainDesc {
+		t.Fatalf("v3 migration did not update legacy spawn_task description: %q", got)
+	}
+	const customSpawnDomainDesc = "CUSTOM DOMAIN COVERAGE DEFAULT DESC"
+	setSpawnDomainDesc(customSpawnDomainDesc)
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='domain_coverage_tools_v3'`); err != nil {
+		t.Fatal(err)
+	}
+	s.seedDomainCoverageTools()
+	if got := spawnDomainDesc(); got != customSpawnDomainDesc {
+		t.Fatalf("v3 migration overwrote custom spawn_task description: %q", got)
+	}
+
 	// Runtime ToolResolve + AugmentTools with DomainCoverageEnabled=false strips coverage, list_coverage_gaps, and approve_coverage_claim.
 	ts := agent.NewToolSet(nil, "planner")
 	base := []actool.CoreTool{ts.AddHintTool(), ts.GraphOverviewTool()}
@@ -1092,5 +1159,140 @@ func TestDomainCoverageEngineQueuedOpenLeaseRenewalWithoutPlannerRounds(t *testi
 		case <-time.After(5 * time.Second):
 			t.Fatal("planner loop did not exit on cancel")
 		}
+	}
+}
+
+func TestDomainCoverageNewTaskDefaultsAPIAndTools(t *testing.T) {
+	s := keyTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.ctx = ctx
+	h := s.Handler()
+	jwtToken := mintTestAdminJWT(t, s.jwtKey)
+
+	createTask := func(name, extra string) TaskDTO {
+		t.Helper()
+		body := fmt.Sprintf(`{"name":%q,"description":"d","goal":"g"%s}`, name, extra)
+		rec := keyRequest(t, h, "POST", "/api/tasks", jwtToken, body)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %s got %d: %s", name, rec.Code, rec.Body.String())
+		}
+		var dto TaskDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		return dto
+	}
+	assertDomainSurface := func(taskID string, wantVisible bool) {
+		t.Helper()
+		covRec := keyRequest(t, h, "GET", "/api/tasks/"+taskID+"/coverage", jwtToken, "")
+		if covRec.Code != 200 {
+			t.Fatalf("coverage %s got %d: %s", taskID, covRec.Code, covRec.Body.String())
+		}
+		if hasDomain := strings.Contains(covRec.Body.String(), `"domain_coverage"`); hasDomain != wantVisible {
+			t.Fatalf("task %s coverage domain_coverage visible=%v, want %v: %s", taskID, hasDomain, wantVisible, covRec.Body.String())
+		}
+		for _, suffix := range []string{"/coverage/gaps", "/coverage/claims"} {
+			rec := keyRequest(t, h, "GET", "/api/tasks/"+taskID+suffix, jwtToken, "")
+			if rec.Code != 200 {
+				t.Fatalf("task %s %s got %d: %s", taskID, suffix, rec.Code, rec.Body.String())
+			}
+			want := fmt.Sprintf(`"enabled":%v`, wantVisible)
+			if !strings.Contains(rec.Body.String(), want) {
+				t.Fatalf("task %s %s missing %s: %s", taskID, suffix, want, rec.Body.String())
+			}
+		}
+	}
+
+	// 1. Omitted flag defaults domain coverage ON for REST-created tasks.
+	defaultDTO := createTask("api-default-domain", "")
+	if !defaultDTO.CoverageEnabled || !defaultDTO.DomainCoverageEnabled {
+		t.Fatalf("default REST task flags = (%v,%v), want (true,true)", defaultDTO.CoverageEnabled, defaultDTO.DomainCoverageEnabled)
+	}
+	if task, ok := s.m.Task(defaultDTO.ID); !ok || !task.EffectiveDomainCoverage() {
+		t.Fatalf("default REST task must be effectively domain-coverage enabled: ok=%v task=%+v", ok, task)
+	}
+	assertDomainSurface(defaultDTO.ID, true)
+
+	// 2. Explicit false persists and hides domain coverage APIs/UI data.
+	explicitOff := createTask("api-explicit-domain-off", `,"domain_coverage_enabled":false`)
+	if !explicitOff.CoverageEnabled || explicitOff.DomainCoverageEnabled {
+		t.Fatalf("explicit false REST task flags = (%v,%v), want (true,false)", explicitOff.CoverageEnabled, explicitOff.DomainCoverageEnabled)
+	}
+	if task, ok := s.m.Task(explicitOff.ID); !ok || task.EffectiveDomainCoverage() {
+		t.Fatalf("explicit false task must not be effectively enabled: ok=%v task=%+v", ok, task)
+	}
+	assertDomainSurface(explicitOff.ID, false)
+
+	// 3. coverage_enabled=false alone disables domain coverage without an explicit false.
+	coverageOff := createTask("api-coverage-off", `,"coverage_enabled":false`)
+	if coverageOff.CoverageEnabled || coverageOff.DomainCoverageEnabled {
+		t.Fatalf("coverage_disabled REST task flags = (%v,%v), want (false,false)", coverageOff.CoverageEnabled, coverageOff.DomainCoverageEnabled)
+	}
+	assertDomainSurface(coverageOff.ID, false)
+
+	// 4. Explicit contradictory flags still rejected.
+	badRec := keyRequest(t, h, "POST", "/api/tasks", jwtToken, `{"name":"api-bad-combo","description":"d","goal":"g","coverage_enabled":false,"domain_coverage_enabled":true}`)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("contradictory flags got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 5. PATCH false hides domain surface; PATCH true restores it.
+	if rec := keyRequest(t, h, "PATCH", "/api/tasks/"+defaultDTO.ID, jwtToken, `{"domain_coverage_enabled":false}`); rec.Code != 200 {
+		t.Fatalf("disable PATCH got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertDomainSurface(defaultDTO.ID, false)
+	if rec := keyRequest(t, h, "PATCH", "/api/tasks/"+defaultDTO.ID, jwtToken, `{"domain_coverage_enabled":true}`); rec.Code != 200 {
+		t.Fatalf("re-enable PATCH got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertDomainSurface(defaultDTO.ID, true)
+
+	// 6. Integration API key tasks follow the same default and explicit false.
+	mcpKey := createTestAPIKey(t, h, jwtToken, "domain-default-key", []string{scopeMCPRead, scopeMCPWrite, scopeTasksWrite})
+	intCreate := func(name, externalID, extra string) TaskDTO {
+		t.Helper()
+		body := fmt.Sprintf(`{"name":%q,"description":"d","goal":"g","external_request_id":%q,"scope":{"targets":[{"kind":"hostname","value":"ex.test"}]}%s}`, name, externalID, extra)
+		rec := keyRequest(t, h, "POST", "/api/tasks", mcpKey, body)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("integration create %s got %d: %s", name, rec.Code, rec.Body.String())
+		}
+		var dto TaskDTO
+		if err := json.Unmarshal(rec.Body.Bytes(), &dto); err != nil {
+			t.Fatal(err)
+		}
+		return dto
+	}
+	intDefault := intCreate("int-default-domain", "req-domain-default-1", "")
+	if !intDefault.CoverageEnabled || !intDefault.DomainCoverageEnabled {
+		t.Fatalf("integration default flags = (%v,%v), want (true,true)", intDefault.CoverageEnabled, intDefault.DomainCoverageEnabled)
+	}
+	intOff := intCreate("int-explicit-domain-off", "req-domain-default-2", `,"domain_coverage_enabled":false`)
+	if !intOff.CoverageEnabled || intOff.DomainCoverageEnabled {
+		t.Fatalf("integration explicit false flags = (%v,%v), want (true,false)", intOff.CoverageEnabled, intOff.DomainCoverageEnabled)
+	}
+	intNoCoverage := intCreate("int-coverage-off", "req-domain-default-3", `,"coverage_enabled":false`)
+	if intNoCoverage.CoverageEnabled || intNoCoverage.DomainCoverageEnabled {
+		t.Fatalf("integration coverage-off flags = (%v,%v), want (false,false)", intNoCoverage.CoverageEnabled, intNoCoverage.DomainCoverageEnabled)
+	}
+
+	// 7. spawn_task tool defaults ON and honors explicit false.
+	spawnTool := s.toolSpawnTask()
+	spawnFresh, err := spawnTool.Call(context.Background(), json.RawMessage(`{"description":"spawn-default-domain","goal":"g"}`), nil)
+	if err != nil || spawnFresh.IsError {
+		t.Fatalf("spawn_task default failed: err=%v res=%s", err, spawnFresh.Flatten())
+	}
+	var spawnedDefaultID string
+	fmt.Sscanf(spawnFresh.Flatten(), "task created: %s", &spawnedDefaultID)
+	if task, ok := s.m.Task(spawnedDefaultID); !ok || !task.EffectiveDomainCoverage() {
+		t.Fatalf("spawn_task default must enable domain coverage: ok=%v task=%+v", ok, task)
+	}
+	spawnOff, err := spawnTool.Call(context.Background(), json.RawMessage(`{"description":"spawn-domain-off","goal":"g","domain_coverage_enabled":false}`), nil)
+	if err != nil || spawnOff.IsError {
+		t.Fatalf("spawn_task explicit false failed: err=%v res=%s", err, spawnOff.Flatten())
+	}
+	var spawnedOffID string
+	fmt.Sscanf(spawnOff.Flatten(), "task created: %s", &spawnedOffID)
+	if task, ok := s.m.Task(spawnedOffID); !ok || task.DomainCoverageEnabled || task.EffectiveDomainCoverage() {
+		t.Fatalf("spawn_task explicit false must disable domain coverage: ok=%v task=%+v", ok, task)
 	}
 }

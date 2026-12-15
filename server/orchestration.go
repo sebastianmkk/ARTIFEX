@@ -263,7 +263,7 @@ func (s *Server) toolSpawnTask(langs ...locale.Lang) actool.CoreTool {
 			"plan_heartbeat_seconds": map[string]any{"type": "integer", "description": locale.Text(locale.First(langs), "Optional planner heartbeat in seconds: if no trigger arrives since the last planning round/task start, wake planning to avoid stalls and supervise workers. Omitted/0 uses the configured default.")},
 			"seed_first_intent":       map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional for simple tasks: create an initial intent from description+goal so a worker starts without waiting for the first planner round. Default false uses the normal plan-then-execute flow.")},
 			"coverage_enabled":        map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional: enable asset coverage tracking (default true).")},
-			"domain_coverage_enabled": map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default false.")},
+			"domain_coverage_enabled": map[string]any{"type": "boolean", "description": locale.Text(locale.First(langs), "Optional: enable domain-level (asset x domain) coverage tracking for the child task. Default true; set false to disable.")},
 		}, "description", "goal"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

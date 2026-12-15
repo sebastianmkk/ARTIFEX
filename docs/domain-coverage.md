@@ -1,12 +1,13 @@
 # Domain-Level Coverage Planning
 
-ARTIFEX supports an opt-in `(asset × domain)` coverage model alongside its existing asset-level coverage.
+ARTIFEX supports a per-task `(asset × domain)` coverage model alongside its existing asset-level coverage, enabled by default for new tasks and opt-out per task.
 
 ## Feature Flag
 
 - Effective gate: `effective = tasks.coverage_enabled && tasks.domain_coverage_enabled`.
-- Existing tasks default to `domain_coverage_enabled = false`, preserving prior v2.3.5 behavior with zero domain-coverage writes or queries.
-- Contradictory configuration (`coverage_enabled = false`, `domain_coverage_enabled = true`) is rejected at creation and runtime update.
+- New tasks default to `domain_coverage_enabled = true`; an explicit `domain_coverage_enabled = false` disables domain-level tools/UI and coverage writes. Existing tasks keep their stored flags: no backfill runs, so tasks previously stored as `false` remain disabled.
+- `coverage_enabled = false` always disables domain coverage (the stored domain flag resolves to `false` when omitted), and does not require an explicit `domain_coverage_enabled = false`.
+- Contradictory configuration (explicit `coverage_enabled = false` with explicit `domain_coverage_enabled = true`) is rejected at creation and runtime update.
 - Disabling domain coverage preserves existing claims for potential re-enable.
 
 ## Schema & Tables
@@ -42,7 +43,7 @@ ARTIFEX supports an opt-in `(asset × domain)` coverage model alongside its exis
 - Archive format version is bumped to `4`.
 - Snapshots include `coverage_claims` and `coverage_reservations`, and collect claim/reservation-referenced assets.
 - Restore remaps `coverage_claims.asset_id`, `coverage_reservations.asset_id`, and nested `exploration_nodes.payload.coverage_targets[].asset_id` against existing assets, preserves `domain_coverage_enabled`, and restores tables in FK-safe order.
-- Older v1–v3 archives restore cleanly with empty claims/reservations and `domain_coverage_enabled = false`; older binaries reject v4 packages rather than silently dropping coverage data.
+- Older v1–v3 archives restore cleanly with empty claims/reservations and `domain_coverage_enabled = false` (legacy payloads have no stored flag, so they are not treated as new tasks); older binaries reject v4 packages rather than silently dropping coverage data.
 
 ## REST APIs & UI
 

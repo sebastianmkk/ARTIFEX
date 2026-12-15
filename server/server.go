@@ -1609,7 +1609,7 @@ type createTaskReq struct {
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // Planner heartbeat seconds; zero/omitted defaults to 600 (10 minutes), also the enforced minimum.
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // Explicit true seeds one intent from description/goals so a worker can start before planning. Omitted/null defaults false; useful for simple CTF tasks needing one work item.
 	CoverageEnabled       *bool    `json:"coverage_enabled,omitempty"`        // Asset coverage defaults true. False disables calculation/display/automatic scope accumulation and hides add_task_scope/list_untested_assets; company associations remain available.
-	DomainCoverageEnabled *bool    `json:"domain_coverage_enabled,omitempty"` // Domain coverage defaults false; requires coverage_enabled=true.
+	DomainCoverageEnabled *bool    `json:"domain_coverage_enabled,omitempty"` // Domain coverage defaults true for new tasks; requires coverage_enabled=true. Explicit false disables domain-level tools/UI.
 	// InterceptRules stores task-local asset interception/allow rules in task_intercept_rules, never the global table.
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
