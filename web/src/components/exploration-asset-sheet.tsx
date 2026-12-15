@@ -124,13 +124,12 @@ export function ExplorationAssetDetailSheet({
       setDetailLoading(false);
       return;
     }
-    const retryVersion = detailRetryTick;
     let cancelled = false;
     setDetailLoading(true);
     api
       .taskCoverageAssetDetail(taskId, assetId)
       .then((d) => {
-        if (!cancelled && retryVersion === detailRetryTick) setDetail(d);
+        if (!cancelled) setDetail(d);
       })
       .catch((err) => {
         if (!cancelled) setDetailError(err instanceof Error && err.message ? err.message : "failed");

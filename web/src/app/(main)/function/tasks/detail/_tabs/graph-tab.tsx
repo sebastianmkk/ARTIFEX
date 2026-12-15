@@ -45,6 +45,8 @@ export function GraphTab({
   const graphReqSeqRef = React.useRef(0);
   const assetReqSeqRef = React.useRef(0);
   const coverageFetchedSigRef = React.useRef("");
+  const coverageInflightSigRef = React.useRef("");
+  const coverageCacheRef = React.useRef<{ sig: string; state: ExplorationAssetCoverageState } | null>(null);
   const coverageReqSeqRef = React.useRef(0);
   const coverageNeedIdsRef = React.useRef<number[]>([]);
   const coverageRetryRef = React.useRef<(() => void) | null>(null);
@@ -57,6 +59,8 @@ export function GraphTab({
     graphReqSeqRef.current += 1;
     assetReqSeqRef.current += 1;
     coverageFetchedSigRef.current = "";
+    coverageInflightSigRef.current = "";
+    coverageCacheRef.current = null;
     coverageReqSeqRef.current += 1;
     coverageNeedIdsRef.current = [];
     coverageRetryRef.current = null;
@@ -69,6 +73,7 @@ export function GraphTab({
       coverageNeedIdsRef.current = numericIds;
       if (numericIds.length === 0) {
         coverageReqSeqRef.current += 1;
+        coverageInflightSigRef.current = "";
         coverageFetchedSigRef.current = "";
         setCoverageState((prev) =>
           prev.status === "ready" && Object.keys(prev.summaries).length === 0 && !prev.error
@@ -78,11 +83,16 @@ export function GraphTab({
         return;
       }
       const neededSig = neededIds.join(",");
-      if (coverageFetchedSigRef.current === neededSig) {
+      if (coverageInflightSigRef.current === neededSig) return;
+      const cached = coverageCacheRef.current;
+      if (coverageFetchedSigRef.current === neededSig && cached?.sig === neededSig) {
         coverageReqSeqRef.current += 1;
+        coverageInflightSigRef.current = "";
+        setCoverageState((prev) => (prev === cached.state ? prev : cached.state));
         return;
       }
       const seq = ++coverageReqSeqRef.current;
+      coverageInflightSigRef.current = neededSig;
       setCoverageState((prev) => ({
         status: "loading",
         enabled: prev.enabled,
@@ -92,22 +102,34 @@ export function GraphTab({
       void fetchExplorationAssetCoverageSummaries(numericIds, (params) => api.taskCoverageAssets(taskId, params))
         .then((res) => {
           if (cancelled || seq !== coverageReqSeqRef.current) return;
+          coverageInflightSigRef.current = "";
           if (!res.enabled) {
+            const state: ExplorationAssetCoverageState = { status: "disabled", summaries: {}, error: null };
             coverageFetchedSigRef.current = neededSig;
-            setCoverageState({ status: "disabled", summaries: {}, error: null });
+            coverageCacheRef.current = { sig: neededSig, state };
+            setCoverageState(state);
             return;
           }
+          const state: ExplorationAssetCoverageState = {
+            status: "ready",
+            enabled: true,
+            summaries: res.summaries,
+            error: null,
+          };
           coverageFetchedSigRef.current = neededSig;
-          setCoverageState({ status: "ready", enabled: true, summaries: res.summaries, error: null });
+          coverageCacheRef.current = { sig: neededSig, state };
+          setCoverageState(state);
         })
         .catch((err) => {
           if (cancelled || seq !== coverageReqSeqRef.current) return;
+          coverageInflightSigRef.current = "";
           const message = err instanceof Error && err.message ? err.message : "failed";
           setCoverageState((prev) => ({ ...prev, status: "error", error: message }));
         });
     };
     coverageRetryRef.current = () => {
       coverageFetchedSigRef.current = "";
+      coverageInflightSigRef.current = "";
       loadCoverage(coverageNeedIdsRef.current.map(String));
     };
 
@@ -171,6 +193,7 @@ export function GraphTab({
       graphReqSeqRef.current += 1;
       assetReqSeqRef.current += 1;
       coverageReqSeqRef.current += 1;
+      coverageInflightSigRef.current = "";
       coverageRetryRef.current = null;
       clearInterval(timer);
     };

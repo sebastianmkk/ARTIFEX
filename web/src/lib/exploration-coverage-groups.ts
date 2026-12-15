@@ -2,7 +2,6 @@ import { parseIntentCoverageTargets } from "./domain-coverage.ts";
 import type { AssetCoverageState, AssetCoverageSummary, AssetCoverageSummaryPage, TaskNode } from "./types.ts";
 
 export const EXPLORATION_COVERAGE_PER_STATE_LIMIT = 50;
-const EXPLORATION_COVERAGE_PAGE_SIZE = 50;
 const COVERAGE_STATE_ORDER: readonly AssetCoverageState[] = [
   "in_flight",
   "blocked",
@@ -47,28 +46,32 @@ export function collectIntentCoverageAssetGroups(
     number,
     { assetLabel: string; hasResolvedLabel: boolean; intentIds: string[]; seen: Set<string> }
   >();
-  // An intent with multiple targets renders once, inside its first declared target's group.
+  // Include an intent in every asset group it targets so no group omits a related intent.
   for (const node of nodes) {
     if (node.type !== "intent") continue;
     const targets = parseIntentCoverageTargets(node, assetLabels);
     if (targets.length === 0) continue;
-    const primary = targets[0];
-    let entry = grouped.get(primary.assetId);
-    if (!entry) {
-      entry = {
-        assetLabel: primary.assetLabel,
-        hasResolvedLabel: primary.hasResolvedLabel,
-        intentIds: [],
-        seen: new Set(),
-      };
-      grouped.set(primary.assetId, entry);
-    } else if (!entry.hasResolvedLabel && primary.hasResolvedLabel) {
-      entry.assetLabel = primary.assetLabel;
-      entry.hasResolvedLabel = true;
-    }
-    if (!entry.seen.has(node.id)) {
-      entry.seen.add(node.id);
-      entry.intentIds.push(node.id);
+    const seenAssets = new Set<number>();
+    for (const target of targets) {
+      if (seenAssets.has(target.assetId)) continue;
+      seenAssets.add(target.assetId);
+      let entry = grouped.get(target.assetId);
+      if (!entry) {
+        entry = {
+          assetLabel: target.assetLabel,
+          hasResolvedLabel: target.hasResolvedLabel,
+          intentIds: [],
+          seen: new Set(),
+        };
+        grouped.set(target.assetId, entry);
+      } else if (!entry.hasResolvedLabel && target.hasResolvedLabel) {
+        entry.assetLabel = target.assetLabel;
+        entry.hasResolvedLabel = true;
+      }
+      if (!entry.seen.has(node.id)) {
+        entry.seen.add(node.id);
+        entry.intentIds.push(node.id);
+      }
     }
   }
   return [...grouped.entries()]
@@ -87,12 +90,13 @@ export function collectIntentCoverageAssetGroups(
 export async function fetchExplorationAssetCoverageSummaries(
   neededAssetIds: ReadonlyArray<number>,
   fetchPage: (params?: ExplorationAssetCoveragePageParams) => Promise<AssetCoverageSummaryPage>,
-  limits?: { perStateLimit?: number; pageSize?: number },
+  limits?: { perStateLimit?: number },
 ): Promise<{ enabled: boolean; summaries: Record<string, AssetCoverageSummary> }> {
   const ids = [...new Set(neededAssetIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
   if (ids.length === 0) return { enabled: true, summaries: {} };
   const perStateLimit = Math.min(Math.max(1, limits?.perStateLimit ?? EXPLORATION_COVERAGE_PER_STATE_LIMIT), 50);
-  const pageSize = Math.min(Math.max(1, limits?.pageSize ?? EXPLORATION_COVERAGE_PAGE_SIZE), 100);
+  // State page offsets must match the per-state head window, otherwise assets get skipped.
+  const pageSize = perStateLimit;
   const summaries: Record<string, AssetCoverageSummary> = {};
   const addAssets = (assets: ReadonlyArray<AssetCoverageSummary> | undefined) => {
     for (const asset of assets ?? []) summaries[String(asset.asset_id)] = asset;

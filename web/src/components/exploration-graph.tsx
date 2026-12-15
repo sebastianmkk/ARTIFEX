@@ -419,6 +419,43 @@ export function coverageGroupNodeId(assetId: number): string {
   return `coverage-group:${assetId}`;
 }
 
+export function coverageAliasNodeId(assetId: number, nodeId: string): string {
+  return `coverage-alias:${assetId}:${nodeId}`;
+}
+
+export interface CoverageGroupMemberInstance {
+  id: string;
+  nodeId: string;
+  assetId: number;
+}
+
+function collectCoverageGroupInstances(groups: ReadonlyArray<IntentCoverageAssetGroup>): {
+  byAsset: Map<number, Array<{ id: string; nodeId: string }>>;
+  aliases: CoverageGroupMemberInstance[];
+  groupedNodeIds: Set<string>;
+} {
+  const seenNodes = new Set<string>();
+  const byAsset = new Map<number, Array<{ id: string; nodeId: string }>>();
+  const aliases: CoverageGroupMemberInstance[] = [];
+  const groupedNodeIds = new Set<string>();
+  for (const group of groups) {
+    const groupSeen = new Set<string>();
+    const list: Array<{ id: string; nodeId: string }> = [];
+    for (const nodeId of group.intentIds) {
+      if (groupSeen.has(nodeId)) continue;
+      groupSeen.add(nodeId);
+      const primary = !seenNodes.has(nodeId);
+      seenNodes.add(nodeId);
+      groupedNodeIds.add(nodeId);
+      const id = primary ? nodeId : coverageAliasNodeId(group.assetId, nodeId);
+      list.push({ id, nodeId });
+      if (!primary) aliases.push({ id, nodeId, assetId: group.assetId });
+    }
+    byAsset.set(group.assetId, list);
+  }
+  return { byAsset, aliases, groupedNodeIds };
+}
+
 // Layout normal exploration nodes and asset-group containers as separate column units so
 // large group borders never overlap ordinary exploration nodes or each other.
 export function computeCoverageGroupLayout(
@@ -429,8 +466,8 @@ export function computeCoverageGroupLayout(
   const base = computeLayout(nodes, edges);
   if (groups.length === 0) return { positions: base, boxes: [] };
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const instances = collectCoverageGroupInstances(groups);
 
-  const memberGroup = new Map<string, number>();
   type MeasuredGroup = {
     group: IntentCoverageAssetGroup;
     layer: number;
@@ -442,8 +479,11 @@ export function computeCoverageGroupLayout(
   const measured: MeasuredGroup[] = [];
 
   for (const group of groups) {
-    const members = group.intentIds.map((id) => nodeById.get(id)).filter((n): n is TaskNode => Boolean(n));
-    if (members.length === 0) continue;
+    const memberEntries = (instances.byAsset.get(group.assetId) ?? [])
+      .map((inst) => ({ instanceId: inst.id, node: nodeById.get(inst.nodeId) }))
+      .filter((entry): entry is { instanceId: string; node: TaskNode } => Boolean(entry.node));
+    if (memberEntries.length === 0) continue;
+    const members = memberEntries.map((entry) => entry.node);
     const layerCounts = new Map<number, number>();
     let minY = Number.POSITIVE_INFINITY;
     for (const member of members) {
@@ -471,11 +511,10 @@ export function computeCoverageGroupLayout(
       for (let col = 0; col < cols; col++) {
         const idx = row * cols + col;
         if (idx >= members.length) continue;
-        memberOffsets.set(members[idx].id, {
+        memberOffsets.set(memberEntries[idx].instanceId, {
           x: contentPadX + col * (NODE_W + GROUP_CARD_GAP_X),
           y: curY,
         });
-        memberGroup.set(members[idx].id, group.assetId);
       }
       curY += rowHeights[row] + (row < rowCount - 1 ? GROUP_CARD_GAP_Y : 0);
     }
@@ -508,7 +547,7 @@ export function computeCoverageGroupLayout(
     else columns.set(unit.layer, [unit]);
   };
   for (const node of nodes) {
-    if (memberGroup.has(node.id)) continue;
+    if (instances.groupedNodeIds.has(node.id)) continue;
     const pos = base.get(node.id) ?? { x: 0, y: 0 };
     pushUnit({
       id: node.id,
@@ -1185,6 +1224,7 @@ function ExplorationGraphInner({
           ];
         })
       : [];
+    const coverageInstances = coverageLayout ? collectCoverageGroupInstances(coverageGroups) : null;
     setRfNodes((prev) => {
       const prevById = new Map(prev.map((p) => [p.id, p]));
       const heightChanged = viewNodes.some((n) => {
@@ -1207,6 +1247,25 @@ function ExplorationGraphInner({
           ...(coverageLayout ? { zIndex: 10 } : {}),
         };
       });
+      if (coverageInstances) {
+        for (const alias of coverageInstances.aliases) {
+          const n = nodesById.get(alias.nodeId) ?? viewNodes.find((v) => v.id === alias.nodeId);
+          if (!n) continue;
+          const prior = prevById.get(alias.id) as ExploreRFNode | undefined;
+          const fallback = layout.get(alias.id) ?? { x: 0, y: 0 };
+          candidate.push({
+            ...prior,
+            id: alias.id,
+            type: "explore" as const,
+            position: forceLayout ? fallback : (prior?.position ?? fallback),
+            data: { node: n, assetLabels },
+            sourcePosition: Position.Right,
+            targetPosition: Position.Left,
+            zIndex: 10,
+            draggable: false,
+          });
+        }
+      }
       if (coverageLayout) {
         const all: GraphRFNode[] = [...groupNodes, ...candidate];
         if (forceLayout) return all;

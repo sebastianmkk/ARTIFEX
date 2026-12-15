@@ -1,5 +1,7 @@
 import ts from "typescript";
 
+import * as appMessages from "../i18n/messages/app.ts";
+import * as interfaceMessages from "../i18n/messages/interface.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -95,6 +97,9 @@ function loadModule(path, { react, extra = {}, jsx, onInterval } = {}) {
     Map,
     Set,
     Error,
+    Promise,
+    URL,
+    encodeURIComponent,
     parseInt,
     isFinite,
     setInterval: (fn) => {
@@ -1193,9 +1198,33 @@ test("collectIntentCoverageAssetGroups groups by coverage asset across multiple 
     [42, 43],
   );
   assert.deepEqual([...groups[0].intentIds], ["i2", "i3"]);
-  assert.deepEqual([...groups[1].intentIds], ["i1"]);
+  assert.deepEqual([...groups[1].intentIds], ["i1", "i3"]);
   assert.equal(groups[0].assetLabel, "https://api.example.com/orders");
   assert.equal(groups[1].assetLabel, "https://api.example.com/admin");
+});
+
+test("collectIntentCoverageAssetGroups includes a single intent in both asset groups it targets", () => {
+  const nodes = [
+    baseNode({
+      id: "iShared",
+      coverage_targets: [
+        { asset_id: 42, domain: "authentication" },
+        { asset_id: 43, domain: "injection" },
+        { asset_id: 42, domain: "xss" },
+      ],
+    }),
+  ];
+  const groups = explorationCoverageGroupsModule.collectIntentCoverageAssetGroups(nodes, {
+    42: "https://api.example.com/orders",
+    43: "https://api.example.com/admin",
+  });
+  assert.deepEqual(
+    groups.map((g) => ({ assetId: g.assetId, intentIds: [...g.intentIds] })),
+    [
+      { assetId: 42, intentIds: ["iShared"] },
+      { assetId: 43, intentIds: ["iShared"] },
+    ],
+  );
 });
 
 test("fetchExplorationAssetCoverageSummaries follows explicit server state pages without client rollups", async () => {
@@ -1309,6 +1338,58 @@ test("fetchExplorationAssetCoverageSummaries follows explicit server state pages
   assert.deepEqual(calls[0], { perStateLimit: 50 });
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1], { state: "untested", page: 2, pageSize: 50 });
+});
+
+test("fetchExplorationAssetCoverageSummaries pages state slices with the same window as perStateLimit even if pageSize differs", async () => {
+  const calls = [];
+  const fetchPage = async (params = {}) => {
+    calls.push(params);
+    if (params.perStateLimit) {
+      return {
+        enabled: true,
+        total_assets: 20,
+        state_totals: [
+          {
+            state: "untested",
+            asset_count: 20,
+            total_applicable: 20,
+            covered_sum: 0,
+            denominator_sum: 20,
+            approved_na_sum: 0,
+            pending_na_sum: 0,
+            in_flight_sum: 0,
+            blocked_sum: 0,
+            retry_blocked_sum: 0,
+          },
+        ],
+        assets: [covSummary(1, "untested")],
+        total: 20,
+        has_more: true,
+        state_has_more: { untested: true },
+      };
+    }
+    if (params.state === "untested" && params.page === 2) {
+      return {
+        enabled: true,
+        total_assets: 20,
+        state_totals: [],
+        assets: [covSummary(11, "untested")],
+        total: 20,
+        page: 2,
+        page_size: params.pageSize,
+        has_more: false,
+      };
+    }
+    throw new Error(`unexpected page request ${JSON.stringify(params)}`);
+  };
+  const res = await explorationCoverageGroupsModule.fetchExplorationAssetCoverageSummaries([1, 11], fetchPage, {
+    perStateLimit: 10,
+    pageSize: 20,
+  });
+  assert.equal(res.enabled, true);
+  assert.deepEqual(Object.keys(res.summaries).sort(), ["1", "11"]);
+  assert.deepEqual(calls[0], { perStateLimit: 10 });
+  assert.deepEqual(calls[1], { state: "untested", page: 2, pageSize: 10 });
 });
 
 test("fetchExplorationAssetCoverageSummaries respects server-disabled coverage", async () => {
@@ -1762,4 +1843,562 @@ test("GraphTab keeps server-disabled coverage stable across polls and reuses the
   assert.equal(calls.coverage, 1);
   assert.equal(graph.props.assetCoverage.status, "disabled");
   assert.equal(graph.props.onRetryAssetCoverage, retry);
+});
+
+test("ExplorationGraph renders a multi-target intent inside every targeted asset group", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const nodes = [
+    baseNode({ id: "root", type: "fact", state: "origin" }),
+    baseNode({ id: "g1", type: "goal", state: "met" }),
+    baseNode({
+      id: "iShared",
+      coverage_targets: [
+        { asset_id: 42, domain: "authentication" },
+        { asset_id: 43, domain: "injection" },
+      ],
+    }),
+    baseNode({ id: "iOnly42", coverage_targets: [{ asset_id: 42, domain: "ssrf" }] }),
+    baseNode({ id: "iOnly43", coverage_targets: [{ asset_id: 43, domain: "xss" }] }),
+  ];
+  const edges = [
+    { src: "root", dst: "g1", rel: "spawns" },
+    { src: "g1", dst: "iShared", rel: "spawns" },
+    { src: "g1", dst: "iOnly42", rel: "spawns" },
+    { src: "g1", dst: "iOnly43", rel: "spawns" },
+  ];
+  const summary42 = covSummary(42, "covered", { covered_count: 1, denominator: 1, total_applicable: 1 });
+  const summary43 = covSummary(43, "blocked", { blocked_count: 1, denominator: 1, total_applicable: 1 });
+  const { rf, nodes: rfNodes } = renderInnerGraph(ui, helpers, {
+    taskId: "5",
+    nodes,
+    edges,
+    assetLabels: { 42: "https://api.example.com/orders", 43: "https://api.example.com/admin" },
+    domainCoverageEnabled: true,
+    assetCoverage: { status: "ready", summaries: { 42: summary42, 43: summary43 }, error: null },
+  });
+  const g42 = rfNodes.find((n) => n.id === "coverage-group:42");
+  const g43 = rfNodes.find((n) => n.id === "coverage-group:43");
+  assert.ok(g42 && g43);
+  assert.deepEqual(g42.data.group.intentIds, ["iShared", "iOnly42"]);
+  assert.deepEqual(g43.data.group.intentIds, ["iShared", "iOnly43"]);
+  const primary = rfNodes.find((n) => n.id === "iShared");
+  const aliasId = ui.coverageAliasNodeId(43, "iShared");
+  const alias = rfNodes.find((n) => n.id === aliasId);
+  assert.ok(primary, "primary intent card must render in the first target group");
+  assert.ok(alias, "second target group must render its own card instance");
+  assert.equal(alias.data.node.id, "iShared");
+  assert.equal(rfNodes.filter((n) => n.data?.node?.id === "iShared").length, 2);
+  const inside = (pos, box) =>
+    pos.x >= box.position.x - 0.01 &&
+    pos.y >= box.position.y - 0.01 &&
+    pos.x + 240 <= box.position.x + box.width + 0.01 &&
+    pos.y + 100 <= box.position.y + box.height + 0.01;
+  assert.ok(inside(primary.position, g42), "primary copy sits inside asset 42 group");
+  assert.ok(inside(alias.position, g43), "alias copy sits inside asset 43 group");
+  assert.ok(rf.props.edges.some((e) => e.source === "g1" && e.target === "iShared"));
+});
+
+test("GraphTab restores ready coverage when asset ids grow then revert while a request is in flight", async () => {
+  const helpers = makeReact();
+  let pollFn = null;
+  let graphIds = [42];
+  const coverageRequests = [];
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  };
+  const ui = loadModule("../app/(main)/function/tasks/detail/_tabs/graph-tab.tsx", {
+    react: helpers.react,
+    onInterval: (fn) => {
+      pollFn = fn;
+    },
+    extra: {
+      "@/lib/domain-coverage": domainModule,
+      "@/components/exploration-graph": { ExplorationGraph: "ExplorationGraph" },
+      "@/i18n": { useI18n: () => ({ t: (k) => k, locale: "en" }) },
+      "@/lib/api": {
+        api: {
+          explorationGraph: async () => ({
+            nodes: graphIds.map((id) =>
+              baseNode({ id: `i${id}`, coverage_targets: [{ asset_id: id, domain: "xss" }] }),
+            ),
+            edges: [],
+          }),
+          taskIntentAssets: async () => [
+            { asset_id: 42, label: "https://api.example.com/orders" },
+            { asset_id: 43, label: "https://api.example.com/admin" },
+          ],
+          taskCoverageAssets: () => {
+            const d = deferred();
+            coverageRequests.push(d);
+            return d.promise;
+          },
+        },
+      },
+    },
+  });
+  const props = { taskId: "5", coverageEnabled: true, domainCoverageEnabled: true };
+  const summary42 = covSummary(42, "covered", { covered_count: 1, denominator: 1, total_applicable: 1 });
+  const summary43 = covSummary(43, "blocked", { blocked_count: 1, denominator: 1, total_applicable: 1 });
+  const page = (assets) => ({
+    enabled: true,
+    total_assets: assets.length,
+    state_totals: [],
+    assets,
+    total: assets.length,
+    has_more: false,
+  });
+  const readGraph = () => {
+    helpers.begin();
+    return walk(ui.GraphTab(props)).find((n) => n.type === "ExplorationGraph");
+  };
+
+  helpers.begin();
+  ui.GraphTab(props);
+  helpers.drain();
+  await flush();
+  assert.equal(coverageRequests.length, 1);
+  coverageRequests[0].resolve(page([summary42]));
+  await flush();
+  let graph = readGraph();
+  assert.equal(graph.props.assetCoverage.status, "ready");
+  assert.equal(graph.props.assetCoverage.summaries["42"].state, "covered");
+  assert.equal(graph.props.assetCoverage.summaries["43"], undefined);
+
+  graphIds = [42, 43];
+  assert.equal(typeof pollFn, "function");
+  pollFn();
+  await flush();
+  assert.equal(coverageRequests.length, 2, "grown id set triggers a new request");
+  graph = readGraph();
+  assert.equal(graph.props.assetCoverage.status, "loading");
+
+  graphIds = [42];
+  pollFn();
+  await flush();
+  graph = readGraph();
+  assert.equal(graph.props.assetCoverage.status, "ready", "reverting to the cached set must restore ready");
+  assert.equal(graph.props.assetCoverage.summaries["42"].state, "covered");
+  assert.equal(coverageRequests.length, 2, "reverting must not start an extra request");
+
+  coverageRequests[1].resolve(page([summary42, summary43]));
+  await flush();
+  graph = readGraph();
+  assert.equal(graph.props.assetCoverage.status, "ready");
+  assert.equal(graph.props.assetCoverage.summaries["42"].state, "covered");
+  assert.equal(graph.props.assetCoverage.summaries["43"], undefined, "late stale response must be discarded");
+
+  for (let i = 0; i < 2; i++) {
+    pollFn();
+    await flush();
+    graph = readGraph();
+    assert.equal(graph.props.assetCoverage.status, "ready");
+    assert.equal(graph.props.assetCoverage.summaries["42"].state, "covered");
+    assert.equal(graph.props.assetCoverage.summaries["43"], undefined);
+    assert.equal(coverageRequests.length, 2, "matching polls keep the cached summaries without refetching");
+  }
+});
+
+function expandFunctionComponents(node) {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(expandFunctionComponents);
+  if (typeof node.type === "function") return expandFunctionComponents(node.type(node.props));
+  if (node.props && node.props.children !== undefined) {
+    return { ...node, props: { ...node.props, children: expandFunctionComponents(node.props.children) } };
+  }
+  return node;
+}
+
+function translateTestKey(key, vars) {
+  let raw = key;
+  if (key.startsWith("app.")) raw = appMessages.en[key.slice(4)] ?? key;
+  else if (key.startsWith("interface.")) raw = interfaceMessages.en[key.slice(10)] ?? key;
+  if (!vars) return raw;
+  return raw.replace(/\{(\w+)\}/g, (_m, k) => (k in vars ? String(vars[k]) : `{${k}}`));
+}
+
+function mountExplorationAssetSheet(apiImpl) {
+  const helpers = makeReact();
+  const coverageComponents = loadModule("../components/asset-coverage-graph.tsx", {
+    react: helpers.react,
+    extra: {
+      "@/lib/asset-coverage-graph": assetCoverageModule,
+      "@/lib/domain-coverage": domainModule,
+      "@/i18n": { useI18n: () => ({ t: translateTestKey, locale: "en" }) },
+      "@/i18n/runtime": { translate: translateTestKey, getIntlLocale: () => "en" },
+      "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
+      "@/components/ui/badge": { Badge: "Badge" },
+      "@/components/ui/button": { Button: "Button" },
+      "@xyflow/react": {
+        Background: "Background",
+        BackgroundVariant: { Dots: "dots" },
+        Controls: "Controls",
+        Handle: "Handle",
+        Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
+        ReactFlow: "ReactFlow",
+        ReactFlowProvider: "ReactFlowProvider",
+        useReactFlow: () => ({ fitView: () => undefined }),
+        useNodesState: (initial) => [initial, () => undefined, () => undefined],
+        useEdgesState: (initial) => [initial, () => undefined, () => undefined],
+      },
+      "@xyflow/react/dist/style.css": {},
+      "lucide-react": new Proxy({}, { get: (_t, key) => String(key) }),
+    },
+  });
+  const ui = loadModule("../components/exploration-asset-sheet.tsx", {
+    react: helpers.react,
+    extra: {
+      "@/components/asset-coverage-graph": coverageComponents,
+      "@/lib/asset-coverage-graph": assetCoverageModule,
+      "@/lib/exploration-coverage-groups": explorationCoverageGroupsModule,
+      "@/lib/domain-coverage": domainModule,
+      "@/lib/api": { api: apiImpl },
+      "@/i18n": { useI18n: () => ({ t: translateTestKey, locale: "en" }) },
+      "@/i18n/runtime": { translate: translateTestKey, getIntlLocale: () => "en" },
+      "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
+      "@/components/ui/badge": { Badge: "Badge" },
+      "@/components/ui/scroll-area": { ScrollArea: "ScrollArea" },
+      "@/components/ui/sheet": {
+        Sheet: "Sheet",
+        SheetContent: "SheetContent",
+        SheetHeader: "SheetHeader",
+        SheetTitle: "SheetTitle",
+      },
+      "lucide-react": new Proxy({}, { get: (_t, key) => String(key) }),
+    },
+  });
+  return { ui, helpers };
+}
+
+function deferredPromise() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function flushAsync(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await new Promise((r) => setImmediate(r));
+}
+
+function sheetProps(overrides = {}) {
+  return {
+    taskId: "5",
+    group: {
+      assetId: 42,
+      assetLabel: "https://api.example.com/orders",
+      hasResolvedLabel: true,
+      intentIds: ["iShared"],
+    },
+    fallbackSummary: covSummary(42, "covered", { covered_count: 1, denominator: 1, total_applicable: 1 }),
+    domainCoverageEnabled: true,
+    onOpenChange: () => undefined,
+    ...overrides,
+  };
+}
+
+function makeSheetDetail(assetId = 42, overrides = {}) {
+  const summary = covSummary(assetId, "covered", {
+    asset_label: `https://api.example.com/asset-${assetId}`,
+    covered_count: 2,
+    denominator: 2,
+    total_applicable: 2,
+    domains: [
+      { domain: "authentication", label: "Authentication", base_status: "covered", effective_status: "covered" },
+      { domain: "injection", label: "Injection", base_status: "covered", effective_status: "covered" },
+    ],
+  });
+  return {
+    enabled: true,
+    in_scope: true,
+    asset_id: assetId,
+    summary,
+    domains: [
+      {
+        domain: "authentication",
+        label: "Authentication",
+        base_status: "covered",
+        effective_status: "covered",
+        claim: {
+          id: 7,
+          asset_id: assetId,
+          domain: "authentication",
+          status: "covered",
+          outcome: "no_issue",
+          method: "probed endpoint without token",
+          intent_id: 900,
+          evidence_node_id: 101,
+          evidence_kind: "finding",
+          evidence_summary: "No auth bypass found",
+        },
+      },
+      {
+        domain: "injection",
+        label: "Injection",
+        base_status: "covered",
+        effective_status: "covered",
+        claim: {
+          id: 8,
+          asset_id: assetId,
+          domain: "injection",
+          status: "covered",
+          outcome: "no_issue",
+          method: "payload probes rejected",
+          intent_id: 900,
+          evidence_node_id: 55,
+          evidence_kind: "fact",
+          evidence_summary: "Inputs sanitized",
+        },
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeSheetRefs() {
+  return {
+    intents: [{ id: 900, kind: "intent", state: "covered", summary: "Shared multi-target intent" }],
+    facts: [{ id: 55, kind: "fact", state: "verified", summary: "Inputs sanitized" }],
+    findings: [{ id: 101, kind: "finding", state: "confirmed", summary: "No auth bypass found" }],
+  };
+}
+
+test("ExplorationAssetDetailSheet renders loading state while detail is pending", async () => {
+  const detailReq = deferredPromise();
+  const refsReq = deferredPromise();
+  const calls = [];
+  const api = {
+    taskCoverageAssetDetail: (taskId, assetId) => {
+      calls.push(["detail", taskId, assetId]);
+      return detailReq.promise;
+    },
+    taskAssetRefs: (taskId, assetId) => {
+      calls.push(["refs", taskId, assetId]);
+      return refsReq.promise;
+    },
+  };
+  const { ui, helpers } = mountExplorationAssetSheet(api);
+  const props = sheetProps();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  await flushAsync();
+  helpers.begin();
+  const tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  const text = textOf(tree);
+  assert.deepEqual(calls, [
+    ["refs", "5", 42],
+    ["detail", "5", 42],
+  ]);
+  assert.match(text, /Asset coverage detail/);
+  assert.match(text, /Loading per-domain breakdown…/);
+  assert.ok(walk(tree).find((n) => n.props?.["data-sheet-detail-loading"] === "true"));
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-sheet-detail-error"] === "true"),
+    false,
+  );
+  detailReq.resolve(makeSheetDetail());
+  refsReq.resolve(makeSheetRefs());
+  await flushAsync();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+});
+
+test("ExplorationAssetDetailSheet renders claim, intent, and evidence relationships on success", async () => {
+  let detailCalls = 0;
+  const api = {
+    taskCoverageAssetDetail: async (taskId, assetId) => {
+      detailCalls += 1;
+      assert.equal(taskId, "5");
+      assert.equal(assetId, 42);
+      return makeSheetDetail(42);
+    },
+    taskAssetRefs: async () => makeSheetRefs(),
+  };
+  const { ui, helpers } = mountExplorationAssetSheet(api);
+  const props = sheetProps({ fallbackSummary: null });
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  await flushAsync();
+  helpers.begin();
+  const tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  const text = textOf(tree);
+  assert.equal(detailCalls, 1);
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-sheet-detail-loading"] === "true"),
+    false,
+  );
+  assert.match(text, /Covered · 2\/2/);
+  assert.ok(walk(tree).find((n) => n.props?.["data-sheet-header-badge"] === "true"));
+  const authRow = walk(tree).find((n) => n.props?.["data-asset-domain-row"] === "authentication");
+  assert.ok(authRow);
+  const authText = textOf(authRow);
+  assert.match(authText, /Claim #7 \(covered · no_issue\)/);
+  assert.match(authText, /Tested by Intent #900 \(covered\)/);
+  assert.match(authText, /Backed by Finding #101/);
+  const injectionRow = walk(tree).find((n) => n.props?.["data-asset-domain-row"] === "injection");
+  assert.ok(injectionRow);
+  const injectionText = textOf(injectionRow);
+  assert.match(injectionText, /Claim #8 \(covered · no_issue\)/);
+  assert.match(injectionText, /Tested by Intent #900 \(covered\)/);
+  assert.match(injectionText, /Backed by Fact #55/);
+  const refsSection = walk(tree).find((n) => n.props?.["data-asset-linked-refs"] === "true");
+  assert.ok(refsSection);
+  const refsText = textOf(refsSection);
+  assert.match(refsText, /Linked intents/);
+  assert.match(refsText, /Shared multi-target intent/);
+  assert.match(refsText, /Covers Authentication \(Claim #7\)/);
+  assert.match(refsText, /Linked facts/);
+  assert.match(refsText, /Inputs sanitized/);
+  assert.match(refsText, /Evidence for Injection \(Claim #8\)/);
+  assert.match(refsText, /Linked findings/);
+  assert.match(refsText, /No auth bypass found/);
+  assert.match(refsText, /Evidence for Authentication \(Claim #7\)/);
+});
+
+test("ExplorationAssetDetailSheet hides breakdown when server coverage is disabled", async () => {
+  const api = {
+    taskCoverageAssetDetail: async () => ({ enabled: false, in_scope: false, asset_id: 42, domains: [] }),
+    taskAssetRefs: async () => makeSheetRefs(),
+  };
+  const { ui, helpers } = mountExplorationAssetSheet(api);
+  const props = sheetProps();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  await flushAsync();
+  helpers.begin();
+  const tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  const text = textOf(tree);
+  assert.match(text, /Asset coverage detail/);
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-asset-domain-breakdown"] === "true"),
+    false,
+  );
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-asset-linked-refs"] === "true"),
+    false,
+  );
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-sheet-header-badge"] === "true"),
+    false,
+  );
+});
+
+test("ExplorationAssetDetailSheet shows out-of-scope state without domain rows or linked refs", async () => {
+  const api = {
+    taskCoverageAssetDetail: async () => ({ enabled: true, in_scope: false, asset_id: 42, domains: [] }),
+    taskAssetRefs: async () => makeSheetRefs(),
+  };
+  const { ui, helpers } = mountExplorationAssetSheet(api);
+  const props = sheetProps();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  await flushAsync();
+  helpers.begin();
+  const tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  const text = textOf(tree);
+  assert.match(text, /outside the task's declared domain-coverage scope/);
+  assert.ok(walk(tree).find((n) => n.props?.["data-asset-domain-breakdown"] === "true"));
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-asset-domain-row"]),
+    false,
+  );
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-asset-linked-refs"] === "true"),
+    false,
+  );
+});
+
+test("ExplorationAssetDetailSheet reports detail errors and recovers on retry", async () => {
+  let detailCalls = 0;
+  const first = deferredPromise();
+  const second = deferredPromise();
+  const api = {
+    taskCoverageAssetDetail: () => {
+      detailCalls += 1;
+      return detailCalls === 1 ? first.promise : second.promise;
+    },
+    taskAssetRefs: async () => makeSheetRefs(),
+  };
+  const { ui, helpers } = mountExplorationAssetSheet(api);
+  const props = sheetProps();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  first.reject(new Error("detail backend unavailable"));
+  await flushAsync();
+  helpers.begin();
+  let tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  let errorBox = walk(tree).find((n) => n.props?.["data-sheet-detail-error"] === "true");
+  assert.ok(errorBox);
+  assert.match(textOf(errorBox), /Failed to load per-domain coverage details/);
+  const retryButton = walk(errorBox).find((n) => n.type === "Button");
+  assert.ok(retryButton);
+  assert.equal(textOf(retryButton), "Retry");
+
+  retryButton.props.onClick();
+  helpers.begin();
+  ui.ExplorationAssetDetailSheet(props);
+  helpers.drain();
+  helpers.begin();
+  tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  assert.equal(detailCalls, 2);
+  assert.ok(walk(tree).find((n) => n.props?.["data-sheet-detail-loading"] === "true"));
+  second.resolve(makeSheetDetail(42));
+  await flushAsync();
+  helpers.begin();
+  tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+  assert.equal(
+    walk(tree).some((n) => n.props?.["data-sheet-detail-error"] === "true"),
+    false,
+  );
+  assert.ok(walk(tree).find((n) => n.props?.["data-asset-domain-row"] === "authentication"));
+  assert.match(textOf(tree), /Tested by Intent #900 \(covered\)/);
+});
+
+test("ExplorationAssetDetailSheet shows the shared multi-target intent relationship for every asset group", async () => {
+  for (const assetId of [42, 43]) {
+    const detail = makeSheetDetail(assetId);
+    const api = {
+      taskCoverageAssetDetail: async () => detail,
+      taskAssetRefs: async () => makeSheetRefs(),
+    };
+    const { ui, helpers } = mountExplorationAssetSheet(api);
+    const props = sheetProps({
+      group: {
+        assetId,
+        assetLabel: `https://api.example.com/asset-${assetId}`,
+        hasResolvedLabel: true,
+        intentIds: ["iShared"],
+      },
+      fallbackSummary: null,
+    });
+    helpers.begin();
+    ui.ExplorationAssetDetailSheet(props);
+    helpers.drain();
+    await flushAsync();
+    helpers.begin();
+    const tree = expandFunctionComponents(ui.ExplorationAssetDetailSheet(props));
+    const text = textOf(tree);
+    assert.match(text, /Tested by Intent #900 \(covered\)/, `asset ${assetId} detail shows linked intent`);
+    assert.match(text, /Covers Authentication \(Claim #7\)/, `asset ${assetId} ref list shows claim link`);
+    const refsSection = walk(tree).find((n) => n.props?.["data-asset-linked-refs"] === "true");
+    assert.ok(refsSection, `asset ${assetId} sheet shows linked refs`);
+    assert.match(textOf(refsSection), /#900/);
+    assert.match(textOf(refsSection), /Shared multi-target intent/);
+  }
 });
