@@ -282,3 +282,58 @@ html {
     -webkit-print-color-adjust: exact;
   }
 }
+
+/* Exploration Paths edge hover/focus highlight */
+
+.react-flow__edge .exploration-edge-highlight {
+  opacity: 0;
+  transition: opacity 120ms ease;
+  pointer-events: none;
+}
+
+.react-flow__edge .react-flow__edge-textwrapper {
+  transition: opacity 120ms ease;
+}
+
+.react-flow__edge:hover .exploration-edge-highlight,
+.react-flow__edge:focus .exploration-edge-highlight,
+.react-flow__edge:focus-visible .exploration-edge-highlight {
+  opacity: 1;
+}
+
+.react-flow__edge:hover .react-flow__edge-textwrapper,
+.react-flow__edge:focus .react-flow__edge-textwrapper,
+.react-flow__edge:focus-visible .react-flow__edge-textwrapper {
+  opacity: 0;
+}
+
+.exploration-edge-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 10px 0 8px;
+  border: 1px solid;
+  border-radius: 999px;
+  background: var(--card, #fff);
+  color: var(--foreground, #0f172a);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+  transform-origin: 0 0;
+  transition: opacity 120ms ease;
+}
+
+.exploration-edge-tooltip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}

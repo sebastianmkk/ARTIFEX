@@ -11,6 +11,7 @@ import {
   BackgroundVariant,
   BaseEdge,
   Controls,
+  EdgeLabelRenderer,
   EdgeText,
   type EdgeProps,
   Handle,
@@ -22,9 +23,11 @@ import {
   ReactFlow,
   ReactFlowProvider,
   type Edge as RFEdge,
+  getBezierPath,
   type Node as RFNode,
   useEdgesState,
   useNodesState,
+  useViewport,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
@@ -59,6 +62,11 @@ import {
   type ExplorationAssetCoverageState,
   type IntentCoverageAssetGroup,
 } from "@/lib/exploration-coverage-groups";
+import {
+  explorationEdgeAriaLabel,
+  explorationEdgeBaseStyle,
+  explorationEdgeHighlightStyle,
+} from "@/lib/exploration-edge-highlight";
 import { routeExplorationEdge, type FlowRect } from "@/lib/exploration-edge-routing";
 import { type Tone, toneClasses } from "@/lib/status";
 import type { AssetCoverageSummary, Edge, ExploreKind, TaskNode } from "@/lib/types";
@@ -876,20 +884,25 @@ export function CoverageAssetGroupNode({ data }: { data: CoverageGroupNodeData }
 const nodeTypes = { explore: ExploreNode, coverageGroup: CoverageAssetGroupNode };
 
 type ExplorationEdgeData = {
-  groupBoxes: ReadonlyArray<FlowRect>;
-  nodeBoxes: ReadonlyArray<FlowRect>;
-  headerHeight: number;
+  mode: "routed" | "bezier";
+  relation?: string;
+  groupBoxes?: ReadonlyArray<FlowRect>;
+  nodeBoxes?: ReadonlyArray<FlowRect>;
+  headerHeight?: number;
 };
 const EMPTY_FLOW_RECTS: ReadonlyArray<FlowRect> = [];
 
 // Orthogonal route around group containers and cards, drawn above container fills but
-// below the cards so every line visibly attaches to its source/target handle.
-function RoutedExplorationEdge({
+// below the cards so every line visibly attaches to its source/target handle. Hover and
+// keyboard focus reveal a glowing overlay path plus a relationship tooltip via CSS.
+export function ExplorationEdge({
   id,
   sourceX,
   sourceY,
   targetX,
   targetY,
+  sourcePosition,
+  targetPosition,
   style,
   markerEnd,
   label,
@@ -898,36 +911,113 @@ function RoutedExplorationEdge({
 }: EdgeProps) {
   "use no memo";
   const edgeData = data as ExplorationEdgeData | undefined;
+  const { zoom } = useViewport();
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const routed = edgeData?.mode === "routed";
   const groupBoxes = edgeData?.groupBoxes ?? EMPTY_FLOW_RECTS;
   const nodeBoxes = edgeData?.nodeBoxes ?? EMPTY_FLOW_RECTS;
   const headerHeight = edgeData?.headerHeight ?? GROUP_HEADER_H;
-  const route = React.useMemo(
-    () =>
-      routeExplorationEdge(
-        { x: sourceX, y: sourceY },
-        { x: targetX, y: targetY },
-        { groupBoxes, nodeBoxes, headerHeight },
-      ),
-    [sourceX, sourceY, targetX, targetY, groupBoxes, nodeBoxes, headerHeight],
-  );
+  const geometry = React.useMemo(() => {
+    if (!routed) {
+      const [path, labelX, labelY] = getBezierPath({
+        sourceX,
+        sourceY,
+        sourcePosition,
+        targetX,
+        targetY,
+        targetPosition,
+      });
+      return { path, label: { x: labelX, y: labelY } };
+    }
+    return routeExplorationEdge(
+      { x: sourceX, y: sourceY },
+      { x: targetX, y: targetY },
+      { groupBoxes, nodeBoxes, headerHeight },
+    );
+  }, [
+    routed,
+    sourceX,
+    sourceY,
+    sourcePosition,
+    targetX,
+    targetY,
+    targetPosition,
+    groupBoxes,
+    nodeBoxes,
+    headerHeight,
+  ]);
   const labelText = typeof label === "string" || typeof label === "number" ? String(label) : null;
+  const strokeColor = typeof style?.stroke === "string" ? style.stroke : "#94a3b8";
+  const highlightStyle = explorationEdgeHighlightStyle(strokeColor, safeZoom);
+  const [hovered, setHovered] = React.useState(false);
+  const [focused, setFocused] = React.useState(false);
+  const edgeGroupRef = React.useRef<SVGGElement | null>(null);
+  React.useEffect(() => {
+    const edgeRoot = edgeGroupRef.current?.closest(".react-flow__edge");
+    if (!edgeRoot) return;
+    const onFocus = () => setFocused(true);
+    const onBlur = () => setFocused(false);
+    edgeRoot.addEventListener("focus", onFocus);
+    edgeRoot.addEventListener("blur", onBlur);
+    return () => {
+      edgeRoot.removeEventListener("focus", onFocus);
+      edgeRoot.removeEventListener("blur", onBlur);
+    };
+  }, []);
+  const tooltipActive = hovered || focused;
+  const tooltipTransform = `translate(${geometry.label.x}px, ${geometry.label.y}px) scale(${1 / safeZoom}) translate(-50%, -100%) translateY(-12px)`;
   return (
-    <>
-      <BaseEdge id={id} path={route.path} style={style} markerEnd={markerEnd} interactionWidth={18} />
+    <g
+      ref={edgeGroupRef}
+      className="exploration-edge"
+      data-exploration-edge={id}
+      data-exploration-edge-mode={edgeData?.mode ?? ""}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      {labelText !== null && <title>{labelText}</title>}
+      <BaseEdge id={id} path={geometry.path} style={style} markerEnd={markerEnd} interactionWidth={18} />
+      <path
+        className="exploration-edge-highlight"
+        d={geometry.path}
+        fill="none"
+        markerEnd={markerEnd}
+        pointerEvents="none"
+        style={highlightStyle}
+      />
       {labelText !== null && (
-        <EdgeText
-          x={route.label.x}
-          y={route.label.y}
-          label={labelText}
-          labelStyle={labelStyle}
-          labelShowBg={false}
-        />
+        <>
+          <EdgeText
+            x={geometry.label.x}
+            y={geometry.label.y}
+            label={labelText}
+            labelStyle={labelStyle}
+            labelShowBg={false}
+          />
+          <EdgeLabelRenderer>
+            <div
+              className="exploration-edge-tooltip"
+              data-exploration-edge-tooltip={labelText}
+              data-edge-tooltip-for={id}
+              data-edge-tooltip-active={tooltipActive ? "true" : "false"}
+              aria-hidden="true"
+              style={{
+                opacity: tooltipActive ? 1 : 0,
+                borderColor: strokeColor,
+                transform: tooltipTransform,
+              }}
+            >
+              <span className="exploration-edge-tooltip-dot" style={{ backgroundColor: strokeColor }} />
+              <span>{labelText}</span>
+            </div>
+          </EdgeLabelRenderer>
+        </>
       )}
-    </>
+    </g>
   );
 }
 
-const edgeTypes = { exploration: RoutedExplorationEdge };
+const edgeTypes = { exploration: ExplorationEdge };
 
 function DetailRow({ label, children }: { label: string; children: React.ReactNode }) {
   "use no memo";
@@ -1257,7 +1347,7 @@ function ExplorationGraphInner({
         })
       : [];
     const coverageInstances = coverageLayout ? collectCoverageGroupInstances(coverageGroups) : null;
-    let routedEdgeData: ExplorationEdgeData | null = null;
+    let routedEdgeData: Omit<ExplorationEdgeData, "mode"> | null = null;
     if (coverageLayout) {
       const nodeBoxes: FlowRect[] = [];
       for (const n of viewNodes) {
@@ -1365,26 +1455,26 @@ function ExplorationGraphInner({
       edgeSource.map((e, i) => {
         const color = relColor[e.rel] ?? "#94a3b8";
         const animated = liveTargets.has(aliasBase.get(e.dst) ?? e.dst);
-        const edge = {
+        const labelText = relLabel[e.rel] ?? e.rel;
+        const routedData = coverageLayout && routedEdgeData ? { ...routedEdgeData, mode: "routed" as const } : null;
+        const data: ExplorationEdgeData = routedData
+          ? { ...routedData, relation: e.rel }
+          : { mode: "bezier", relation: e.rel };
+        return {
           id: `e${i}-${e.src}-${e.dst}`,
           source: e.src,
           target: e.dst,
-          label: relLabel[e.rel] ?? e.rel,
+          type: "exploration",
+          label: labelText,
+          ariaLabel: explorationEdgeAriaLabel(labelText, e.src, e.dst),
           animated,
           labelShowBg: false,
           labelStyle: { fontSize: 10, fontWeight: 600, fill: color },
-          style: { stroke: color, strokeWidth: 2, strokeOpacity: animated ? 0.9 : 0.55 },
+          style: explorationEdgeBaseStyle(color, animated),
           markerEnd: { type: MarkerType.ArrowClosed, color, width: 14, height: 14 },
-        };
-        if (coverageLayout && routedEdgeData) {
-          return {
-            ...edge,
-            type: "exploration",
-            zIndex: 5,
-            data: routedEdgeData,
-          } satisfies RFEdge;
-        }
-        return { ...edge, type: "default" } satisfies RFEdge;
+          data,
+          ...(routedData ? { zIndex: 5 } : {}),
+        } satisfies RFEdge;
       }),
     );
   }, [

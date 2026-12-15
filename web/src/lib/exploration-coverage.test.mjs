@@ -155,6 +155,7 @@ const domainModule = await import("./domain-coverage.ts");
 const assetCoverageModule = await import("./asset-coverage-graph.ts");
 const explorationCoverageGroupsModule = await import("./exploration-coverage-groups.ts");
 const explorationEdgeRoutingModule = await import("./exploration-edge-routing.ts");
+const explorationEdgeHighlightModule = await import("./exploration-edge-highlight.ts");
 
 const COVERAGE_META_STUB = Object.fromEntries(
   ["in_flight", "blocked", "partial", "covered", "untested", "not_applicable"].map((state) => [
@@ -197,6 +198,7 @@ const coverageComponentsStub = {
 function defaultExtra() {
   return {
     "@/lib/exploration-coverage-groups": explorationCoverageGroupsModule,
+    "@/lib/exploration-edge-highlight": explorationEdgeHighlightModule,
     "@/lib/exploration-edge-routing": explorationEdgeRoutingModule,
     "@/lib/asset-coverage-graph": assetCoverageModule,
     "@/components/asset-coverage-graph": coverageComponentsStub,
@@ -217,7 +219,10 @@ function mountGraph({ withFlowHooks = false } = {}) {
     extra["@xyflow/react"] = {
       Background: "Background",
       BackgroundVariant: { Dots: "dots" },
+      BaseEdge: "BaseEdge",
       Controls: "Controls",
+      EdgeLabelRenderer: "EdgeLabelRenderer",
+      EdgeText: "EdgeText",
       Handle: "Handle",
       MarkerType: { ArrowClosed: "arrowclosed" },
       MiniMap: "MiniMap",
@@ -225,6 +230,12 @@ function mountGraph({ withFlowHooks = false } = {}) {
       Position: { Left: "left", Right: "right" },
       ReactFlow: "ReactFlow",
       ReactFlowProvider: "ReactFlowProvider",
+      getBezierPath: ({ sourceX, sourceY, targetX, targetY }) => [
+        `M ${sourceX} ${sourceY} C ${sourceX + 60} ${sourceY} ${targetX - 60} ${targetY} ${targetX} ${targetY}`,
+        (sourceX + targetX) / 2,
+        (sourceY + targetY) / 2,
+      ],
+      useViewport: () => ({ x: 0, y: 0, zoom: 1 }),
       useNodesState: (initial) => {
         const [val, setVal] = helpers.react.useState(initial);
         return [val, setVal, () => undefined];
@@ -2010,6 +2021,203 @@ test("ExplorationGraph replicates edges onto multi-target alias cards and draws 
   }
   assert.equal(rfEdges.length, edges.length + 3);
   assert.equal(rfEdges.filter((e) => e.source === "g1" && e.target === aliasId).length, 1);
+});
+
+test("exploration edge hover styles preserve relationship colors while thickening and glowing", () => {
+  const {
+    EDGE_IDLE_STROKE_WIDTH,
+    EDGE_HIGHLIGHT_STROKE_WIDTH,
+    explorationEdgeAriaLabel,
+    explorationEdgeBaseStyle,
+    explorationEdgeHighlightStyle,
+  } = explorationEdgeHighlightModule;
+  const relations = [
+    ["spawns", "Derived", "#10b981"],
+    ["derived_from", "Intent chain", "#6366f1"],
+    ["yields", "Output", "#f59e0b"],
+    ["proves", "Proof", "#ef4444"],
+  ];
+  for (const [rel, label, color] of relations) {
+    const base = explorationEdgeBaseStyle(color, false);
+    const animated = explorationEdgeBaseStyle(color, true);
+    const highlight = explorationEdgeHighlightStyle(color);
+    assert.equal(base.stroke, color, `${rel} idle stroke keeps its color`);
+    assert.equal(base.strokeWidth, EDGE_IDLE_STROKE_WIDTH);
+    assert.equal(base.strokeOpacity, 0.55);
+    assert.equal(animated.strokeOpacity, 0.9, "live edges keep their animated opacity");
+    assert.equal(highlight.stroke, color, `${rel} hover stroke keeps its color`);
+    assert.equal(highlight.strokeWidth, EDGE_HIGHLIGHT_STROKE_WIDTH);
+    assert.ok(highlight.strokeWidth > base.strokeWidth, `${rel} highlight is slightly thicker`);
+    assert.equal(highlight.strokeOpacity, 1, `${rel} highlight is brighter/opaque`);
+    assert.match(highlight.filter, /brightness\(/);
+    assert.ok(highlight.filter.includes(`drop-shadow(0 0 4px ${color})`), `${rel} hover glow uses its color`);
+    assert.ok(highlight.filter.includes(`drop-shadow(0 0 8px ${color})`));
+    assert.equal(explorationEdgeAriaLabel(label, "1", "9"), `Edge from 1 to 9: ${label}`);
+  }
+  const lowZoom = explorationEdgeHighlightStyle("#6366f1", 0.33);
+  assert.ok(lowZoom.strokeWidth > 3.5, "fit-view zoom thickens the glow stroke on screen");
+  assert.ok(lowZoom.strokeWidth >= 3 / 0.33 - 0.01);
+  assert.ok(lowZoom.filter.includes("drop-shadow(0 0 12.12px #6366f1)"), "fit-view zoom scales glow radius");
+  assert.equal(lowZoom.stroke, "#6366f1");
+  assert.equal(explorationEdgeHighlightStyle("#6366f1", 0).strokeWidth, 3.5, "invalid zoom falls back to 1x");
+});
+
+test("ExplorationEdge renders a hover highlight path and relationship tooltip for every relation", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const relations = [
+    ["spawns", "Derived", "#10b981"],
+    ["derived_from", "Intent chain", "#6366f1"],
+    ["yields", "Output", "#f59e0b"],
+    ["proves", "Proof", "#ef4444"],
+  ];
+  for (const [rel, label, color] of relations) {
+    helpers.begin();
+    const tree = ui.ExplorationEdge({
+      id: `e-${rel}`,
+      sourceX: 100,
+      sourceY: 80,
+      targetX: 420,
+      targetY: 200,
+      sourcePosition: "right",
+      targetPosition: "left",
+      style: explorationEdgeHighlightModule.explorationEdgeBaseStyle(color, false),
+      markerEnd: `url(#arrow-${rel})`,
+      label,
+      labelStyle: { fontSize: 10, fontWeight: 600, fill: color },
+      data: { mode: "bezier", relation: rel },
+    });
+    const nodes = walk(tree);
+    const wrapper = nodes.find((n) => n.props?.className === "exploration-edge");
+    assert.ok(wrapper, `${rel} renders an exploration edge wrapper`);
+    assert.equal(wrapper.props["data-exploration-edge"], `e-${rel}`);
+    assert.equal(wrapper.props["data-exploration-edge-mode"], "bezier");
+    assert.equal(textOf(nodes.find((n) => n.type === "title")), label);
+    const base = nodes.find((n) => n.type === "BaseEdge");
+    assert.ok(base, `${rel} keeps the base path`);
+    assert.equal(base.props.style.stroke, color);
+    assert.equal(base.props.style.strokeWidth, 2);
+    const highlight = nodes.find((n) => n.props?.className === "exploration-edge-highlight");
+    assert.ok(highlight, `${rel} renders a highlight overlay path`);
+    assert.equal(highlight.type, "path");
+    assert.equal(highlight.props.d, base.props.path);
+    assert.equal(highlight.props.style.stroke, color, `${rel} highlight preserves color`);
+    assert.equal(highlight.props.style.strokeWidth, 3.5);
+    assert.match(highlight.props.style.filter, /drop-shadow/);
+    assert.equal(highlight.props.markerEnd, base.props.markerEnd, "arrowhead matches the highlighted color");
+    assert.equal(highlight.props.pointerEvents, "none", "highlight never steals pointer interaction");
+    const edgeText = nodes.find((n) => n.type === "EdgeText");
+    assert.equal(edgeText.props.label, label);
+    assert.ok(nodes.some((n) => n.type === "EdgeLabelRenderer"), `${rel} renders the tooltip through EdgeLabelRenderer`);
+    const tooltip = nodes.find((n) => n.props?.className === "exploration-edge-tooltip");
+    assert.ok(tooltip, `${rel} renders a hover tooltip`);
+    assert.equal(tooltip.props["data-exploration-edge-tooltip"], label);
+    assert.equal(tooltip.props["data-edge-tooltip-for"], `e-${rel}`);
+    assert.equal(tooltip.props["data-edge-tooltip-active"], "false", "tooltip is hidden until hover or focus");
+    assert.equal(tooltip.props.style.opacity, 0);
+    assert.equal(tooltip.props.style.borderColor, color, "tooltip border preserves the relationship color");
+    assert.equal(textOf(tooltip), label, "tooltip label matches the relationship type");
+    const dot = walk(tooltip).find((n) => n.props?.className === "exploration-edge-tooltip-dot");
+    assert.equal(dot.props.style.backgroundColor, color);
+  }
+});
+
+test("ExplorationEdge routes coverage edges unchanged while adding hover geometry", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const route = explorationEdgeRoutingModule.routeExplorationEdge(
+    { x: 100, y: 80 },
+    { x: 520, y: 260 },
+    { groupBoxes: [], nodeBoxes: [], headerHeight: 92 },
+  );
+  helpers.begin();
+  const tree = ui.ExplorationEdge({
+    id: "e-routed",
+    sourceX: 100,
+    sourceY: 80,
+    targetX: 520,
+    targetY: 260,
+    sourcePosition: "right",
+    targetPosition: "left",
+    style: explorationEdgeHighlightModule.explorationEdgeBaseStyle("#6366f1", false),
+    markerEnd: "url(#arrow)",
+    label: "Intent chain",
+    labelStyle: { fontSize: 10, fontWeight: 600, fill: "#6366f1" },
+    data: { mode: "routed", relation: "derived_from", groupBoxes: [], nodeBoxes: [], headerHeight: 92 },
+  });
+  const nodes = walk(tree);
+  const base = nodes.find((n) => n.type === "BaseEdge");
+  assert.equal(base.props.path, route.path, "routed path geometry is unchanged");
+  const highlight = nodes.find((n) => n.props?.className === "exploration-edge-highlight");
+  assert.equal(highlight.props.d, route.path);
+  const edgeText = nodes.find((n) => n.type === "EdgeText");
+  assert.equal(edgeText.props.x, route.label.x);
+  assert.equal(edgeText.props.y, route.label.y);
+  const wrapper = nodes.find((n) => n.props?.className === "exploration-edge");
+  assert.equal(wrapper.props["data-exploration-edge-mode"], "routed");
+});
+
+test("ExplorationGraph wires relationship hover labels and focus styles onto routed and bezier edges", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const nodes = [
+    baseNode({ id: "root", type: "fact", state: "origin" }),
+    baseNode({ id: "g1", type: "goal", state: "met" }),
+    baseNode({ id: "i1", coverage_targets: [{ asset_id: 42, domain: "authentication" }] }),
+    baseNode({ id: "f1", type: "fact", state: "verified" }),
+  ];
+  const edges = [
+    { src: "root", dst: "g1", rel: "spawns" },
+    { src: "g1", dst: "i1", rel: "spawns" },
+    { src: "i1", dst: "f1", rel: "yields" },
+    { src: "f1", dst: "i1", rel: "proves" },
+  ];
+  const summary42 = covSummary(42, "covered", { covered_count: 1, denominator: 1, total_applicable: 1 });
+  const routed = renderInnerGraph(ui, helpers, {
+    taskId: "5",
+    nodes,
+    edges,
+    assetLabels: { 42: "https://api.example.com/orders" },
+    domainCoverageEnabled: true,
+    assetCoverage: { status: "ready", summaries: { 42: summary42 }, error: null },
+  });
+  const routedEdges = routed.rf.props.edges;
+  assert.ok(routedEdges.some((e) => e.data.relation === "proves"));
+  for (const edge of routedEdges) {
+    const color = ui.relColor[edge.data.relation];
+    const label = ui.relLabel[edge.data.relation];
+    assert.equal(edge.type, "exploration");
+    assert.equal(edge.data.mode, "routed");
+    assert.equal(edge.label, label);
+    assert.equal(edge.ariaLabel, `Edge from ${edge.source} to ${edge.target}: ${label}`);
+    assert.deepEqual(
+      edge.style,
+      explorationEdgeHighlightModule.explorationEdgeBaseStyle(color, Boolean(edge.animated)),
+    );
+    assert.equal(edge.markerEnd.color, color);
+  }
+  const bezier = renderInnerGraph(ui, helpers, { nodes, edges, domainCoverageEnabled: false });
+  const bezierEdges = bezier.rf.props.edges;
+  assert.equal(bezierEdges.length, edges.length);
+  for (const edge of bezierEdges) {
+    const color = ui.relColor[edge.data.relation];
+    const label = ui.relLabel[edge.data.relation];
+    assert.equal(edge.type, "exploration", "flag-off exploration edges still highlight on hover");
+    assert.equal(edge.data.mode, "bezier");
+    assert.equal(edge.data.groupBoxes, undefined);
+    assert.equal(edge.label, label);
+    assert.equal(edge.ariaLabel, `Edge from ${edge.source} to ${edge.target}: ${label}`);
+    assert.equal(edge.style.stroke, color);
+    assert.equal(edge.style.strokeWidth, 2);
+  }
+  const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+  for (const selector of [
+    ".react-flow__edge:hover .exploration-edge-highlight",
+    ".react-flow__edge:focus .exploration-edge-highlight",
+    ".react-flow__edge:focus-visible .exploration-edge-highlight",
+  ]) {
+    assert.ok(css.includes(selector), `globals.css enables hover/focus styling: ${selector}`);
+  }
+  assert.ok(css.includes(".exploration-edge-tooltip {"), "globals.css styles the relationship tooltip pill");
+  assert.ok(css.includes("z-index: 20"), "tooltip renders above cards so it is never occluded");
+  assert.ok(css.includes("pointer-events: none"), "tooltip never captures pointer interaction");
 });
 
 function buildRoutingFixture() {
