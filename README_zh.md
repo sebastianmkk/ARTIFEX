@@ -46,9 +46,9 @@ ARTIFEX 設計成可以完全喺你自己嘅硬件上運行。任何 OpenAI/Anth
 
 ![鏈式分析：已驗證、可能與受阻的鏈接](screenshots/chain-analysis.png)
 
-**探索圖**
+**探索路徑：資產覆蓋分組與懸停高亮**
 
-![探索圖](screenshots/graph.png)
+![探索路徑：資產覆蓋分組與懸停高亮](screenshots/graph.png)
 
 ---
 

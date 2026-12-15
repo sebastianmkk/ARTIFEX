@@ -59,9 +59,9 @@ Captures from the English dark build at 1920×1080. Task views use demo assessme
 
 ![Chain analysis with verified, potential, and blocked links](screenshots/chain-analysis.png)
 
-**Exploration graph**
+**Exploration paths with asset coverage groups and hover highlighting**
 
-![Exploration graph](screenshots/graph.png)
+![Exploration paths with asset coverage groups and hover highlighting](screenshots/graph.png)
 
 ---
 

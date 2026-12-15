@@ -5,6 +5,20 @@ This is the translated upstream ARTEX history from baseline `160fe13`, preservin
 ## Latest changes
 
 ### Added
+- Domain-driven coverage planning: asset-and-domain pairs, planner coverage targets, renewable reservations, evidence-linked claims with lifecycle history, and operator or planner approval for not-applicable claims. Coverage state survives archive and restore, with bounded summary, gap, claim, and per-asset detail APIs.
+- Domain coverage UI: domain tables and claim evidence, per-asset coverage summaries and relationship sheets, grouped Asset coverage graph containers, and large asset groups directly in Exploration Paths.
+- Exploration Paths usability: replicated multi-target intent cards and relationship links, obstacle-aware orthogonal connectors that route around groups and cards, and hover or keyboard-focus highlighting with a glowing path and relationship label.
+
+### Changed
+- New tasks now enable domain coverage by default. Existing task flags are preserved, explicit domain opt-out remains available, and disabling asset coverage also disables domain coverage.
+
+### Fixed
+- Corrected web task creation so Coverage-off no longer sends contradictory flags; added request-body and mock parity regressions and prevented domain coverage from activating before a task has loaded.
+- Closed coverage loading races, preserved multi-asset grouping and exact server-driven counts, and made graph rendering, alias links, and connector routing reliable across refreshes.
+
+## [2.3.5] - 2026-12-11
+
+### Added
 - Remote MCP finding-status updates: `artifex_update_finding_status` lets an `mcp:write` API key update a standalone finding's status with a required reason and optional `expected_status`; `PATCH /api/exploration/findings/{id}/status` enforces task ownership, audit notifications, canonical IDs, bounded bodies and conflict handling. The agent-side `update_finding_status` tool remains available to bound agents.
 - Chain-analysis related-finding expansion: when the operator selects only the source finding, `chain_analyst` searches stored findings and adds relevant existing ones with `add_chain_findings` before mapping links. Operator-selected chains are never widened, only stored findings and evidence are eligible, and the analysis remains read-only/advisory.
 - Joint-chat context for newly mentioned agents: a direct mention after earlier joint turns receives bounded prior `user`/`text`/`result` narrative as untrusted JSON, plus a fresh-turn boundary that retires the previous evidence/review phase. Evidence/review participants reserve file writes, artifact publishing and the final save for the adjudicator.
