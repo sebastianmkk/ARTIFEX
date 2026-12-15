@@ -140,18 +140,53 @@ function textOf(node) {
 
 const domainModule = await import("./domain-coverage.ts");
 
-function mountGraph() {
+function mountGraph({ withFlowHooks = false } = {}) {
   const helpers = makeReact();
+  const extra = {
+    "@/lib/domain-coverage": domainModule,
+    "@/i18n": { useI18n: () => ({ t: (key) => key, locale: "en" }) },
+    "@/i18n/runtime": { translate: (key) => key, getIntlLocale: () => "en" },
+    "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
+  };
+  if (withFlowHooks) {
+    extra["@xyflow/react"] = {
+      Background: "Background",
+      BackgroundVariant: { Dots: "dots" },
+      Controls: "Controls",
+      Handle: "Handle",
+      MarkerType: { ArrowClosed: "arrowclosed" },
+      MiniMap: "MiniMap",
+      Panel: "Panel",
+      Position: { Left: "left", Right: "right" },
+      ReactFlow: "ReactFlow",
+      ReactFlowProvider: "ReactFlowProvider",
+      useNodesState: (initial) => {
+        const [val, setVal] = helpers.react.useState(initial);
+        return [val, setVal, () => undefined];
+      },
+      useEdgesState: (initial) => {
+        const [val, setVal] = helpers.react.useState(initial);
+        return [val, setVal, () => undefined];
+      },
+    };
+  }
   const ui = loadModule("../components/exploration-graph.tsx", {
     react: helpers.react,
-    extra: {
-      "@/lib/domain-coverage": domainModule,
-      "@/i18n": { useI18n: () => ({ t: (key) => key, locale: "en" }) },
-      "@/i18n/runtime": { translate: (key) => key, getIntlLocale: () => "en" },
-      "@/lib/utils": { cn: (...args) => args.filter(Boolean).join(" ") },
-    },
+    extra,
   });
   return { ui, helpers };
+}
+
+function renderInnerGraph(ui, helpers, props) {
+  const outer = ui.ExplorationGraph(props);
+  const innerEl = walk(outer).find((n) => typeof n.type === "function");
+  helpers.begin();
+  innerEl.type(innerEl.props);
+  helpers.drain();
+  helpers.begin();
+  const settled = innerEl.type(innerEl.props);
+  const rf = walk(settled).find((n) => n.type === "ReactFlow");
+  return { rf, nodes: rf.props.nodes };
 }
 
 function baseNode(overrides) {
@@ -320,11 +355,152 @@ test("computeLayout grows rows for tagged intents so siblings never overlap", ()
   ];
   const pos = ui.computeLayout(nodes, edges);
   const gap = Math.abs(pos.get("c").y - pos.get("b").y);
-  // 140 base + 40 header + 2 * 34 rows = 248 for the tagged row.
-  assert.equal(gap, 248);
+  // 140 base + 40 header + 2 * 40 rows = 260 for a two-target row (exceeds 242px rendered height).
+  assert.equal(gap, 260);
   assert.ok(gap > 140, "tagged rows must be taller than plain rows");
   // Untagged sibling columns still use the base height.
   assert.equal(pos.get("a").x, 0);
+
+  // Five-target card renders at ~353px with a 3-line summary; layout gap must clear it.
+  const fiveTagged = baseNode({
+    id: "b",
+    coverage_targets: [
+      { asset_id: 1, domain: "xss" },
+      { asset_id: 2, domain: "ssrf" },
+      { asset_id: 3, domain: "authentication" },
+      { asset_id: 4, domain: "injection" },
+      { asset_id: 5, domain: "exposure" },
+    ],
+  });
+  const fivePos = ui.computeLayout(
+    [baseNode({ id: "a", type: "begin", state: "origin" }), fiveTagged, baseNode({ id: "c" })],
+    edges,
+  );
+  const fiveGap = Math.abs(fivePos.get("c").y - fivePos.get("b").y);
+  assert.equal(fiveGap, 380);
+  assert.ok(fiveGap > 353, "five-target layout gap must exceed measured rendered card height");
+});
+
+test("ExplorationGraph recomputes stale positions when a node's coverage height changes", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const edges = [
+    { src: "a", dst: "b", rel: "spawns" },
+    { src: "a", dst: "c", rel: "spawns" },
+  ];
+  const initialNodes = [
+    baseNode({ id: "a", type: "begin", state: "origin" }),
+    baseNode({ id: "b" }),
+    baseNode({ id: "c" }),
+  ];
+
+  const first = renderInnerGraph(ui, helpers, { nodes: initialNodes, edges });
+  const firstById = new Map(first.nodes.map((n) => [n.id, n]));
+  assert.equal(firstById.get("c").position.y - firstById.get("b").position.y, 140);
+
+  // Node b gains two coverage targets -> row height grows from 140 to 260.
+  const grownNodes = [
+    baseNode({ id: "a", type: "begin", state: "origin" }),
+    baseNode({
+      id: "b",
+      payload: JSON.stringify({
+        coverage_targets: [
+          { asset_id: 1, domain: "xss" },
+          { asset_id: 2, domain: "ssrf" },
+        ],
+      }),
+    }),
+    baseNode({ id: "c" }),
+  ];
+  const grown = renderInnerGraph(ui, helpers, { nodes: grownNodes, edges });
+  const grownById = new Map(grown.nodes.map((n) => [n.id, n]));
+  assert.equal(grownById.get("c").position.y - grownById.get("b").position.y, 260);
+
+  // Node b gains a third target -> row height grows from 260 to 300.
+  const tallerNodes = [
+    baseNode({ id: "a", type: "begin", state: "origin" }),
+    baseNode({
+      id: "b",
+      coverage_targets: [
+        { asset_id: 1, domain: "xss" },
+        { asset_id: 2, domain: "ssrf" },
+        { asset_id: 3, domain: "authentication" },
+      ],
+    }),
+    baseNode({ id: "c" }),
+  ];
+  const taller = renderInnerGraph(ui, helpers, { nodes: tallerNodes, edges });
+  const tallerById = new Map(taller.nodes.map((n) => [n.id, n]));
+  assert.equal(tallerById.get("c").position.y - tallerById.get("b").position.y, 300);
+
+  // Node b drops its targets -> row height shrinks back to 140.
+  const shrunk = renderInnerGraph(ui, helpers, { nodes: initialNodes, edges });
+  const shrunkById = new Map(shrunk.nodes.map((n) => [n.id, n]));
+  assert.equal(shrunkById.get("c").position.y - shrunkById.get("b").position.y, 140);
+});
+
+test("ExplorationGraph preserves positions across updates when computed heights are unchanged", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const edges = [
+    { src: "a", dst: "b", rel: "spawns" },
+    { src: "a", dst: "c", rel: "spawns" },
+  ];
+  const taggedB = baseNode({
+    id: "b",
+    state: "open",
+    coverage_targets: [{ asset_id: 42, domain: "authentication" }],
+  });
+  const nodes = [baseNode({ id: "a", type: "begin", state: "origin" }), taggedB, baseNode({ id: "c" })];
+
+  renderInnerGraph(ui, helpers, { nodes, edges });
+  // Simulate React Flow measuring nodes and user dragging node b to a custom position.
+  helpers.state[0] = helpers.state[0].map((n) =>
+    n.id === "b"
+      ? { ...n, position: { x: 410, y: 25 }, measured: { width: 240, height: 205 } }
+      : { ...n, measured: { width: 240, height: 118 } },
+  );
+
+  const nextNodes = [
+    baseNode({ id: "a", type: "begin", state: "origin" }),
+    { ...taggedB, state: "running" },
+    baseNode({ id: "c" }),
+  ];
+  const updated = renderInnerGraph(ui, helpers, {
+    nodes: nextNodes,
+    edges,
+    assetLabels: { 42: "api.example.com" },
+  });
+  const bNode = updated.nodes.find((n) => n.id === "b");
+  const cNode = updated.nodes.find((n) => n.id === "c");
+  assert.deepEqual(JSON.parse(JSON.stringify(bNode.position)), { x: 410, y: 25 });
+  assert.deepEqual(JSON.parse(JSON.stringify(bNode.measured)), { width: 240, height: 205 });
+  assert.deepEqual(JSON.parse(JSON.stringify(cNode.measured)), { width: 240, height: 118 });
+});
+
+test("ExplorationGraph recomputes stale positions when a new node collides with a retained sibling", () => {
+  const { ui, helpers } = mountGraph({ withFlowHooks: true });
+  const initialNodes = [baseNode({ id: "a", type: "begin", state: "origin" }), baseNode({ id: "c" })];
+  const initialEdges = [{ src: "a", dst: "c", rel: "spawns" }];
+  renderInnerGraph(ui, helpers, { nodes: initialNodes, edges: initialEdges });
+
+  // A new tagged intent arrives ahead of retained sibling c in the same column.
+  const nextNodes = [
+    baseNode({ id: "a", type: "begin", state: "origin" }),
+    baseNode({
+      id: "b",
+      coverage_targets: [
+        { asset_id: 1, domain: "xss" },
+        { asset_id: 2, domain: "ssrf" },
+      ],
+    }),
+    baseNode({ id: "c" }),
+  ];
+  const nextEdges = [
+    { src: "a", dst: "b", rel: "spawns" },
+    { src: "a", dst: "c", rel: "spawns" },
+  ];
+  const updated = renderInnerGraph(ui, helpers, { nodes: nextNodes, edges: nextEdges });
+  const byId = new Map(updated.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get("c").position.y - byId.get("b").position.y, 260);
 });
 
 test("GraphTab skips asset lookup when no intent is tagged", async () => {
@@ -488,6 +664,364 @@ test("GraphTab retries asset lookup after transient failure and skips repeat pol
   await new Promise((r) => setImmediate(r));
   assert.equal(calls.graph, 3);
   assert.equal(calls.assets, 2);
+});
+
+test("GraphTab skips asset lookup on unrelated graph churn when needed asset IDs are already fetched", async () => {
+  const helpers = makeReact();
+  const calls = { graph: 0, assets: 0 };
+  let pollFn = null;
+  let graphResponse = {
+    nodes: [
+      baseNode({
+        id: "1",
+        state: "open",
+        priority: 5,
+        coverage_targets: [{ asset_id: 42, domain: "xss" }],
+      }),
+    ],
+    edges: [],
+  };
+  let assetResponse = [{ asset_id: 42, label: "api.example.com" }];
+  const ui = loadModule("../app/(main)/function/tasks/detail/_tabs/graph-tab.tsx", {
+    react: helpers.react,
+    onInterval: (fn) => {
+      pollFn = fn;
+    },
+    extra: {
+      "@/lib/domain-coverage": domainModule,
+      "@/components/exploration-graph": { ExplorationGraph: "ExplorationGraph" },
+      "@/i18n": { useI18n: () => ({ t: (k) => k, locale: "en" }) },
+      "@/lib/api": {
+        api: {
+          explorationGraph: async () => {
+            calls.graph++;
+            return graphResponse;
+          },
+          taskIntentAssets: async () => {
+            calls.assets++;
+            return assetResponse;
+          },
+        },
+      },
+    },
+  });
+
+  helpers.begin();
+  ui.GraphTab({ taskId: "5" });
+  helpers.drain();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.graph, 1);
+  assert.equal(calls.assets, 1);
+
+  // Unrelated state, priority, summary, and untagged-node churn must not refetch assets.
+  graphResponse = {
+    nodes: [
+      baseNode({
+        id: "1",
+        state: "running",
+        priority: 8,
+        payload: JSON.stringify({ summary: "updated summary" }),
+        coverage_targets: [{ asset_id: 42, domain: "xss" }],
+      }),
+      baseNode({ id: "2", type: "fact", state: "verified" }),
+    ],
+    edges: [{ src: "1", dst: "2", rel: "yields" }],
+  };
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.graph, 2);
+  assert.equal(calls.assets, 1);
+  helpers.begin();
+  let graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.equal(graph.props.nodes.length, 2);
+  assert.equal(graph.props.nodes[0].state, "running");
+
+  // Another intent tagging the same asset ID with a new domain still reuses the cache.
+  graphResponse = {
+    nodes: [...graphResponse.nodes, baseNode({ id: "3", coverage_targets: [{ asset_id: 42, domain: "ssrf" }] })],
+    edges: graphResponse.edges,
+  };
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.graph, 3);
+  assert.equal(calls.assets, 1);
+
+  // Introducing a new asset ID invalidates the signature and triggers a fresh fetch.
+  graphResponse = {
+    nodes: [
+      ...graphResponse.nodes,
+      baseNode({ id: "4", coverage_targets: [{ asset_id: 43, domain: "authentication" }] }),
+    ],
+    edges: graphResponse.edges,
+  };
+  assetResponse = [
+    { asset_id: 42, label: "api.example.com" },
+    { asset_id: 43, label: "auth.example.com" },
+  ];
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.graph, 4);
+  assert.equal(calls.assets, 2);
+  helpers.begin();
+  graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.deepEqual(JSON.parse(JSON.stringify(graph.props.assetLabels)), {
+    42: "api.example.com",
+    43: "auth.example.com",
+  });
+});
+
+test("GraphTab ignores out-of-order asset-label responses and preserves newer cache signature", async () => {
+  const helpers = makeReact();
+  const calls = { graph: 0, assets: 0 };
+  let pollFn = null;
+  let graphResponse = {
+    nodes: [baseNode({ id: "1", coverage_targets: [{ asset_id: 42, domain: "xss" }] })],
+    edges: [],
+  };
+  const pendingAssets = [];
+  const ui = loadModule("../app/(main)/function/tasks/detail/_tabs/graph-tab.tsx", {
+    react: helpers.react,
+    onInterval: (fn) => {
+      pollFn = fn;
+    },
+    extra: {
+      "@/lib/domain-coverage": domainModule,
+      "@/components/exploration-graph": { ExplorationGraph: "ExplorationGraph" },
+      "@/i18n": { useI18n: () => ({ t: (k) => k, locale: "en" }) },
+      "@/lib/api": {
+        api: {
+          explorationGraph: async () => {
+            calls.graph++;
+            return graphResponse;
+          },
+          taskIntentAssets: () => {
+            calls.assets++;
+            return new Promise((resolve, reject) => {
+              pendingAssets.push({ resolve, reject });
+            });
+          },
+        },
+      },
+    },
+  });
+
+  // Poll 1 kicks off asset request #1 for asset 42.
+  helpers.begin();
+  ui.GraphTab({ taskId: "5" });
+  helpers.drain();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 1);
+
+  // Poll 2 adds asset 43 and kicks off asset request #2 while #1 is still in flight.
+  graphResponse = {
+    nodes: [
+      baseNode({
+        id: "1",
+        coverage_targets: [
+          { asset_id: 42, domain: "xss" },
+          { asset_id: 43, domain: "ssrf" },
+        ],
+      }),
+    ],
+    edges: [],
+  };
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 2);
+
+  // Request #2 resolves first with newer data.
+  pendingAssets[1].resolve([
+    { asset_id: 42, label: "new.example.com" },
+    { asset_id: 43, label: "auth.example.com" },
+  ]);
+  await new Promise((r) => setImmediate(r));
+  helpers.begin();
+  let graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.deepEqual(JSON.parse(JSON.stringify(graph.props.assetLabels)), {
+    42: "new.example.com",
+    43: "auth.example.com",
+  });
+
+  // Stale request #1 resolves later and must neither overwrite labels nor corrupt the cached signature.
+  pendingAssets[0].resolve([{ asset_id: 42, label: "stale.example.com" }]);
+  await new Promise((r) => setImmediate(r));
+  helpers.begin();
+  graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.deepEqual(JSON.parse(JSON.stringify(graph.props.assetLabels)), {
+    42: "new.example.com",
+    43: "auth.example.com",
+  });
+
+  // A subsequent poll with the same "42,43" signature must still skip fetching.
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 2);
+});
+
+test("GraphTab ignores late asset-label responses after tagged intents clear", async () => {
+  const helpers = makeReact();
+  const calls = { graph: 0, assets: 0 };
+  let pollFn = null;
+  let graphResponse = {
+    nodes: [baseNode({ id: "1", coverage_targets: [{ asset_id: 42, domain: "xss" }] })],
+    edges: [],
+  };
+  const pendingAssets = [];
+  const ui = loadModule("../app/(main)/function/tasks/detail/_tabs/graph-tab.tsx", {
+    react: helpers.react,
+    onInterval: (fn) => {
+      pollFn = fn;
+    },
+    extra: {
+      "@/lib/domain-coverage": domainModule,
+      "@/components/exploration-graph": { ExplorationGraph: "ExplorationGraph" },
+      "@/i18n": { useI18n: () => ({ t: (k) => k, locale: "en" }) },
+      "@/lib/api": {
+        api: {
+          explorationGraph: async () => {
+            calls.graph++;
+            return graphResponse;
+          },
+          taskIntentAssets: () => {
+            calls.assets++;
+            return new Promise((resolve) => {
+              pendingAssets.push(resolve);
+            });
+          },
+        },
+      },
+    },
+  });
+
+  helpers.begin();
+  ui.GraphTab({ taskId: "5" });
+  helpers.drain();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 1);
+
+  // Tagged intents clear before request #1 settles.
+  graphResponse = { nodes: [baseNode({ id: "1" })], edges: [] };
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+
+  // Late response from request #1 must not install stale labels or cache signature.
+  pendingAssets[0]([{ asset_id: 42, label: "stale.example.com" }]);
+  await new Promise((r) => setImmediate(r));
+  helpers.begin();
+  const graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.deepEqual(JSON.parse(JSON.stringify(graph.props.assetLabels)), {});
+
+  // Re-tagging asset 42 must fetch fresh labels rather than trusting the discarded response.
+  graphResponse = {
+    nodes: [baseNode({ id: "1", coverage_targets: [{ asset_id: 42, domain: "xss" }] })],
+    edges: [],
+  };
+  pollFn();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 2);
+});
+
+test("GraphTab ignores out-of-order graph responses and stale asset fetches after reverting to a cached signature", async () => {
+  const helpers = makeReact();
+  const calls = { graph: 0, assets: 0 };
+  let pollFn = null;
+  const pendingGraphs = [];
+  const pendingAssets = [];
+  const ui = loadModule("../app/(main)/function/tasks/detail/_tabs/graph-tab.tsx", {
+    react: helpers.react,
+    onInterval: (fn) => {
+      pollFn = fn;
+    },
+    extra: {
+      "@/lib/domain-coverage": domainModule,
+      "@/components/exploration-graph": { ExplorationGraph: "ExplorationGraph" },
+      "@/i18n": { useI18n: () => ({ t: (k) => k, locale: "en" }) },
+      "@/lib/api": {
+        api: {
+          explorationGraph: () => {
+            calls.graph++;
+            return new Promise((resolve) => {
+              pendingGraphs.push(resolve);
+            });
+          },
+          taskIntentAssets: () => {
+            calls.assets++;
+            return new Promise((resolve) => {
+              pendingAssets.push(resolve);
+            });
+          },
+        },
+      },
+    },
+  });
+
+  // Poll 1 and Poll 2 overlap; Poll 2 resolves first with asset 42.
+  helpers.begin();
+  ui.GraphTab({ taskId: "5" });
+  helpers.drain();
+  pollFn();
+  assert.equal(calls.graph, 2);
+
+  pendingGraphs[1]({
+    nodes: [baseNode({ id: "new", coverage_targets: [{ asset_id: 42, domain: "xss" }] })],
+    edges: [],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 1);
+  pendingAssets[0]([{ asset_id: 42, label: "cached.example.com" }]);
+  await new Promise((r) => setImmediate(r));
+
+  // Stale Poll 1 graph resolves late and must be ignored completely.
+  pendingGraphs[0]({
+    nodes: [baseNode({ id: "old", coverage_targets: [{ asset_id: 99, domain: "ssrf" }] })],
+    edges: [],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 1);
+  helpers.begin();
+  let graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.equal(graph.props.nodes[0].id, "new");
+
+  // Poll 3 asks for "42,43" (starts asset request #2), then Poll 4 reverts to cached "42".
+  pollFn();
+  pendingGraphs[2]({
+    nodes: [
+      baseNode({
+        id: "new",
+        coverage_targets: [
+          { asset_id: 42, domain: "xss" },
+          { asset_id: 43, domain: "ssrf" },
+        ],
+      }),
+    ],
+    edges: [],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 2);
+
+  pollFn();
+  pendingGraphs[3]({
+    nodes: [baseNode({ id: "new", coverage_targets: [{ asset_id: 42, domain: "xss" }] })],
+    edges: [],
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.assets, 2);
+
+  // Late response from asset request #2 must be discarded so cache signature stays "42".
+  pendingAssets[1]([
+    { asset_id: 42, label: "stale-after-revert.example.com" },
+    { asset_id: 43, label: "extra.example.com" },
+  ]);
+  await new Promise((r) => setImmediate(r));
+  helpers.begin();
+  graph = walk(ui.GraphTab({ taskId: "5" })).find((n) => n.type === "ExplorationGraph");
+  assert.deepEqual(JSON.parse(JSON.stringify(graph.props.assetLabels)), {
+    42: "cached.example.com",
+  });
 });
 
 test("FindingLineageView resolves asset labels for tagged intents when taskId is present", async () => {

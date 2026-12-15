@@ -22,32 +22,37 @@ export function GraphTab({ taskId }: { taskId: string }) {
   // Asset labels are fetched once per distinct set of tagged asset ids.
   const fetchedAssetSigRef = React.useRef("");
   const assetLabelsSigRef = React.useRef("");
+  const graphReqSeqRef = React.useRef(0);
+  const assetReqSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     let cancelled = false;
     sigRef.current = ""; // Task changes force the next refresh.
     fetchedAssetSigRef.current = "";
     assetLabelsSigRef.current = "";
+    graphReqSeqRef.current += 1;
+    assetReqSeqRef.current += 1;
     setAssetLabels({});
     const load = () => {
+      const graphSeq = ++graphReqSeqRef.current;
       api
         .explorationGraph(taskId)
         .then((g) => {
-          if (cancelled) return;
+          if (cancelled || graphSeq !== graphReqSeqRef.current) return;
           const ns = g.nodes ?? [];
           const es = g.edges ?? [];
           const sig = JSON.stringify([
             ns.map((n) => [n.id, n.type, n.state, n.priority, n.payload, n.coverage_targets]),
             es.map((e) => [e.src, e.dst, e.rel]),
           ]);
-          const changed = sig !== sigRef.current;
-          if (changed) {
+          if (sig !== sigRef.current) {
             sigRef.current = sig;
             setNodes(ns);
             setEdges(es);
           }
           const neededIds = collectCoverageTargetAssetIds(ns);
           if (neededIds.length === 0) {
+            assetReqSeqRef.current += 1;
             fetchedAssetSigRef.current = "";
             if (assetLabelsSigRef.current !== "") {
               assetLabelsSigRef.current = "";
@@ -56,11 +61,15 @@ export function GraphTab({ taskId }: { taskId: string }) {
             return;
           }
           const neededSig = neededIds.join(",");
-          if (!changed && fetchedAssetSigRef.current === neededSig) return;
+          if (fetchedAssetSigRef.current === neededSig) {
+            assetReqSeqRef.current += 1;
+            return;
+          }
+          const assetSeq = ++assetReqSeqRef.current;
           void api
             .taskIntentAssets(taskId)
             .then((assets) => {
-              if (cancelled) return;
+              if (cancelled || assetSeq !== assetReqSeqRef.current) return;
               fetchedAssetSigRef.current = neededSig;
               const nextMap = buildIntentAssetLabelMap(assets);
               const nextSig = JSON.stringify(nextMap);
@@ -80,6 +89,8 @@ export function GraphTab({ taskId }: { taskId: string }) {
     const timer = setInterval(load, 20000);
     return () => {
       cancelled = true;
+      graphReqSeqRef.current += 1;
+      assetReqSeqRef.current += 1;
       clearInterval(timer);
     };
   }, [taskId]);
