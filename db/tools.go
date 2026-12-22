@@ -115,6 +115,7 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
 		return nil, err
 	}
+	t.Schema = toolpolicy.SanitizeSchemaRaw(t.Key, t.Schema)
 	if len(agents) > 0 {
 		_ = json.Unmarshal(agents, &t.Agents)
 	}

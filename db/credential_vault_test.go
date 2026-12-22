@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const testVaultKeyB64 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
@@ -42,15 +44,128 @@ func credentialBaseDSN(t *testing.T) string {
 	if dsn == "" {
 		t.Skip("ARTIFEX_PG_DSN required (explicit disposable loopback PostgreSQL)")
 	}
+	validateCredentialTestDSN(t, dsn, "")
+	return dsn
+}
+
+func validateCredentialTestDSN(t *testing.T, dsn, expectedDatabase string) *pgx.ConnConfig {
+	t.Helper()
 	u, err := url.Parse(dsn)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() == "" {
 		t.Fatal("ARTIFEX_PG_DSN must be a valid PostgreSQL URL")
 	}
-	ip := net.ParseIP(u.Hostname())
-	if u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+	for key := range u.Query() {
+		switch strings.ToLower(key) {
+		case "dbname", "database", "host", "hostaddr", "port", "service":
+			t.Fatalf("ARTIFEX_PG_DSN must not override endpoint or database (%s)", key)
+		}
+	}
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("ARTIFEX_PG_DSN is not a valid loopback PostgreSQL URL")
+	}
+	if len(config.Fallbacks) != 0 {
+		t.Fatal("ARTIFEX_PG_DSN must select exactly one loopback endpoint")
+	}
+	ip := net.ParseIP(config.Host)
+	if config.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 		t.Fatal("credential fixtures require explicit loopback PostgreSQL")
 	}
+	if config.Database == "" {
+		t.Fatal("ARTIFEX_PG_DSN must select a database")
+	}
+	pathDB, err := url.PathUnescape(strings.TrimPrefix(u.Path, "/"))
+	if err != nil || pathDB == "" || config.Database != pathDB {
+		t.Fatal("ARTIFEX_PG_DSN database does not match the driver-selected database")
+	}
+	if expectedDatabase != "" && config.Database != expectedDatabase {
+		t.Fatal("driver did not select the owned disposable credential fixture database")
+	}
+	return config
+}
+
+func verifyLoopbackDatabase(t *testing.T, config *pgx.ConnConfig, expectedDatabase string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal("could not verify effective loopback fixture database before use")
+	}
+	defer conn.Close(ctx)
+	var current string
+	if err := conn.QueryRow(ctx, `SELECT current_database()`).Scan(&current); err != nil {
+		t.Fatal("could not verify effective fixture database before use")
+	}
+	if current != expectedDatabase {
+		t.Fatal("effective driver-selected database does not match the owned disposable fixture")
+	}
+}
+
+func createFreshLoopbackDatabase(t *testing.T, prefix string) string {
+	t.Helper()
+	base := credentialBaseDSN(t)
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal("invalid loopback PostgreSQL URL")
+	}
+	baseConfig := validateCredentialTestDSN(t, base, "")
+	admin, err := sql.Open("pgx", base)
+	if err != nil {
+		t.Fatal("open loopback PostgreSQL admin connection")
+	}
+	ctx := context.Background()
+	if err := admin.PingContext(ctx); err != nil {
+		admin.Close()
+		t.Fatal("connect loopback PostgreSQL admin database")
+	}
+	var adminDB string
+	if err := admin.QueryRowContext(ctx, `SELECT current_database()`).Scan(&adminDB); err != nil {
+		admin.Close()
+		t.Fatal("verify loopback PostgreSQL admin database")
+	}
+	if adminDB != baseConfig.Database {
+		admin.Close()
+		t.Fatal("admin connection selected an unexpected database")
+	}
+	name := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE "`+name+`"`); err != nil {
+		admin.Close()
+		t.Fatal("create disposable credential fixture database")
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
+		admin.Close()
+	})
+	fresh := *u
+	fresh.Path = "/" + name
+	dsn := fresh.String()
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("invalid disposable credential fixture DSN")
+	}
+	if len(config.Fallbacks) != 0 {
+		t.Fatal("disposable credential fixture selects fallback endpoints")
+	}
+	ip := net.ParseIP(config.Host)
+	if config.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		t.Fatal("disposable credential fixture endpoint is not loopback")
+	}
+	if config.Database != name || config.Port != baseConfig.Port {
+		t.Fatal("disposable credential fixture DSN did not select the owned database")
+	}
+	verifyLoopbackDatabase(t, config, name)
 	return dsn
+}
+
+func openFreshVaultDBWithDSN(t *testing.T) (*DB, string) {
+	t.Helper()
+	dsn := createFreshLoopbackDatabase(t, "artifex_vaulttest")
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatal("open disposable credential fixture database")
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d, dsn
 }
 
 func openVaultTestDBWithDir(t *testing.T) (*DB, string) {
@@ -72,35 +187,6 @@ func openVaultTestDB(t *testing.T) *DB {
 	t.Helper()
 	d, _ := openVaultTestDBWithDir(t)
 	return d
-}
-
-func openFreshVaultDBWithDSN(t *testing.T) (*DB, string) {
-	t.Helper()
-	base := credentialBaseDSN(t)
-	u, err := url.Parse(base)
-	if err != nil {
-		t.Fatal("invalid loopback PostgreSQL URL")
-	}
-	name := fmt.Sprintf("artifex_vaulttest_%d", time.Now().UnixNano())
-	admin, err := sql.Open("pgx", base)
-	if err != nil {
-		t.Fatal("open loopback PostgreSQL admin connection")
-	}
-	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal("create disposable credential fixture database")
-	}
-	t.Cleanup(func() {
-		_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
-		admin.Close()
-	})
-	u.Path = "/" + name
-	d, err := Open(u.String())
-	if err != nil {
-		t.Fatal("open disposable credential fixture database")
-	}
-	t.Cleanup(func() { _ = d.Close() })
-	return d, u.String()
 }
 
 func openFreshVaultDB(t *testing.T) *DB {

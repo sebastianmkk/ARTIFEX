@@ -33,7 +33,7 @@ import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { AUTH_TYPE_OPTIONS, credentialSecretField } from "@/lib/credential-vault";
+import { AUTH_TYPE_OPTIONS, credentialSecretField, trimCredentialWhitespace, validateCredentialRow } from "@/lib/credential-vault";
 import type { CredentialMetadata } from "@/lib/types";
 
 export default function CredentialsPage() {
@@ -113,8 +113,16 @@ export default function CredentialsPage() {
   }
 
   async function save() {
-    if (!domain.trim() || !username.trim()) {
-      toast.error(swt("interface.m2933"));
+    const normalized = {
+      domain: trimCredentialWhitespace(domain).toLowerCase(),
+      username: trimCredentialWhitespace(username),
+      authType: trimCredentialWhitespace(authType).toLowerCase() || "basic",
+      secret,
+      note,
+    };
+    const fieldErrors = validateCredentialRow(normalized);
+    if (Object.keys(fieldErrors).length > 0) {
+      toast.error(swt((fieldErrors.domain || fieldErrors.username || fieldErrors.secret || fieldErrors.auth_type || fieldErrors.note) as "interface.m2933"));
       return;
     }
     if (!editing && !secret) {
@@ -132,9 +140,9 @@ export default function CredentialsPage() {
       secret?: string;
       note?: string;
     } = {
-      domain: domain.trim(),
-      username: username.trim(),
-      auth_type: authType,
+      domain: normalized.domain,
+      username: normalized.username,
+      auth_type: normalized.authType,
       note,
     };
     if (editing?.id) payload.id = editing.id;
@@ -171,9 +179,14 @@ export default function CredentialsPage() {
     setImporting(true);
     try {
       const result = await api.importLegacyCredentials(importReplace);
-      toast.success(swt("interface.m2953", { p0: result.imported, p1: result.skipped }));
-      if (result.conflicts > 0) {
-        toast.warning(swt("interface.m2961", { p0: result.conflicts }));
+      if (result.replaced > 0) {
+        toast.success(swt("interface.m2964", { p0: result.imported, p1: result.skipped, p2: result.replaced }));
+      } else {
+        toast.success(swt("interface.m2953", { p0: result.imported, p1: result.skipped }));
+      }
+      const kept = Math.max(0, result.conflicts - result.replaced);
+      if (kept > 0) {
+        toast.warning(swt("interface.m2961", { p0: kept }));
       }
       load();
     } catch (err) {
@@ -402,7 +415,7 @@ export default function CredentialsPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{swt("interface.m2952")}</AlertDialogTitle>
-            <AlertDialogDescription>{swt("interface.m2907")}</AlertDialogDescription>
+            <AlertDialogDescription>{swt("interface.m2963")}</AlertDialogDescription>
           </AlertDialogHeader>
           <label className="flex items-center gap-2 text-sm">
             <Checkbox checked={importReplace} onCheckedChange={(checked) => setImportReplace(checked === true)} />

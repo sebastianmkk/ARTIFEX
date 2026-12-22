@@ -27,8 +27,9 @@ async function connect(t, overrides = {}) {
 
 async function call(client, name, args = {}) {
   const result = await client.callTool({ name: `artifex_${name}`, arguments: args });
-  assert.ok(!result.isError, JSON.stringify(result.content));
-  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.ok(!result.isError, `tool call ${name} failed`);
+  const parsed = JSON.parse(result.content[0].text);
+  assert.ok(JSON.stringify(parsed) === JSON.stringify(result.structuredContent), `tool call ${name} response mismatch`);
   return result.structuredContent.data;
 }
 

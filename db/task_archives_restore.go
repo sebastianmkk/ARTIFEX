@@ -221,6 +221,18 @@ func (d *DB) restoreTaskArchive(
 	if streamedLLMRecords != "" && llmRecords == nil {
 		return nil, locale.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
 	}
+	if credRaw := snapshot.Tables["task_credentials"]; len(credRaw) > 0 {
+		credRows, err := decodeArchiveRows(credRaw)
+		if err != nil {
+			return nil, locale.Errorf("%w: task credentials are unreadable", ErrTaskArchiveFormatMismatch)
+		}
+		if len(credRows) > 0 {
+			vault := d.CredentialVault()
+			if vault == nil || !vault.Enabled() || vault.keys == nil {
+				return nil, ErrCredentialVaultDisabled
+			}
+		}
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -276,7 +288,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds); err != nil {
 		return nil, err
 	}
-	if err := restoreTaskCredentialsTx(tx, d.vault, taskID, snapshot.Tables["task_credentials"]); err != nil {
+	if err := restoreTaskCredentialsTx(tx, d.CredentialVault(), taskID, snapshot.Tables["task_credentials"]); err != nil {
 		return nil, locale.Errorf("restore task_credentials: %w", err)
 	}
 
@@ -839,6 +851,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
+		return err
+	}
+	// Force deferred constraints/triggers to fire before irreversible filesystem
+	// cleanup so a COMMIT-time failure cannot lose the recoverable package.
+	if _, err := tx.Exec(`SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
 		return err
 	}
 	if cleanup != nil {

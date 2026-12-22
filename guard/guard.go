@@ -11,7 +11,6 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/sebastian93921/artifex/locale"
-	"github.com/sebastian93921/artifex/secretredact"
 	"regexp"
 	"sync"
 	"time"
@@ -239,10 +238,6 @@ func (g *Guard) block(tool, reason, cmd string) hook.Result {
 }
 
 func (g *Guard) record(tool, action, reason, cmd string) {
-	tool = secretredact.ScrubString(tool)
-	action = secretredact.ScrubString(action)
-	reason = secretredact.ScrubString(reason)
-	cmd = string(secretredact.ScrubJSON([]byte(cmd)))
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})

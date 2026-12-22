@@ -46,18 +46,24 @@ test("empty rows are ignored and invalid non-empty rows block submission", () =>
   assert.equal(validation.invalid, true);
   assert.ok(validation.errors[2].domain);
   const built = buildCreateTaskCredentials(rows);
-  assert.deepEqual(built, [{ domain: "app.example.test", username: "alice", auth_type: "basic", password: "synthetic-pw" }]);
+  assert.equal(built.length, 1, "built credential row count");
+  assert.equal(built[0].domain, "app.example.test", "built credential domain");
+  assert.equal(built[0].username, "alice", "built credential username");
+  assert.equal(built[0].auth_type, "basic", "built credential auth type");
+  assert.equal(built[0].password === "synthetic-pw", true, "built credential payload mismatch");
 });
 
 test("domain and username grammar align with the backend and report field errors", () => {
   assert.equal(validCredentialDomain("app.example.test:8443"), true);
   assert.equal(validCredentialDomain("app.example.test"), true);
   assert.equal(validCredentialDomain("[::1]:8080"), true);
-  for (const bad of ["https://app.example.test/login", "app.example.test/path", " app.example.test", "app.example.test?x=1", "a:b", "user@app.example.test", "app.example.test\t"]) {
+  assert.equal(validCredentialDomain("2001:db8:0:0:0:0:0:1"), true);
+  assert.equal(validCredentialDomain("::ffff:192.0.2.1"), true);
+  for (const bad of ["https://app.example.test/login", "app.example.test/path", " app.example.test", "app.example.test?x=1", "a:b", "user@app.example.test", "app.example.test\t", "2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0"]) {
     assert.equal(validCredentialDomain(bad), false, bad);
   }
   assert.equal(validCredentialUsername("alice"), true);
-  for (const bad of ["bad:user", "bad user", "bad\tuser", "bad\nuser", ""]) {
+  for (const bad of ["bad:user", "bad user", "bad\tuser", "bad\nuser", "\u00a0", ""]) {
     assert.equal(validCredentialUsername(bad), false, bad);
   }
   const cases = [
@@ -67,11 +73,11 @@ test("domain and username grammar align with the backend and report field errors
     { ...emptyCredentialRow(), domain: "app.example.test:bad", username: "alice" },
     { ...emptyCredentialRow(), domain: "\t", username: "\t" },
   ];
-  for (const row of cases) {
+  cases.forEach((row, index) => {
     const errors = validateCredentialRow(row);
-    assert.ok(Object.keys(errors).length > 0, JSON.stringify(row));
+    assert.ok(Object.keys(errors).length > 0, `invalid credential case ${index} was accepted`);
     assert.ok(errors.domain || errors.username);
-  }
+  });
 });
 
 test("encoded secret payload bounds and duplicate normalized identities block submission", () => {
@@ -261,9 +267,12 @@ test("mounted credentials page performs CRUD, cancel clearing, storage-free secr
   const saveButton = findNode(tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2904"));
   await saveButton.props.onClick();
   await mounted.settle();
-  assert.deepEqual(JSON.parse(JSON.stringify(calls.save[0])), {
-    domain: "New.Example.TEST", username: "bob", auth_type: "basic", note: "note", password: "synthetic-create-secret",
-  });
+  const saved = JSON.parse(JSON.stringify(calls.save[0]));
+  assert.equal(saved.domain, "new.example.test", "saved credential domain");
+  assert.equal(saved.username, "bob", "saved credential username");
+  assert.equal(saved.auth_type, "basic", "saved credential auth type");
+  assert.equal(saved.note, "note", "saved credential note");
+  assert.equal(saved.password === "synthetic-create-secret", true, "saved credential payload mismatch");
   findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2896")).props.onClick();
   mounted.render();
   assert.equal(findNode(mounted.tree, (n) => n.props.id === "credential-secret").props.value, "");
@@ -374,4 +383,33 @@ test("tool parameter sensitivity policy blocks secret defaults in the generic ed
   assert.equal(policy.isSensitiveToolParam("record_fact", "confidence"), false);
   assert.equal(policy.isSensitiveToolParam("custom_tool", "api_key"), true);
   assert.equal(policy.isSensitiveToolParam("custom_tool", "password"), true);
+});
+
+test("mounted import confirmation scopes replacement and reports kept versus replaced correctly", async () => {
+  const mountImport = async (result) => {
+    const api = {
+      commonCredentials: async () => ({ items: [], total: 0, page: 1, size: 20 }),
+      importLegacyCredentials: async () => ({ ...result }),
+    };
+    const mounted = mountTsx("src/app/(main)/function/credentials/page.tsx", { api });
+    await mounted.settle();
+    const open = findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952"));
+    assert.ok(open, "import button missing");
+    open.props.onClick();
+    const tree = mounted.render();
+    const allText = textOf(tree);
+    assert.ok(allText.includes("interface.m2963"), "import confirmation description missing");
+    const actions = findAll(tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952"));
+    const confirm = actions.at(-1);
+    assert.ok(confirm, "import confirmation action missing");
+    await confirm.props.onClick();
+    await mounted.settle();
+    return mounted.notifications;
+  };
+  const replaced = await mountImport({ imported: 2, skipped: 0, conflicts: 2, replaced: 2 });
+  assert.ok(replaced.success.some((m) => m.includes("interface.m2964") && m.includes("p2=2")), "replacement success message missing");
+  assert.equal(replaced.warning.length, 0, "replacement reported conflicts as kept");
+  const kept = await mountImport({ imported: 1, skipped: 1, conflicts: 1, replaced: 0 });
+  assert.ok(kept.success.some((m) => m.includes("interface.m2953") && m.includes("p0=1") && m.includes("p1=1")), "kept import success message missing");
+  assert.ok(kept.warning.some((m) => m.includes("interface.m2961") && m.includes("p0=1")), "kept conflict count missing");
 });

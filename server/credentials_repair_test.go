@@ -109,8 +109,8 @@ func TestTaskArchiveFinalDeleteFilesystemFailureAndRetry(t *testing.T) {
 		t.Fatalf("credential rows remained after retry rows=%d err=%v", rows, err)
 	}
 
-	// Failure after unlink removes the staged file; the rollback rename cannot
-	// restore it, but a retry still deletes the metadata and reports success.
+	// Failure reported after unlink is recovered from the dedicated hard-link
+	// recovery copy, so the archive package stays restorable until retry.
 	taskID2, job2 := makeReadyArchive("postunlink")
 	original2, staged2 := job2.ArchivePath, job2.ArchivePath+".deleting-"+strconv.FormatInt(job2.ID, 10)
 	if _, err := s.m.pg.QueueTaskArchiveDelete(job2.ID); err != nil {
@@ -131,11 +131,14 @@ func TestTaskArchiveFinalDeleteFilesystemFailureAndRetry(t *testing.T) {
 		removeTaskArchiveFile = prevRemove
 		t.Fatalf("post-unlink delete state = %v err=%v", failed2, err)
 	}
-	if _, err := os.Stat(original2); !os.IsNotExist(err) {
-		t.Fatalf("original package unexpectedly present after unlink rollback failure: %v", err)
+	if _, err := os.Stat(original2); err != nil {
+		t.Fatalf("recovery copy did not restore original package after unlink error: %v", err)
 	}
 	if _, err := os.Stat(staged2); !os.IsNotExist(err) {
-		t.Fatalf("staged package unexpectedly present after unlink rollback failure: %v", err)
+		t.Fatalf("staged package unexpectedly present after unlink rollback: %v", err)
+	}
+	if _, err := os.Stat(staged2 + ".recovery"); !os.IsNotExist(err) {
+		t.Fatalf("recovery copy unexpectedly present after unlink rollback: %v", err)
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id=$1`, taskID2).Scan(&rows); err != nil || rows != 1 {
 		removeTaskArchiveFile = prevRemove

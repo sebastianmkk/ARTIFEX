@@ -634,6 +634,62 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 	return errors.Join(errs...)
 }
 
+func isOwnedArchiveTempName(name string) bool {
+	if !strings.HasPrefix(name, ".") {
+		return false
+	}
+	base := strings.TrimPrefix(name, ".")
+	idx := strings.Index(base, ".rotating-")
+	if idx <= 0 {
+		return false
+	}
+	base = base[:idx]
+	if !strings.HasSuffix(base, ".tar.zst") {
+		return false
+	}
+	if strings.HasPrefix(base, "task-") {
+		return true
+	}
+	return false
+}
+
+func purgeTaskArchiveOwnedRemnants(f *taskArchiveFS, archivePath string, archiveID int64) error {
+	dir := filepath.Dir(archivePath)
+	base := filepath.Base(archivePath)
+	entries, err := f.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	prefix := "." + base + ".rotating-"
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if err := f.check(full); err != nil {
+			return err
+		}
+		info, err := f.Lstat(full)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := removeTaskArchivePackageConfirmed(f, full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 	f, err := openTaskArchiveFS(dataDir)
 	if err != nil {
@@ -654,17 +710,28 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 			continue
 		}
 		name := entry.Name()
-		marker := strings.LastIndex(name, ".deleting-")
+		if strings.HasPrefix(name, ".") && strings.Contains(name, ".rotating-") {
+			if isOwnedArchiveTempName(name) {
+				if err := removeTaskArchiveFile(f, filepath.Join(root, name)); err != nil && !os.IsNotExist(err) {
+					errs = append(errs, err)
+				}
+			}
+			continue
+		}
+		isRecovery := strings.HasSuffix(name, ".recovery")
+		baseName := strings.TrimSuffix(name, ".recovery")
+		marker := strings.LastIndex(baseName, ".deleting-")
 		if marker < 0 {
 			continue
 		}
-		archiveID, err := strconv.ParseInt(name[marker+len(".deleting-"):], 10, 64)
+		archiveID, err := strconv.ParseInt(baseName[marker+len(".deleting-"):], 10, 64)
 		if err != nil || archiveID <= 0 {
 			continue
 		}
-		staged := filepath.Join(root, name)
-		original := filepath.Join(root, name[:marker])
-		if err := f.check(staged, original); err != nil {
+		staged := filepath.Join(root, baseName)
+		recovery := staged + ".recovery"
+		original := filepath.Join(root, baseName[:marker])
+		if err := f.check(staged, recovery, original); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -673,9 +740,46 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 			errs = append(errs, err)
 			continue
 		}
+		if isRecovery {
+			if archive == nil {
+				if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
+					errs = append(errs, err)
+				}
+				continue
+			}
+			if _, origErr := f.Lstat(original); origErr == nil {
+				_ = removeTaskArchivePackageConfirmed(f, recovery)
+				continue
+			} else if !os.IsNotExist(origErr) {
+				errs = append(errs, origErr)
+				continue
+			}
+			if _, stagedErr := f.Lstat(staged); stagedErr == nil {
+				if archive == nil || archive.State == pgdb.DeleteQueued || archive.State == pgdb.Deleting || archive.State == pgdb.DeleteFailed {
+					if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
+						errs = append(errs, err)
+					}
+					continue
+				}
+				errs = append(errs, locale.Errorf("archive delete recovery copy conflicts with staged path: %s", recovery))
+				continue
+			} else if !os.IsNotExist(stagedErr) {
+				errs = append(errs, stagedErr)
+				continue
+			}
+			if err := f.Rename(recovery, original); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
 		if archive == nil {
 			if err := f.Remove(staged); err != nil && !os.IsNotExist(err) {
 				errs = append(errs, err)
+			}
+			if _, recErr := f.Lstat(recovery); recErr == nil {
+				if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
+					errs = append(errs, err)
+				}
 			}
 			continue
 		}
@@ -692,6 +796,12 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 		}
 		if err := f.Rename(staged, original); err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if _, recErr := f.Lstat(recovery); recErr == nil {
+			if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -723,6 +833,34 @@ func stageTaskArchivePackageDelete(dataDir, archivePath string, archiveID int64)
 		return staged, false, err
 	}
 	return staged, false, nil
+}
+
+func credentialKeyObjectInfos(dataDir string) []os.FileInfo {
+	var infos []os.FileInfo
+	keysDir := filepath.Join(dataDir, "keys")
+	if info, err := os.Lstat(keysDir); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		infos = append(infos, info)
+		if entries, readErr := os.ReadDir(keysDir); readErr == nil {
+			for _, entry := range entries {
+				if info, err := os.Lstat(filepath.Join(keysDir, entry.Name())); err == nil {
+					infos = append(infos, info)
+				}
+			}
+		}
+	}
+	return infos
+}
+
+func isCredentialKeyAlias(info os.FileInfo, keyInfos []os.FileInfo) bool {
+	if info == nil || len(keyInfos) == 0 {
+		return false
+	}
+	for _, keyInfo := range keyInfos {
+		if os.SameFile(info, keyInfo) {
+			return true
+		}
+	}
+	return false
 }
 
 func writeTaskArchivePackage(dataDir, path, payloadDir string, snapshot *pgdb.TaskArchiveSnapshot) (originalSize, compressedSize int64, checksum string, err error) {
@@ -789,6 +927,7 @@ func writeTaskArchivePackage(dataDir, path, payloadDir string, snapshot *pgdb.Ta
 		_ = encoder.Close()
 		return 0, 0, "", err
 	}
+	keyInfos := credentialKeyObjectInfos(f.dir)
 	walkErr := fs.WalkDir(f.root.FS(), payloadRelative, func(current string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -800,6 +939,10 @@ func writeTaskArchivePackage(dataDir, path, payloadDir string, snapshot *pgdb.Ta
 		info, err := entry.Info()
 		if err != nil {
 			return err
+		}
+		if isCredentialKeyAlias(info, keyInfos) {
+			log.Print(locale.Text(locale.ServerDefault(), "[task-archive] Skipping protected credential key object alias"))
+			return nil
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			// The archive format supports only regular files and directories; extraction rejects other types.

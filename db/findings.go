@@ -441,7 +441,6 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 		return 0, Activity{}, err
 	}
 
-	audit = scrubActivity(audit)
 	audit.NodeID = &intentID
 	if summary := strings.TrimSpace(audit.Summary); summary != "" {
 		audit.Summary = fmt.Sprintf("%s #%d", summary, intentID)

@@ -27,10 +27,15 @@ the flag does not create credentials, modify tasks, or start execution.
   secrets are never stored in PostgreSQL.
 - Key resolution order: `ARTIFEX_SECRET_KEY` (base64 or hex 32-byte key), then
   `<dataDir>/keys/secret.key` (base64). The key directory must be mode `0700`
-  and the key file mode `0600`; symlinked key directories/files or aliases are
-  rejected. A random key is generated only when no encrypted rows exist. If
-  encrypted rows exist live or only inside archived task packages, and the key
-  is missing or cannot decrypt every row, startup fails closed.
+  and the key file mode `0600` with a single link; symlinked key
+  directories/files and hard-link aliases are rejected. Before any key is
+  generated, rotated or retired, every retained task archive package is
+  inventoried through confined managed-root I/O: package checksum/size,
+  manifest identity, manifest and database row counts, credential identities,
+  and decryptability must reconcile. A random key is generated only when no
+  live encrypted rows and no retained cold encrypted rows exist. If any
+  encrypted row exists live or only inside archived packages, and the key is
+  missing, corrupt or cannot decrypt every row, startup fails closed.
 
 ### Rotation and recovery runbook
 
@@ -40,15 +45,23 @@ the flag does not create credentials, modify tasks, or start execution.
 3. Start ARTIFEX. Startup decrypts with active-then-previous and re-encrypts
    live rows and cold archive packages under the active key, then verifies
    every live and archived row decrypts with the active key. Rotation is
-   resumable through a key-directory journal if interrupted; active-only
-   startup verifies/reconciles it without needing the retired key. Rotation is
-   refused while the feature flag is disabled and writes nothing in that state.
-4. After startup succeeds and a backup of the rotated database is retained,
-   remove `ARTIFEX_SECRET_KEY_OLD`. Never delete the only copy of the key
-   while encrypted rows remain; key loss makes those credentials unrecoverable.
+   resumable through a key-directory journal if interrupted; startup recovery
+   is fenced by the archive-worker lock and skipped without writes while the
+   feature flag is disabled or another worker holds the lock. Pending rotation
+   journals remain readable/verified without mutating metadata. Rotation is
+   refused while the feature flag is disabled.
+4. Before removing `ARTIFEX_SECRET_KEY_OLD`, explicitly verify active-only
+   decryptability of every live and archived row with only
+   `ARTIFEX_SECRET_KEY` (`VerifyActiveKey`, or restart with old key unset and
+   wait for verification success), and retain a backup of the rotated database.
+   Startup success alone is not proof that every retained cold row decrypts
+   under the active key. Never delete the only copy of the key while encrypted
+   rows remain; key loss makes those credentials unrecoverable.
 5. Rollback disables the feature flag; it does not drop tables, delete keys,
-   rotate rows, mutate tasks, or start work. Restore works with the active key
-   alone once rotation is complete.
+   rotate rows, mutate tasks, or start work. While disabled, restore refuses to
+   write credential rows and leaves the package intact; final retention purge
+   still removes the task's packed credentials. Restore works with the active
+   key alone once rotation is complete.
 
 ## Creation, snapshots and precedence
 
@@ -114,19 +127,21 @@ returns credential metadata only.
   unrelated domain. This is the only agent path that returns secret values.
 - No agent tool can write the common vault.
 - Planner/worker graph overviews include credential labels (domain, username,
-  auth type, origin, source, has_secret) without plaintext secrets. Activity
-  logs, approval/audit history, LLM record request/response bodies (normalized
-  and raw wire capture), side-question checkpoints, session transcripts and
-  subagent transcripts scrub credential tool inputs, `list_task_credentials`
-  outputs, generic secret-shaped tool fields and learned secret values.
-  Oversized valid list results are split into bounded content blocks before the
-  SDK output cap so they cannot create spilled output files. The live model
-  request still contains secrets returned by `list_task_credentials` during a
-  run; the redaction prevents durable persistence and diagnostics, not the
-  authorized live tool use. The vault protects database dumps, backups, and
-  replicas, not a running process or an authorized agent that requests a
-  secret. Generic tool editors disable schema defaults for credential tools and
-  sensitive parameter names (`password`, `token`, `secret`, `cookie`, etc.).
+  auth type, origin, source, has_secret) without plaintext secrets.
+- Amended threat model: plaintext credentials are accepted in authorized
+  task-scoped agent/LLM messages and their ordinary task records/archives
+  (self-hosted or NDA-covered models). Process-global redaction and rewriting
+  of stored task records/archives is intentionally not used. Vault tables
+  stay encrypted; operator metadata APIs, create-task UI/MCP responses, public
+  artifacts and unrelated tasks must not expose values. The vault protects
+  database dumps, backups, and replicas for the vault tables, not a running
+  process or an authorized agent that requests a secret.
+- Oversized valid list results are split into bounded content blocks before the
+  SDK output cap so they stay valid JSON without SDK spill/truncation. All
+  credential-schema defaults, including composed-schema and root-object
+  defaults, are rejected at storage, stripped at projection/runtime, and
+  blocked in the tool editor; sensitive-parameter defaults remain blocked for
+  other tools, while legitimate non-secret defaults are preserved.
 
 ## Archive, restore and retention
 

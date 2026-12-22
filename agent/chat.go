@@ -7,14 +7,14 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/sebastian93921/artifex/db"
+	"github.com/sebastian93921/artifex/guard"
+	"github.com/sebastian93921/artifex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
-	"github.com/sebastian93921/artifex/db"
-	"github.com/sebastian93921/artifex/guard"
-	"github.com/sebastian93921/artifex/intercept"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -183,13 +183,11 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.
 	if c.tx != nil {
-		scrubTranscriptSession(c.tx, sessionID)
 		_ = s.Resume(sessionID)
 	}
 	// re-unlock skill-gated MCPs from prior Skill() calls in the reloaded history so
 	// revealed tools stay callable across the fresh session.
 	seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-	ctx = withTranscriptStore(ctx, c.tx)
 	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey

@@ -2,19 +2,17 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"github.com/sebastian93921/artifex/locale"
-	"github.com/sebastian93921/artifex/secretredact"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/intercept"
 	"github.com/sebastian93921/artifex/sidequestion"
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
@@ -40,18 +38,10 @@ func captureRun(ctx context.Context, opts agentcore.Options, input string, emit 
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
-	if tx := transcriptStoreFrom(ctx); tx != nil {
-		defer scrubTranscriptSession(tx, s.SessionID())
-	}
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
-		r = scrubCaptureActivity(r)
 		if r.Kind == "text" || r.Kind == "tool_result" {
-			text := r.Detail
-			if r.Kind == "tool_result" {
-				text = redactCredentialToolOutput(r.Tool, text)
-			}
-			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: text, IsError: r.IsError})
+			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})
 		}
 		if emit != nil {
 			emit(r)
@@ -112,9 +102,9 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			if inner := deferredBrowserTool(ev.ToolUse.Name, ev.ToolUse.Input); inner != "" {
 				deferredTools[ev.ToolUse.ID] = inner
 			}
-			in := string(redactCredentialToolInput(ev.ToolUse.Name, ev.ToolUse.Input))
+			in := string(ev.ToolUse.Input)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, []byte(in))
+			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
 				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
 		case harness.KindToolResult:
@@ -124,10 +114,8 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			flush()
 			out := blocksText(ev.ToolResult.Content)
 			lastTool.done(ev.ToolResult.ToolUseID)
+			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			tool := toolNames[ev.ToolResult.ToolUseID]
-			traceOut := redactCredentialToolOutput(tool, out)
-			auditTrace.Complete(ev.ToolResult.ToolUseID, traceOut, ev.ToolResult.IsError)
-			out = traceOut
 			r := db.Activity{Kind: "tool_result", Tool: tool, ToolUseID: ev.ToolResult.ToolUseID,
 				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out}
 			shotTool := tool
@@ -231,7 +219,6 @@ func firstLine(s string, max int) string {
 // This is audit context; the judge receives only bounded, paired execution
 // evidence selected from it, never assistant prose or thinking blocks.
 func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
-	messages = secretredact.ScrubMessages(messages)
 	var entries []db.InterceptContextEntry
 	for _, message := range messages {
 		for _, block := range message.Content {
@@ -246,51 +233,8 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 			default:
 				continue
 			}
-			entry.Text = secretredact.ScrubString(entry.Text)
 			entries = append(entries, entry)
 		}
 	}
 	return entries
-}
-
-func scrubCaptureActivity(r db.Activity) db.Activity {
-	r.Summary = secretredact.ScrubString(r.Summary)
-	r.Detail = secretredact.ScrubString(r.Detail)
-	if len(r.Metadata) > 0 {
-		r.Metadata = json.RawMessage(secretredact.ScrubJSON([]byte(r.Metadata)))
-	}
-	return r
-}
-
-func credentialToolName(tool string) bool {
-	return tool == "save_task_credential" || tool == "list_task_credentials"
-}
-
-func redactCredentialToolInput(tool string, raw []byte) []byte {
-	if len(raw) == 0 {
-		return raw
-	}
-	if tool == "save_task_credential" {
-		var input map[string]json.RawMessage
-		if json.Unmarshal(raw, &input) != nil {
-			return []byte("[redacted credential tool input]")
-		}
-		for _, key := range []string{"password", "token", "cookie", "secret"} {
-			if _, ok := input[key]; ok {
-				input[key] = json.RawMessage(`"[redacted]"`)
-			}
-		}
-		if out, err := json.Marshal(input); err == nil {
-			return secretredact.ScrubJSON(out)
-		}
-		return []byte("[redacted credential tool input]")
-	}
-	return secretredact.ScrubJSON(raw)
-}
-
-func redactCredentialToolOutput(tool, out string) string {
-	if tool == "list_task_credentials" {
-		return "[credential secret output redacted]"
-	}
-	return string(secretredact.ScrubJSON([]byte(out)))
 }

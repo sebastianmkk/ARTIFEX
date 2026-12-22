@@ -869,7 +869,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	for i, tool := range ts {
 		tool.Schema = toolpolicy.SanitizeSchemaRaw(tool.Key, tool.Schema)
 		ts[i] = translatedStoredTool(tool, pairs, locale.FromRequest(r))
-		tool.Schema = toolpolicy.SanitizeSchemaRaw(tool.Key, tool.Schema)
+		ts[i].Schema = toolpolicy.SanitizeSchemaRaw(ts[i].Key, ts[i].Schema)
 	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }

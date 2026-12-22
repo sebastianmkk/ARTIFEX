@@ -22,9 +22,17 @@ export function emptyCredentialRow(): CredentialRowDraft {
   return { domain: "", username: "", authType: "basic", secret: "", note: "" };
 }
 
+export function trimCredentialWhitespace(value: string): string {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function isCredentialRowEmpty(row: CredentialRowDraft): boolean {
   return (
-    !row.domain.trim() && !row.username.trim() && !row.secret && !row.note.trim() && (!row.authType || row.authType === "basic")
+    !trimCredentialWhitespace(row.domain) &&
+    !trimCredentialWhitespace(row.username) &&
+    !row.secret &&
+    !trimCredentialWhitespace(row.note) &&
+    (!row.authType || row.authType === "basic")
   );
 }
 
@@ -42,9 +50,12 @@ export function credentialSecretField(authType: string): "password" | "token" | 
   }
 }
 
-const CONTROL_RE = /[\u0000-\u001f\u007f]/;
-const SPACE_RE = /[\s\p{White_Space}]/u;
-const HOST_PORT_RE = /^(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9._-]*):(0|[1-9][0-9]{0,4})$/;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\ufeff]/;
+const SPACE_RE = /\p{White_Space}/u;
+const INVALID_CHAR_RE = /[\p{White_Space}\u0000-\u001f\u007f-\u009f\ufeff]/u;
+const HOST_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const PORT_RE = /^[1-9][0-9]{0,4}$/;
+const IPV4_PART_RE = /^(0|[1-9][0-9]{0,2})$/;
 
 function runeLength(value: string): number {
   return Array.from(value).length;
@@ -64,25 +75,69 @@ function goJSONString(value: string): string {
     .replace(/\u2029/g, "\\u2029");
 }
 
+function validIPv4(value: string): boolean {
+  const parts = value.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => IPV4_PART_RE.test(part) && Number(part) <= 255);
+}
+
+function validIPv6(value: string): boolean {
+  if (!value || !value.includes(":") || value.includes("%")) return false;
+  if (!/^[0-9a-f:.]+$/.test(value)) return false;
+  const halves = value.split("::");
+  if (halves.length > 2) return false;
+  const countGroups = (part: string): number | null => {
+    if (part === "") return 0;
+    const groups = part.split(":");
+    let count = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (i === groups.length - 1 && group.includes(".")) {
+        if (!validIPv4(group)) return null;
+        count += 2;
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+      count++;
+    }
+    return count;
+  };
+  const left = countGroups(halves[0]);
+  const right = halves.length === 2 ? countGroups(halves[1]) : 0;
+  if (left === null || right === null) return false;
+  const total = left + right;
+  return halves.length === 2 ? total < 8 : total === 8;
+}
+
+function validPort(port: string): boolean {
+  return PORT_RE.test(port) && Number(port) >= 1 && Number(port) <= 65535;
+}
+
 export function validCredentialDomain(domain: string): boolean {
+  domain = domain.toLowerCase();
   if (!domain || runeLength(domain) > 253) return false;
-  if (SPACE_RE.test(domain) || CONTROL_RE.test(domain)) return false;
+  if (INVALID_CHAR_RE.test(domain)) return false;
   if (/[/?#@\\]/.test(domain)) return false;
   if (!domain.includes(":")) return true;
-  const match = HOST_PORT_RE.exec(domain);
-  if (match) {
-    const port = Number(match[2]);
-    return port >= 1 && port <= 65535;
+  if (domain.startsWith("[")) {
+    const end = domain.indexOf("]:");
+    if (end <= 1) return false;
+    return validIPv6(domain.slice(1, end)) && validPort(domain.slice(end + 2));
   }
-  return /^[0-9a-f:]+$/.test(domain) && domain.includes("::");
+  const colon = domain.indexOf(":");
+  if (colon > 0 && !domain.slice(colon + 1).includes(":")) {
+    const host = domain.slice(0, colon);
+    const port = domain.slice(colon + 1);
+    if (validPort(port)) return HOST_RE.test(host);
+  }
+  return validIPv6(domain);
 }
 
 export function validCredentialUsername(username: string): boolean {
   return (
     username.length > 0 &&
     runeLength(username) <= 320 &&
-    !SPACE_RE.test(username) &&
-    !CONTROL_RE.test(username) &&
+    !INVALID_CHAR_RE.test(username) &&
     !username.includes(":")
   );
 }
@@ -95,8 +150,8 @@ export function credentialSecretPayloadBytes(authType: string, secret: string): 
 
 export function validateCredentialRow(row: CredentialRowDraft): Record<string, string> {
   const errors: Record<string, string> = {};
-  const domain = row.domain.trim().toLowerCase();
-  const username = row.username.trim();
+  const domain = trimCredentialWhitespace(row.domain).toLowerCase();
+  const username = trimCredentialWhitespace(row.username);
   if (!domain) errors.domain = "interface.m2933";
   else if (!validCredentialDomain(domain)) {
     errors.domain = runeLength(domain) > 253 ? "interface.m2949" : "interface.m2956";
@@ -105,12 +160,12 @@ export function validateCredentialRow(row: CredentialRowDraft): Record<string, s
   else if (!validCredentialUsername(username)) {
     errors.username = runeLength(username) > 320 ? "interface.m2950" : "interface.m2957";
   }
-  const authType = (row.authType || "basic").trim().toLowerCase() || "basic";
+  const authType = (trimCredentialWhitespace(row.authType) || "basic").toLowerCase();
   if (runeLength(authType) > 64 || SPACE_RE.test(authType) || CONTROL_RE.test(authType)) {
     errors.auth_type = "interface.m2959";
   }
   if (credentialSecretPayloadBytes(authType, row.secret) > 32768) errors.secret = "interface.m2955";
-  if (runeLength(row.note) > 2000) errors.note = "interface.m2954";
+  if (runeLength(row.note) > 2000 || row.note.includes("\u0000")) errors.note = "interface.m2954";
   return errors;
 }
 
@@ -121,8 +176,8 @@ export function validateCredentialRows(rows: CredentialRowDraft[]): { errors: Re
   rows.forEach((row, index) => {
     if (isCredentialRowEmpty(row)) return;
     const rowErrors = validateCredentialRow(row);
-    const domain = row.domain.trim().toLowerCase();
-    const username = row.username.trim();
+    const domain = trimCredentialWhitespace(row.domain).toLowerCase();
+    const username = trimCredentialWhitespace(row.username);
     if (domain && username && validCredentialDomain(domain) && validCredentialUsername(username)) {
       const key = `${domain}\u0000${username}`;
       if (seen.has(key)) {
@@ -143,13 +198,13 @@ export function buildCreateTaskCredentials(rows: CredentialRowDraft[]): Credenti
   const out: CredentialInput[] = [];
   for (const row of rows) {
     if (isCredentialRowEmpty(row)) continue;
-    const domain = row.domain.trim().toLowerCase();
-    const username = row.username.trim();
-    const authType = (row.authType || "basic").trim().toLowerCase() || "basic";
+    const domain = trimCredentialWhitespace(row.domain).toLowerCase();
+    const username = trimCredentialWhitespace(row.username);
+    const authType = (trimCredentialWhitespace(row.authType) || "basic").toLowerCase();
     if (!domain || !username) continue;
     const outRow: CredentialInput = { domain, username, auth_type: authType };
     if (row.secret !== "") outRow[credentialSecretField(authType)] = row.secret;
-    if (row.note.trim() !== "") outRow.note = row.note;
+    if (trimCredentialWhitespace(row.note) !== "") outRow.note = row.note;
     out.push(outRow);
   }
   return out;

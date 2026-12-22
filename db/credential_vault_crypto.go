@@ -12,11 +12,11 @@ import (
 	"errors"
 	"fmt"
 	"github.com/sebastian93921/artifex/locale"
-	"github.com/sebastian93921/artifex/secretredact"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -158,12 +158,10 @@ func (k *CredentialKeyring) open(aad, envelope string) ([]byte, error) {
 	return nil, ErrCredentialKeyMismatch
 }
 
-func hasEncryptedCredentialRows(db *sql.DB) (bool, error) {
+func hasLiveEncryptedCredentialRows(db *sql.DB) (bool, error) {
 	var exists bool
 	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM common_credentials)
- OR EXISTS(SELECT 1 FROM task_credentials WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext <> '')
- OR EXISTS(SELECT 1 FROM task_archives WHERE archive_path <> '' AND state NOT IN ('delete_queued','deleting','delete_failed')
-   AND data_counts->>'task_credentials' ~ '^[0-9]+$' AND (data_counts->>'task_credentials')::bigint > 0)`).Scan(&exists); err != nil {
+ OR EXISTS(SELECT 1 FROM task_credentials WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext <> '')`).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists, nil
@@ -183,6 +181,35 @@ func checkCredentialKeyDir(dir string) error {
 	return nil
 }
 
+func fileLinkCount(info os.FileInfo) uint64 {
+	if info == nil || info.Sys() == nil {
+		return 0
+	}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return 0
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return 0
+	}
+	field := v.FieldByName("Nlink")
+	if !field.IsValid() {
+		return 0
+	}
+	switch field.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return field.Uint()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if n := field.Int(); n > 0 {
+			return uint64(n)
+		}
+	}
+	return 0
+}
+
 func readCredentialKeyFile(path string) ([]byte, bool, error) {
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -191,7 +218,7 @@ func readCredentialKeyFile(path string) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || fileLinkCount(info) != 1 {
 		return nil, true, ErrCredentialVaultKey
 	}
 	if err := checkCredentialKeyDir(filepath.Dir(path)); err != nil {
@@ -203,7 +230,7 @@ func readCredentialKeyFile(path string) ([]byte, bool, error) {
 	}
 	defer f.Close()
 	opened, err := f.Stat()
-	if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != 0o600 {
+	if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != 0o600 || fileLinkCount(opened) != 1 {
 		return nil, true, ErrCredentialVaultKey
 	}
 	raw, err := io.ReadAll(f)
@@ -255,16 +282,25 @@ func InitCredentialVault(dataDir string, d *DB) (*CredentialVault, error) {
 }
 
 func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*CredentialVault, error) {
-	if d == nil || d.DB == nil {
+	if d == nil || d.DB == nil || strings.TrimSpace(dataDir) == "" {
 		return nil, ErrCredentialVaultKey
 	}
 	var active, previous []byte
+	if absDir, err := filepath.Abs(dataDir); err == nil {
+		if info, statErr := os.Lstat(absDir); statErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return nil, ErrCredentialVaultKey
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return nil, statErr
+		}
+	}
 	keyPath := filepath.Join(dataDir, credentialKeyDirName, credentialKeyFilename)
 	if err := checkCredentialKeyDir(filepath.Dir(keyPath)); err != nil {
 		return nil, err
 	}
 	if info, err := os.Lstat(keyPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || fileLinkCount(info) != 1 {
 			return nil, ErrCredentialVaultKey
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -292,10 +328,19 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 		}
 		previous = key
 	}
+	vault := &CredentialVault{db: d, dataDir: dataDir}
 	if len(active) == 0 {
-		exists, err := hasEncryptedCredentialRows(d.DB)
+		exists, err := hasLiveEncryptedCredentialRows(d.DB)
 		if err != nil {
 			return nil, err
+		}
+		if !exists {
+			// Inspect every retained package (including delete/restore states and
+			// stale metadata) before generating a key.
+			exists, err = vault.coldHasEncryptedMaterial(context.Background())
+			if err != nil {
+				return nil, err
+			}
 		}
 		if exists {
 			return nil, ErrCredentialVaultKey
@@ -321,9 +366,16 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 	if err != nil {
 		return nil, err
 	}
-	vault := &CredentialVault{db: d, keys: keys, dataDir: dataDir}
-	if err := vault.recoverRotationJournals(context.Background()); err != nil {
-		return nil, err
+	vault.keys = keys
+	if d.GetBool(SettingCredentialVaultEnabled, false) {
+		// Recovery mutates metadata and journals; fence it under the same
+		// exclusive lock as archive workers, and skip it while disabled or
+		// when another process owns the lock (verification understands journals).
+		if _, err := d.WithTaskArchiveWorkerLock(context.Background(), func() error {
+			return vault.recoverRotationJournals(context.Background())
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if err := vault.verifyAnyKey(context.Background()); err != nil {
 		return nil, err
@@ -537,6 +589,11 @@ func (v *CredentialVault) rotateLocked(ctx context.Context, batchSize int) (Cred
 	if err := v.recoverRotationJournals(ctx); err != nil {
 		return stats, err
 	}
+	// Validate every retained cold package checksum, identity, manifest/DB
+	// counts and decryptability under the keyring before rewriting anything.
+	if err := v.verifyColdPackages(ctx, true); err != nil {
+		return stats, err
+	}
 	rotateTable := func(table string, aadFor func(aadArgs []string) string) error {
 		var lastID int64
 		for {
@@ -619,38 +676,82 @@ func (v *CredentialVault) rotateLocked(ctx context.Context, batchSize int) (Cred
 
 func hasControlOrSpace(s string) bool {
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\uFEFF' {
 			return true
 		}
 	}
 	return false
 }
 
-func validCredentialHostPort(domain string) bool {
-	if host, port, err := net.SplitHostPort(domain); err == nil {
-		if host == "" || port == "" {
+func validCredentialHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i, r := range host {
+		if r >= 'A' && r <= 'Z' {
 			return false
 		}
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+		if i == 0 {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
+				return false
+			}
+			continue
+		}
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '-' {
 			return false
 		}
+	}
+	return true
+}
+
+func validCredentialPort(port string) bool {
+	if port == "" || len(port) > 5 || port[0] < '1' || port[0] > '9' {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validCredentialIPv6(value string) bool {
+	if !strings.Contains(value, ":") || strings.Contains(value, "%") {
+		return false
+	}
+	if strings.HasPrefix(value, "[") || strings.HasSuffix(value, "]") {
+		return false
+	}
+	return net.ParseIP(value) != nil
+}
+
+func validCredentialDomainGrammar(domain string) bool {
+	if domain == "" || utf8.RuneCountInString(domain) > CredentialDomainMax || hasControlOrSpace(domain) ||
+		strings.ContainsAny(domain, "/\\?#@") {
+		return false
+	}
+	if !strings.Contains(domain, ":") {
 		return true
 	}
-	if ip := net.ParseIP(domain); ip != nil {
-		return strings.Contains(domain, ":")
+	if strings.HasPrefix(domain, "[") {
+		end := strings.Index(domain, "]:")
+		if end <= 1 {
+			return false
+		}
+		return validCredentialIPv6(domain[1:end]) && validCredentialPort(domain[end+2:])
 	}
-	return false
+	if host, port, ok := strings.Cut(domain, ":"); ok && validCredentialPort(port) {
+		return validCredentialHostname(host)
+	}
+	return validCredentialIPv6(domain)
 }
 
 func normalizeCredentialDomain(raw string) (string, error) {
 	domain := strings.ToLower(strings.TrimSpace(raw))
-	if domain == "" || utf8.RuneCountInString(domain) > CredentialDomainMax || hasControlOrSpace(domain) ||
-		strings.ContainsAny(domain, "/\\?#@\x00") {
+	if !validCredentialDomainGrammar(domain) {
 		return "", locale.Errorf("%w: domain is required and must be a valid bounded domain", ErrCredentialInvalid)
-	}
-	if strings.Contains(domain, ":") && !validCredentialHostPort(domain) {
-		return "", locale.Errorf("%w: domain host:port is invalid", ErrCredentialInvalid)
 	}
 	return domain, nil
 }
@@ -687,7 +788,6 @@ func buildCredentialSecretPayload(password, token, cookie, secret string) ([]byt
 	for key, value := range map[string]string{"password": password, "token": token, "cookie": cookie, "secret": secret} {
 		if value != "" {
 			values[key] = value
-			secretredact.Register(value)
 		}
 	}
 	if len(values) == 0 {

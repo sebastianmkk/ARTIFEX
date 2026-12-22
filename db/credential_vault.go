@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/sebastian93921/artifex/locale"
-	"github.com/sebastian93921/artifex/secretredact"
 )
 
 func recordCredentialAuditTx(tx *sql.Tx, action string, meta map[string]any) error {
@@ -26,14 +25,6 @@ func recordCredentialAuditTx(tx *sql.Tx, action string, meta map[string]any) err
 	}
 	_, err = tx.Exec(`INSERT INTO server_logs(level, tag, text) VALUES('info','credential-vault',$1)`, string(raw))
 	return err
-}
-
-func registerSecretMap(secret map[string]string) {
-	for _, value := range secret {
-		if value != "" {
-			secretredact.Register(value)
-		}
-	}
 }
 
 type TaskCredentialInput struct {
@@ -234,7 +225,6 @@ func snapshotCommonCredentialsTx(tx *sql.Tx, v *CredentialVault, taskID int64) e
 		}
 		var secret map[string]string
 		if json.Unmarshal(plaintext, &secret) == nil {
-			registerSecretMap(secret)
 		}
 		sealed, err := v.keys.seal(taskCredentialAAD(taskID, r.domain, r.username), plaintext)
 		if err != nil {
@@ -351,7 +341,6 @@ ORDER BY CASE origin WHEN 'task' THEN 0 ELSE 1 END, username, id`, taskID, norma
 			if err := json.Unmarshal(plaintext, &entry.Secret); err != nil {
 				return nil, ErrCredentialKeyMismatch
 			}
-			registerSecretMap(entry.Secret)
 		} else if origin == "task" && source == "user" {
 			entry.CreateAccount = true
 			entry.Instruction = emptyInitialCredentialInstruction
@@ -666,7 +655,6 @@ func restoreTaskCredentialsTx(tx *sql.Tx, vault *CredentialVault, targetTaskID i
 			if json.Unmarshal(plaintext, &secret) != nil {
 				return ErrCredentialKeyMismatch
 			}
-			registerSecretMap(secret)
 			sealed, err := vault.keys.seal(taskCredentialAAD(targetTaskID, domain, username), plaintext)
 			if err != nil {
 				return err

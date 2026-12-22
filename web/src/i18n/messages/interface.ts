@@ -2962,7 +2962,9 @@ export const en = {
   "m2959": "Auth type is invalid",
   "m2960": "Replace existing common credentials with legacy values",
   "m2961": "Existing common credentials kept; {p0} conflicts skipped",
-  "m2962": "Defaults are disabled for secret parameters"
+  "m2962": "Defaults are disabled for secret parameters",
+  "m2963": "Import legacy asset auth into the common vault for future tasks? Existing common credentials are kept unless you choose to replace them; this does not modify existing tasks.",
+  "m2964": "Imported {p0} legacy credentials ({p1} skipped, {p2} replaced)"
 };
 
 // Traditional Chinese catalog. Same keys as en; missing keys fall back to en at flatten time.
@@ -5928,5 +5930,7 @@ export const zh: Record<keyof typeof en, string> = {
   "m2959": "驗證類型無效",
   "m2960": "以舊版值取代現有通用憑證",
   "m2961": "已保留現有通用憑證；略過 {p0} 筆衝突",
-  "m2962": "密鑰參數不允許預設值"
+  "m2962": "密鑰參數不允許預設值",
+  "m2963": "要將舊版資產驗證匯入通用憑證庫供未來任務使用嗎？除非選擇取代，否則會保留現有通用憑證；此操作不會修改既有任務。",
+  "m2964": "已匯入 {p0} 筆舊版憑證（略過 {p1} 筆，取代 {p2} 筆）"
 };

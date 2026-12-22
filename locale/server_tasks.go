@@ -100,4 +100,9 @@ func init() {
 	Register("Cancelled tasks cannot be resumed", "Cancelled tasks cannot be resumed")
 	Register("Archived tasks cannot be resumed; restore the archive first", "Archived tasks cannot be resumed; restore the archive first")
 	Register("Only timeout or failed tasks can be resumed", "Only timeout or failed tasks can be resumed")
+	Register("prepare archive deletion recovery link: %w", "prepare archive deletion recovery link: %w")
+	Register("archive package recovery copy missing after failed final delete", "archive package recovery copy missing after failed final delete")
+	Register("[task-archive] archive %d leftover recovery copy: %v", "[task-archive] archive %d leftover recovery copy: %v")
+	Register("archive delete recovery copy conflicts with staged path: %s", "archive delete recovery copy conflicts with staged path: %s")
+	Register("[task-archive] Skipping protected credential key object alias", "[task-archive] Skipping protected credential key object alias")
 }

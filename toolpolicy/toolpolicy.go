@@ -47,47 +47,83 @@ func SensitiveParam(name string) bool {
 	return false
 }
 
-func schemaProps(schema map[string]any) map[string]any {
-	if schema == nil {
-		return nil
-	}
-	props, _ := schema["properties"].(map[string]any)
-	return props
-}
-
-func schemaProtectedName(toolKey, name string) bool {
-	return CredentialTool(toolKey) || SensitiveParam(name)
-}
-
-func visitSchemaProps(node any, toolKey string, fn func(name string, prop map[string]any)) {
-	switch x := node.(type) {
+func sensitiveDefaultValue(value any) bool {
+	switch v := value.(type) {
 	case map[string]any:
-		if props, ok := x["properties"].(map[string]any); ok {
-			for name, raw := range props {
-				prop, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				if schemaProtectedName(toolKey, name) {
-					fn(name, prop)
-				}
-				visitSchemaProps(prop, toolKey, fn)
+		for key, child := range v {
+			if SensitiveParam(key) || sensitiveDefaultValue(child) {
+				return true
 			}
 		}
-		if items, ok := x["items"]; ok {
-			visitSchemaProps(items, toolKey, fn)
-		}
 	case []any:
-		for _, item := range x {
-			visitSchemaProps(item, toolKey, fn)
+		for _, child := range v {
+			if sensitiveDefaultValue(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func schemaRejectsDefault(toolKey string, node map[string]any, inSensitive bool) bool {
+	if _, exists := node["default"]; exists {
+		if CredentialTool(toolKey) || inSensitive {
+			return true
+		}
+		if sensitiveDefaultValue(node["default"]) {
+			return true
+		}
+	}
+	return false
+}
+
+func visitSchema(toolKey string, node map[string]any, inSensitive bool, fn func(map[string]any, bool)) {
+	if node == nil {
+		return
+	}
+	fn(node, inSensitive)
+	if props, ok := node["properties"].(map[string]any); ok {
+		for name, raw := range props {
+			child, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			visitSchema(toolKey, child, CredentialTool(toolKey) || inSensitive || SensitiveParam(name), fn)
+		}
+	}
+	for key, value := range node {
+		switch key {
+		case "properties", "default", "enum", "const", "description", "title", "examples":
+			continue
+		}
+		switch child := value.(type) {
+		case map[string]any:
+			if key == "patternProperties" || key == "$defs" || key == "definitions" || key == "dependentSchemas" {
+				for _, raw := range child {
+					if sub, ok := raw.(map[string]any); ok {
+						visitSchema(toolKey, sub, CredentialTool(toolKey) || inSensitive, fn)
+					}
+				}
+				continue
+			}
+			visitSchema(toolKey, child, CredentialTool(toolKey) || inSensitive, fn)
+		case []any:
+			for _, raw := range child {
+				if sub, ok := raw.(map[string]any); ok {
+					visitSchema(toolKey, sub, CredentialTool(toolKey) || inSensitive, fn)
+				}
+			}
 		}
 	}
 }
 
 func RejectSecretDefaults(toolKey string, schema map[string]any) error {
+	if schema == nil {
+		return nil
+	}
 	rejected := false
-	visitSchemaProps(schema, toolKey, func(_ string, prop map[string]any) {
-		if dv, exists := prop["default"]; exists && dv != nil {
+	visitSchema(toolKey, schema, CredentialTool(toolKey), func(node map[string]any, inSensitive bool) {
+		if !rejected && schemaRejectsDefault(toolKey, node, inSensitive) {
 			rejected = true
 		}
 	})
@@ -121,9 +157,9 @@ func SanitizeSchema(toolKey string, schema map[string]any) map[string]any {
 		return schema
 	}
 	changed := false
-	visitSchemaProps(out, toolKey, func(_ string, prop map[string]any) {
-		if _, exists := prop["default"]; exists {
-			delete(prop, "default")
+	visitSchema(toolKey, out, CredentialTool(toolKey), func(node map[string]any, inSensitive bool) {
+		if schemaRejectsDefault(toolKey, node, inSensitive) {
+			delete(node, "default")
 			changed = true
 		}
 	})

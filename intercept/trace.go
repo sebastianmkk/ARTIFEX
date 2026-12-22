@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/sebastian93921/artifex/db"
-	"github.com/sebastian93921/artifex/secretredact"
 )
 
 const (
@@ -50,9 +49,8 @@ type Trace struct {
 
 func WithTrace(ctx context.Context, user string, prior []db.InterceptContextEntry) (context.Context, *Trace) {
 	t := &Trace{runID: rand.Text(), calls: make(map[string]*tracedCall)}
-	t.user, t.userCut = bounded(secretredact.ScrubString(user), promptLimit)
+	t.user, t.userCut = bounded(user, promptLimit)
 	for _, e := range prior {
-		e.Text = secretredact.ScrubString(e.Text)
 		t.append(e)
 	}
 	return context.WithValue(ctx, traceKey{}, t), t
@@ -60,7 +58,6 @@ func WithTrace(ctx context.Context, user string, prior []db.InterceptContextEntr
 
 func (t *Trace) append(e db.InterceptContextEntry) {
 	var cut bool
-	e.Text = secretredact.ScrubString(e.Text)
 	e.Text, cut = bounded(e.Text, entryLimit)
 	e.Truncated = e.Truncated || cut
 	t.cut = t.cut || e.Truncated
@@ -85,7 +82,7 @@ func (t *Trace) Start(id, tool string, input []byte) {
 		UserMessage: t.user, UserTruncated: t.userCut, CapturedAt: time.Now().UTC(),
 		Context: append([]db.InterceptContextEntry{}, t.entries...), ContextTruncated: t.cut,
 	}}
-	t.append(db.InterceptContextEntry{Kind: "tool_use", Tool: tool, ToolUseID: id, Text: string(secretredact.ScrubJSON(input))})
+	t.append(db.InterceptContextEntry{Kind: "tool_use", Tool: tool, ToolUseID: id, Text: string(input)})
 }
 
 // WithCall claims the event before model review starts, so subsequent tools
@@ -138,7 +135,6 @@ func (t *Trace) Complete(id, output string, isError bool) {
 	if isError {
 		status = "failed"
 	}
-	output = string(secretredact.ScrubJSON([]byte(output)))
 	out, cut := bounded(output, outputLimit)
 	c.complete(status, out, cut)
 }
@@ -162,12 +158,9 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 	if !ok {
 		a = db.InterceptAudit{Correlation: "unavailable", InputDigest: digestInput(input), CapturedAt: time.Now().UTC()}
 	}
-	a.InitialAction, a.InitialReason = dec.Action, secretredact.ScrubString(dec.Message)
+	a.InitialAction, a.InitialReason = dec.Action, dec.Message
 	a.ModelFallback = dec.ModelFallback
-	if len(dec.ModelInput) > 0 {
-		a.ModelInput = json.RawMessage(secretredact.ScrubJSON(dec.ModelInput))
-	}
-	a.ModelInputDigest = dec.ModelInputDigest
+	a.ModelInput, a.ModelInputDigest = dec.ModelInput, dec.ModelInputDigest
 	a.RuleName, a.ConfigDigest, a.ProfileID = dec.RuleName, dec.ConfigDigest, dec.ProfileID
 	a.ExecutionStatus = "not_started"
 	if status == "allowed" {

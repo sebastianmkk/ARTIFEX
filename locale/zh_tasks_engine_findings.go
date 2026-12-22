@@ -368,4 +368,9 @@ func init() {
 	RegisterZH("Subdomain", "子網域")
 	RegisterZH("Service", "服務")
 	RegisterZH("Archive uses unsupported compression method %s (method %d): %s. Repack with Store or Deflate (select Deflate in 7-Zip/WinRAR, or use the operating system's Compress/Send to ZIP action or zip -r).", "封存使用了不支援的壓縮方法 %s（方法 %d）：%s。請以 Store 或 Deflate 重新打包（在 7-Zip/WinRAR 中選擇 Deflate，或使用作業系統的 Compress/Send to ZIP 動作或 zip -r）。")
+	RegisterZH("prepare archive deletion recovery link: %w", "準備封存刪除復原連結：%w")
+	RegisterZH("archive package recovery copy missing after failed final delete", "最終刪除失敗後缺少封存套件復原副本")
+	RegisterZH("[task-archive] archive %d leftover recovery copy: %v", "[task-archive] 封存 %d 殘留復原副本：%v")
+	RegisterZH("archive delete recovery copy conflicts with staged path: %s", "封存刪除復原副本與暫存路徑衝突：%s")
+	RegisterZH("[task-archive] Skipping protected credential key object alias", "[task-archive] 略過受保護的憑證金鑰物件別名")
 }

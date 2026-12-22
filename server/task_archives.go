@@ -559,22 +559,53 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
+	recovery := staged + ".recovery"
+	if moved {
+		if _, staleErr := f.Lstat(recovery); staleErr == nil {
+			_ = removeTaskArchivePackageConfirmed(f, recovery)
+		} else if !os.IsNotExist(staleErr) {
+			return staleErr
+		}
+		if err := f.Link(staged, recovery); err != nil {
+			if rbErr := f.Rename(staged, job.ArchivePath); rbErr != nil && !os.IsNotExist(rbErr) {
+				return errors.Join(locale.Errorf("prepare archive deletion recovery link: %w", err), rbErr)
+			}
+			return err
+		}
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
 	cleanup := func() error {
-		if !moved {
-			return nil
+		if moved {
+			if err := removeTaskArchivePackageConfirmed(f, staged); err != nil {
+				return err
+			}
 		}
-		return removeTaskArchivePackageConfirmed(f, staged)
+		return purgeTaskArchiveOwnedRemnants(f, job.ArchivePath, job.ID)
 	}
 	if err := s.m.pg.DeleteTaskArchiveStubWithCleanup(job.ID, cleanup); err != nil {
 		if moved {
-			if rollbackErr := f.Rename(staged, job.ArchivePath); rollbackErr != nil && !os.IsNotExist(rollbackErr) {
-				return errors.Join(err, locale.Errorf("restore staged archive package after failed final delete: %w", rollbackErr))
+			restoreErr := error(nil)
+			if _, statErr := f.Lstat(staged); statErr == nil {
+				restoreErr = f.Rename(staged, job.ArchivePath)
+				_ = removeTaskArchivePackageConfirmed(f, recovery)
+			} else if _, recErr := f.Lstat(recovery); recErr == nil {
+				restoreErr = f.Rename(recovery, job.ArchivePath)
+			} else {
+				restoreErr = locale.NewError("archive package recovery copy missing after failed final delete")
 			}
+			if restoreErr != nil && !os.IsNotExist(restoreErr) {
+				return errors.Join(err, locale.Errorf("restore archive package after failed final delete: %w", restoreErr))
+			}
+			_ = f.Remove(staged)
 		}
 		return err
 	}
 	committed = true
+	if moved {
+		if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] archive %d leftover recovery copy: %v"), job.ID, err)
+		}
+	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
