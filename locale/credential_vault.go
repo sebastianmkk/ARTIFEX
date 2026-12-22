@@ -21,7 +21,6 @@ func init() {
 		{"%w: note must be bounded", "%w: 備註長度必須受限"},
 		{"%w: secret payload exceeds 32 KiB", "%w: 密鑰載荷超過 32 KiB"},
 		{"%w: domain host:port is invalid", "%w: 網域主機連接埠無效"},
-		{"credential vault rotation requires the exclusive task archive worker lock", "憑證庫輪換需要獨佔任務封存工作鎖"},
 		{"restore task_credentials: %w", "還原 task_credentials：%w"},
 		{"restore archive package after failed final delete: %w", "最終刪除失敗後還原封存套件：%w"},
 		{"%w: task credentials are unreadable", "%w: 無法讀取任務憑證"},

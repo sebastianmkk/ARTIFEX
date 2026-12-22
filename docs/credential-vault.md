@@ -29,39 +29,37 @@ the flag does not create credentials, modify tasks, or start execution.
   `<dataDir>/keys/secret.key` (base64). The key directory must be mode `0700`
   and the key file mode `0600` with a single link; symlinked key
   directories/files and hard-link aliases are rejected. Before any key is
-  generated, rotated or retired, every retained task archive package is
-  inventoried through confined managed-root I/O: package checksum/size,
-  manifest identity, manifest and database row counts, credential identities,
-  and decryptability must reconcile. A random key is generated only when no
-  live encrypted rows and no retained cold encrypted rows exist. If any
-  encrypted row exists live or only inside archived packages, and the key is
-  missing, corrupt or cannot decrypt every row, startup fails closed.
+  generated, every retained task archive package is inventoried through
+  confined managed-root I/O: package checksum/size, manifest identity, manifest
+  and database row counts, credential identities, and decryptability must
+  reconcile. A random key is generated only when no live encrypted rows and no
+  retained cold encrypted rows exist. If any encrypted row exists live or only
+  inside archived packages, and the key is missing, corrupt or cannot decrypt
+  every row, startup fails closed.
 
-### Rotation and recovery runbook
+### Key use and deferred rotation
 
-1. Back up the database and the current key.
-2. Generate a new 32-byte key and provide it as `ARTIFEX_SECRET_KEY`, with the
-   previous key in `ARTIFEX_SECRET_KEY_OLD`.
-3. Start ARTIFEX. Startup decrypts with active-then-previous and re-encrypts
-   live rows and cold archive packages under the active key, then verifies
-   every live and archived row decrypts with the active key. Rotation is
-   resumable through a key-directory journal if interrupted; startup recovery
-   is fenced by the archive-worker lock and skipped without writes while the
-   feature flag is disabled or another worker holds the lock. Pending rotation
-   journals remain readable/verified without mutating metadata. Rotation is
-   refused while the feature flag is disabled.
-4. Before removing `ARTIFEX_SECRET_KEY_OLD`, explicitly verify active-only
-   decryptability of every live and archived row with only
-   `ARTIFEX_SECRET_KEY` (`VerifyActiveKey`, or restart with old key unset and
-   wait for verification success), and retain a backup of the rotated database.
-   Startup success alone is not proof that every retained cold row decrypts
-   under the active key. Never delete the only copy of the key while encrypted
-   rows remain; key loss makes those credentials unrecoverable.
-5. Rollback disables the feature flag; it does not drop tables, delete keys,
-   rotate rows, mutate tasks, or start work. While disabled, restore refuses to
-   write credential rows and leaves the package intact; final retention purge
-   still removes the task's packed credentials. Restore works with the active
-   key alone once rotation is complete.
+Version 1 uses one active installation key for live and archived vault data.
+
+- No `ARTIFEX_SECRET_KEY_OLD`, live-key rotation, cold-archive re-encryption or
+  rotation journals are implemented in this release. `ARTIFEX_SECRET_KEY_OLD`
+  is not read; startup verifies every live and archived encrypted row with the
+  single installation key and fails closed on a mismatch.
+- Archives retain their original ciphertext and require the same installation
+  key for inventory and restore. There is no startup path that rewrites
+  packages or mutates archive checksums.
+- Restoring to a different task ID still decrypts each row and re-encrypts it
+  under the new task AAD; that is record ownership binding, not master-key
+  rotation.
+- Master-key rotation is deferred to a separate future design with its own
+  migration and recovery plan. Never delete the only copy of the key while
+  encrypted live or archived rows remain; key loss makes those credentials
+  unrecoverable.
+- Rollback disables the feature flag; it does not drop tables, delete keys,
+  rotate rows, mutate tasks, or start work. While disabled, restore refuses to
+  write credential rows and leaves the package intact; final retention purge
+  still removes the task's packed credentials. Restore uses the same active
+  installation key.
 
 ## Creation, snapshots and precedence
 
@@ -146,14 +144,15 @@ returns credential metadata only.
 ## Archive, restore and retention
 
 Task archive snapshots include encrypted `task_credentials` rows and counts;
-archived credential ciphertexts are verified and rotated under the task AAD
-like live rows. Archiving snapshots and serializes against agent saves in the
-same transaction/lock order, so an acknowledged save is never lost to a
-concurrent archive. Live rows are removed in the same transaction that commits
+archived credential ciphertexts remain encrypted under the installation key and
+must verify and decrypt under the task AAD. Archiving snapshots and serializes
+against agent saves in the same transaction/lock order, so an acknowledged save
+is never lost to a concurrent archive. Live rows are removed in the same transaction that commits
 the archive-ready state; archive failure preserves live rows and blocks
 deletion. Restoring a task decrypts and re-encrypts every credential row into
-the restore transaction (supporting a changed task AAD and active-only keys)
-and preserves the empty initial instruction. Final retention deletion stages
+the restore transaction with the same installation key under the restored
+task AAD (including a changed task ID) and preserves the empty initial
+instruction. Final retention deletion stages
 the package, commits metadata/live-row deletion with a cleanup callback, and
 removes the staged package; filesystem removal or rollback failures leave the
 archive in `delete_failed` so the retry flow can finish. Common credentials are

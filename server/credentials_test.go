@@ -574,7 +574,7 @@ func createFreshCredentialServerDatabase(t *testing.T, prefix string) string {
 	return dsn
 }
 
-func TestCredentialVaultStartupRotationUsesActiveKeyAfterOldKey(t *testing.T) {
+func TestCredentialVaultStartupUsesSingleKeyAndIgnoresRetiredKeyEnv(t *testing.T) {
 	dsn := freshCredentialTestDSN(t)
 	t.Setenv("ARTIFEX_PG_DSN", dsn)
 	t.Setenv("ARTIFEX_SECRET_KEY", "")
@@ -588,14 +588,18 @@ func TestCredentialVaultStartupRotationUsesActiveKeyAfterOldKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "rot-start.example.test", Username: "u", Password: "rot-start-secret"}); err != nil {
+	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "single-key-start.example.test", Username: "u", Password: "single-key-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	var cipherBefore string
+	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='single-key-start.example.test'`).Scan(&cipherBefore); err != nil {
 		t.Fatal(err)
 	}
 	oldRaw, err := os.ReadFile(filepath.Join(dir, "keys", "secret.key"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldKey := strings.TrimSpace(string(oldRaw))
+	oldKeyB64 := strings.TrimSpace(string(oldRaw))
 	if err := m1.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -603,28 +607,41 @@ func TestCredentialVaultStartupRotationUsesActiveKeyAfterOldKey(t *testing.T) {
 	if _, err := rand.Read(newKeyBytes); err != nil {
 		t.Fatal(err)
 	}
-	newKey := base64.StdEncoding.EncodeToString(newKeyBytes)
-	t.Setenv("ARTIFEX_SECRET_KEY", newKey)
-	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKey)
+	newKeyB64 := base64.StdEncoding.EncodeToString(newKeyBytes)
+
+	// A mismatched active key combined with ARTIFEX_SECRET_KEY_OLD fails closed
+	// and leaves stored ciphertext untouched: no previous-key or rotation path.
+	t.Setenv("ARTIFEX_SECRET_KEY", newKeyB64)
+	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKeyB64)
+	if m, err := NewManager(dir, ""); err == nil {
+		_ = m.Close()
+		t.Fatal("startup accepted mismatched active key with retired key env")
+	}
+	// Same-key startup succeeds even when the unsupported retired-key env is
+	// present; it neither rewrites rows nor creates another key file.
+	t.Setenv("ARTIFEX_SECRET_KEY", "")
 	m2, err := NewManager(dir, "")
 	if err != nil {
-		t.Fatal("startup rotation")
+		t.Fatalf("same-key startup with retired key env failed: %v", err)
 	}
-	if err := m2.pg.CredentialVault().VerifyActiveKey(ctx); err != nil {
-		t.Fatal("startup rotation did not leave all rows on active key")
+	var cipherAfter string
+	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='single-key-start.example.test'`).Scan(&cipherAfter); err != nil {
+		t.Fatal(err)
+	}
+	if cipherAfter != cipherBefore {
+		t.Fatal("startup with retired key env rewrote credential ciphertext")
 	}
 	if err := m2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// With only the new key (old retired), startup verifies all rows.
 	t.Setenv("ARTIFEX_SECRET_KEY_OLD", "")
 	m3, err := NewManager(dir, "")
 	if err != nil {
-		t.Fatal("startup after old key retired")
+		t.Fatalf("same-key startup failed: %v", err)
 	}
 	defer m3.Close()
-	page, err := m3.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "rot-start.example.test", "", 1, 20)
+	page, err := m3.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "single-key-start.example.test", "", 1, 20)
 	if err != nil || page.Total != 1 || !page.Items[0].HasSecret {
-		t.Fatal("rotated row lookup")
+		t.Fatal("same-key credential lookup failed")
 	}
 }

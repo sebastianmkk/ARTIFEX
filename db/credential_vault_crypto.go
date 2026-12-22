@@ -52,15 +52,14 @@ var (
 )
 
 type CredentialKeyring struct {
-	active   []byte
-	previous []byte
+	active []byte
 }
 
-func NewCredentialKeyring(active, previous []byte) (*CredentialKeyring, error) {
-	if len(active) != CredentialKeySize || (len(previous) > 0 && len(previous) != CredentialKeySize) {
+func NewCredentialKeyring(active []byte) (*CredentialKeyring, error) {
+	if len(active) != CredentialKeySize {
 		return nil, ErrCredentialVaultKey
 	}
-	return &CredentialKeyring{active: append([]byte(nil), active...), previous: append([]byte(nil), previous...)}, nil
+	return &CredentialKeyring{active: append([]byte(nil), active...)}, nil
 }
 
 func (k *CredentialKeyring) Active() []byte { return k.active }
@@ -147,15 +146,10 @@ func (k *CredentialKeyring) open(aad, envelope string) ([]byte, error) {
 		return nil, ErrCredentialVaultKey
 	}
 	plaintext, err := openSecret(k.active, aad, envelope)
-	if err == nil {
-		return plaintext, nil
+	if err != nil {
+		return nil, ErrCredentialKeyMismatch
 	}
-	if len(k.previous) == CredentialKeySize {
-		if alt, prevErr := openSecret(k.previous, aad, envelope); prevErr == nil {
-			return alt, nil
-		}
-	}
-	return nil, ErrCredentialKeyMismatch
+	return plaintext, nil
 }
 
 func hasLiveEncryptedCredentialRows(db *sql.DB) (bool, error) {
@@ -274,9 +268,9 @@ func writeCredentialKeyFile(path string, key []byte) error {
 	return werr
 }
 
-// InitCredentialVault loads the active/previous keys from the environment or the
-// data-dir key file, generates a key only for an empty vault, and verifies that
-// every existing encrypted row decrypts with the loaded keyring.
+// InitCredentialVault loads the single installation key from the environment or
+// the data-dir key file, generates a key only for an empty vault, and verifies
+// that every existing encrypted live and archived row decrypts with it.
 func InitCredentialVault(dataDir string, d *DB) (*CredentialVault, error) {
 	return initCredentialVault(dataDir, d, os.Getenv)
 }
@@ -285,7 +279,7 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 	if d == nil || d.DB == nil || strings.TrimSpace(dataDir) == "" {
 		return nil, ErrCredentialVaultKey
 	}
-	var active, previous []byte
+	var active []byte
 	if absDir, err := filepath.Abs(dataDir); err == nil {
 		if info, statErr := os.Lstat(absDir); statErr == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -321,13 +315,6 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 			active = key
 		}
 	}
-	if raw := strings.TrimSpace(getenv("ARTIFEX_SECRET_KEY_OLD")); raw != "" {
-		key, err := ParseCredentialKey(raw)
-		if err != nil {
-			return nil, err
-		}
-		previous = key
-	}
 	vault := &CredentialVault{db: d, dataDir: dataDir}
 	if len(active) == 0 {
 		exists, err := hasLiveEncryptedCredentialRows(d.DB)
@@ -362,22 +349,12 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 		}
 		active = key
 	}
-	keys, err := NewCredentialKeyring(active, previous)
+	keys, err := NewCredentialKeyring(active)
 	if err != nil {
 		return nil, err
 	}
 	vault.keys = keys
-	if d.GetBool(SettingCredentialVaultEnabled, false) {
-		// Recovery mutates metadata and journals; fence it under the same
-		// exclusive lock as archive workers, and skip it while disabled or
-		// when another process owns the lock (verification understands journals).
-		if _, err := d.WithTaskArchiveWorkerLock(context.Background(), func() error {
-			return vault.recoverRotationJournals(context.Background())
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if err := vault.verifyAnyKey(context.Background()); err != nil {
+	if err := vault.verifyRows(context.Background()); err != nil {
 		return nil, err
 	}
 	return vault, nil
@@ -390,8 +367,7 @@ type CredentialVault struct {
 }
 
 func NewCredentialVault(d *DB, keys *CredentialKeyring) (*CredentialVault, error) {
-	if d == nil || d.DB == nil || keys == nil || len(keys.active) != CredentialKeySize ||
-		(len(keys.previous) > 0 && len(keys.previous) != CredentialKeySize) {
+	if d == nil || d.DB == nil || keys == nil || len(keys.active) != CredentialKeySize {
 		return nil, ErrCredentialVaultKey
 	}
 	return &CredentialVault{db: d, keys: keys}, nil
@@ -472,51 +448,12 @@ func verifyTaskCredentialRows(rows credentialRows, check func(aad, envelope stri
 	return rows.Close()
 }
 
-type rotationRow struct {
-	id                       int64
-	taskID, domain, username string
-	envelope                 string
-}
-
-func readRotationRows(rows credentialRows, taskTable bool) ([]rotationRow, error) {
-	var batch []rotationRow
-	for rows.Next() {
-		var r rotationRow
-		if taskTable {
-			if err := rows.Scan(&r.id, &r.taskID, &r.domain, &r.username, &r.envelope); err != nil {
-				rows.Close()
-				return nil, err
-			}
-		} else {
-			if err := rows.Scan(&r.id, &r.domain, &r.username, &r.envelope); err != nil {
-				rows.Close()
-				return nil, err
-			}
-		}
-		batch = append(batch, r)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	return batch, nil
-}
-
-func (v *CredentialVault) verifyRows(ctx context.Context, allowPrevious bool) error {
+func (v *CredentialVault) verifyRows(ctx context.Context) error {
 	if v == nil || v.keys == nil {
 		return ErrCredentialVaultKey
 	}
 	check := func(aad, envelope string) error {
-		var err error
-		if allowPrevious {
-			_, err = v.keys.open(aad, envelope)
-		} else {
-			_, err = openSecret(v.keys.active, aad, envelope)
-		}
-		if err != nil {
+		if _, err := openSecret(v.keys.active, aad, envelope); err != nil {
 			return ErrCredentialKeyMismatch
 		}
 		return nil
@@ -535,143 +472,11 @@ func (v *CredentialVault) verifyRows(ctx context.Context, allowPrevious bool) er
 	if err := verifyTaskCredentialRows(rows, check); err != nil {
 		return err
 	}
-	return v.verifyColdPackages(ctx, allowPrevious)
-}
-
-func (v *CredentialVault) verifyAnyKey(ctx context.Context) error {
-	return v.verifyRows(ctx, true)
+	return v.verifyColdPackages(ctx)
 }
 
 func (v *CredentialVault) VerifyActiveKey(ctx context.Context) error {
-	return v.verifyRows(ctx, false)
-}
-
-type CredentialRotationStats struct {
-	CommonRotated  int
-	TaskRotated    int
-	AlreadyActive  int
-	TotalEncrypted int
-}
-
-// Rotate re-encrypts rows that still decrypt with the previous key under the
-// active key. Progress is durable row by row, so a retry resumes after failure.
-// VerifyActiveKey succeeds only after every encrypted row decrypts with active.
-func (v *CredentialVault) Rotate(ctx context.Context, batchSize int) (CredentialRotationStats, error) {
-	var stats CredentialRotationStats
-	if v == nil || v.keys == nil {
-		return stats, ErrCredentialVaultKey
-	}
-	if err := v.requireEnabled(); err != nil {
-		return stats, err
-	}
-	if batchSize <= 0 {
-		batchSize = 100
-	}
-	if batchSize > 1000 {
-		batchSize = 1000
-	}
-	locked, lockErr := v.db.WithTaskArchiveWorkerLock(ctx, func() error {
-		var err error
-		stats, err = v.rotateLocked(ctx, batchSize)
-		return err
-	})
-	if lockErr != nil {
-		return stats, lockErr
-	}
-	if !locked {
-		return stats, locale.NewError("credential vault rotation requires the exclusive task archive worker lock")
-	}
-	return stats, nil
-}
-
-func (v *CredentialVault) rotateLocked(ctx context.Context, batchSize int) (CredentialRotationStats, error) {
-	var stats CredentialRotationStats
-	if err := v.recoverRotationJournals(ctx); err != nil {
-		return stats, err
-	}
-	// Validate every retained cold package checksum, identity, manifest/DB
-	// counts and decryptability under the keyring before rewriting anything.
-	if err := v.verifyColdPackages(ctx, true); err != nil {
-		return stats, err
-	}
-	rotateTable := func(table string, aadFor func(aadArgs []string) string) error {
-		var lastID int64
-		for {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			query := `SELECT id, domain, username, secret_ciphertext FROM common_credentials WHERE id>$1 ORDER BY id LIMIT $2`
-			if table == "task_credentials" {
-				query = `SELECT id, COALESCE(task_id::text,''), domain, username, COALESCE(secret_ciphertext,'') FROM task_credentials WHERE id>$1 ORDER BY id LIMIT $2`
-			}
-			rows, err := v.db.QueryContext(ctx, query, lastID, batchSize)
-			if err != nil {
-				return err
-			}
-			batch, err := readRotationRows(rows, table == "task_credentials")
-			if err != nil {
-				return err
-			}
-			if len(batch) == 0 {
-				return nil
-			}
-			for _, r := range batch {
-				lastID = r.id
-				if r.envelope == "" {
-					continue
-				}
-				stats.TotalEncrypted++
-				aad := aadFor([]string{r.taskID, r.domain, r.username})
-				if _, err := openSecret(v.keys.active, aad, r.envelope); err == nil {
-					stats.AlreadyActive++
-					continue
-				}
-				var plaintext []byte
-				if len(v.keys.previous) == 0 {
-					return ErrCredentialKeyMismatch
-				}
-				plaintext, err = openSecret(v.keys.previous, aad, r.envelope)
-				if err != nil {
-					return ErrCredentialKeyMismatch
-				}
-				sealed, err := sealSecret(v.keys.active, aad, plaintext)
-				if err != nil {
-					return err
-				}
-				res, err := v.db.ExecContext(ctx, `UPDATE `+table+` SET secret_ciphertext=$1 WHERE id=$2 AND secret_ciphertext=$3`, sealed, r.id, r.envelope)
-				if err != nil {
-					return err
-				}
-				if n, _ := res.RowsAffected(); n == 0 {
-					return ErrCredentialVaultKey
-				}
-				if table == "task_credentials" {
-					stats.TaskRotated++
-				} else {
-					stats.CommonRotated++
-				}
-			}
-		}
-	}
-	if err := rotateTable("common_credentials", func(args []string) string {
-		return commonCredentialAAD(args[1], args[2])
-	}); err != nil {
-		return stats, err
-	}
-	if err := rotateTable("task_credentials", func(args []string) string {
-		var taskID int64
-		_, _ = fmt.Sscan(args[0], &taskID)
-		return taskCredentialAAD(taskID, args[1], args[2])
-	}); err != nil {
-		return stats, err
-	}
-	if err := v.rotateColdPackages(ctx, &stats); err != nil {
-		return stats, err
-	}
-	if err := v.verifyRows(ctx, false); err != nil {
-		return stats, err
-	}
-	return stats, nil
+	return v.verifyRows(ctx)
 }
 
 func hasControlOrSpace(s string) bool {

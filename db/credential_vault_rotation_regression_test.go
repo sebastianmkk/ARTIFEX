@@ -2,14 +2,108 @@ package db
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestColdRotationPostRenameCrashDisabledAndLockHeldStartup(t *testing.T) {
+func TestColdArchiveRecoveryOnlySingleKeyFailsClosedAndPreservesPackage(t *testing.T) {
+	d, dir := openVaultTestDBWithDir(t)
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	_, archive, snapshot, path := archiveColdOnlyTask(t, d, dir, "recovery-only")
+	staged := path + ".deleting-" + itoa64(archive.ID)
+	recovery := staged + ".recovery"
+	if err := os.Rename(path, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(staged, recovery); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE task_archives SET state='deleting' WHERE id=$1`, archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeSHA string
+	if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&beforeSHA); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "keys", "secret.key")
+	if err := os.Remove(keyPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	emptyEnv := func(string) string { return "" }
+	if _, err := initCredentialVault(dir, d, emptyEnv); !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("missing-key init with recovery-only package error = %v", err)
+	}
+	if _, err := os.Stat(keyPath); !os.IsNotExist(err) {
+		t.Fatalf("missing-key init generated a replacement key: %v", err)
+	}
+	_, otherKeyB64 := newTestVaultKey(t)
+	if _, err := initCredentialVault(dir, d, func(name string) string {
+		switch name {
+		case "ARTIFEX_SECRET_KEY":
+			return otherKeyB64
+		case "ARTIFEX_SECRET_KEY_OLD":
+			return testVaultKeyB64
+		}
+		return ""
+	}); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("wrong-key init with recovery-only package error = %v", err)
+	}
+	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := initCredentialVault(dir, d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return testVaultKeyB64
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("same-key init with recovery-only package failed: %v", err)
+	}
+	if err := vault.VerifyActiveKey(context.Background()); err != nil {
+		t.Fatalf("same-key verification with recovery-only package failed: %v", err)
+	}
+	afterBytes, err := os.ReadFile(recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatal("same-key startup rewrote recovery package")
+	}
+	var afterSHA string
+	if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&afterSHA); err != nil {
+		t.Fatal(err)
+	}
+	if afterSHA != beforeSHA {
+		t.Fatal("same-key startup mutated archive metadata")
+	}
+	rows, err := decodeArchiveRows(snapshot.Tables["task_credentials"])
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("recovery package credential rows=%d err=%v", len(rows), err)
+	}
+	domain, _ := rows[0]["domain"].(string)
+	username, _ := rows[0]["username"].(string)
+	cipher, _ := rows[0]["secret_ciphertext"].(string)
+	if _, err := openSecret(testVaultKeyBytes(t), taskCredentialAAD(archive.TaskID, domain, username), cipher); err != nil {
+		t.Fatalf("recovery package ciphertext does not decrypt with same key: %v", err)
+	}
+}
+
+func TestCredentialVaultSingleKeyArchiveRestoreRearchiveAndRetentionDelete(t *testing.T) {
 	d, dir := openVaultTestDBWithDir(t)
 	ctx := context.Background()
 	if err := d.EnsureLLMRecordsTable(); err != nil {
@@ -18,234 +112,123 @@ func TestColdRotationPostRenameCrashDisabledAndLockHeldStartup(t *testing.T) {
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}
-	oldKey := testVaultKeyBytes(t)
-	newKey, newKeyB64 := newTestVaultKey(t)
-	taskID, queuedArchive, snapshot, path := archiveColdOnlyTask(t, d, dir, "post-rename-rotation")
-	archive, err := d.GetTaskArchive(queuedArchive.ID)
-	if err != nil || archive == nil || archive.SHA256 == "" {
-		t.Fatalf("read completed archive fixture: %v", err)
-	}
-	oldInfo, err := os.Stat(path)
+	task, err := d.CreateTaskWithOptions("single-key lifecycle", "archive restore retention", TaskCreateOptions{
+		Credentials: []TaskCredentialInput{{Domain: "lifecycle.example.test", Username: "lifecycle-user", Password: "lifecycle-secret"}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := readTestColdManifest(t, path)
-	var tables map[string]json.RawMessage
-	if err := json.Unmarshal(root["tables"], &tables); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := decodeArchiveRows(tables["task_credentials"])
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("fixture archived credential rows=%d err=%v", len(rows), err)
-	}
-	domain, _ := rows[0]["domain"].(string)
-	username, _ := rows[0]["username"].(string)
-	oldCipher, _ := rows[0]["secret_ciphertext"].(string)
-	aad := taskCredentialAAD(taskID, domain, username)
-	plaintext, err := openSecret(oldKey, aad, oldCipher)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rotatedCipher, err := sealSecret(newKey, aad, plaintext)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows[0]["secret_ciphertext"] = rotatedCipher
-	rotatedTables := map[string]json.RawMessage{}
-	for k, v := range snapshot.Tables {
-		rotatedTables[k] = v
-	}
-	temp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".rotating-fixture")
-	var newSHA string
-	var newOriginal, newCompressed int64
-	padding := ""
-	for attempt := 0; ; attempt++ {
-		rows[0]["note"] = padding
-		rotatedRows, err := json.Marshal(rows)
+	archiveOnce := func(name string) (*TaskArchive, *TaskArchiveSnapshot, string) {
+		t.Helper()
+		if err := d.SetPaused(task.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		queued, err := d.QueueTaskArchive(task.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		rotatedTables["task_credentials"] = rotatedRows
-		rotatedSnapshot := *snapshot
-		rotatedSnapshot.Tables = rotatedTables
-		newSHA, newOriginal, newCompressed = encodeTestColdPackage(t, temp, &rotatedSnapshot)
-		if newCompressed != oldInfo.Size() {
-			break
+		claimed, err := d.ClaimTaskArchiveJob(ctx)
+		if err != nil || claimed == nil || claimed.ID != queued.ID || claimed.State != Archiving {
+			t.Fatalf("archive claim failed: %v", err)
 		}
-		if attempt >= 8 {
-			t.Fatal("could not create a distinct compressed size for post-rename fixture")
-		}
-		padding += strings.Repeat("p", 64)
-	}
-	journal := coldRotationJournal{
-		ArchiveID: archive.ID, Path: path, Temp: temp,
-		OldSHA: archive.SHA256, OldOriginal: archive.OriginalSize, OldCompressed: oldInfo.Size(),
-		NewSHA: newSHA, NewOriginal: newOriginal, NewCompressed: newCompressed,
-	}
-	journalRaw, _ := json.Marshal(journal)
-	keysDir := filepath.Join(dir, "keys")
-	if err := os.MkdirAll(keysDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	journalPath := filepath.Join(keysDir, "rotation-"+itoa64(archive.ID)+".json")
-	if err := os.WriteFile(journalPath, journalRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Crash after rename: the package path now holds the rotated package while
-	// the DB still records the old digest/size and the journal references the
-	// now-absent temp path.
-	if err := os.Rename(temp, path); err != nil {
-		t.Fatal(err)
-	}
-	envWithBoth := func(name string) string {
-		switch name {
-		case "ARTIFEX_SECRET_KEY":
-			return newKeyB64
-		case "ARTIFEX_SECRET_KEY_OLD":
-			return testVaultKeyB64
-		}
-		return ""
-	}
-	if err := d.SetBool(SettingCredentialVaultEnabled, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := initCredentialVault(dir, d, envWithBoth); err != nil {
-		t.Fatalf("disabled startup after post-rename rotation: %v", err)
-	}
-	if _, err := os.Stat(journalPath); err != nil {
-		t.Fatalf("disabled startup removed rotation journal: %v", err)
-	}
-	var recordedSHA string
-	var recordedCompressed int64
-	if err := d.QueryRow(`SELECT sha256, compressed_size FROM task_archives WHERE id=$1`, archive.ID).Scan(&recordedSHA, &recordedCompressed); err != nil {
-		t.Fatal(err)
-	}
-	if recordedSHA != archive.SHA256 || recordedCompressed != archive.CompressedSize {
-		t.Fatalf("disabled startup mutated archive metadata: sha=%s size=%d", recordedSHA, recordedCompressed)
-	}
-	if actual, err := fileSHA256(path); err != nil || actual != newSHA {
-		t.Fatalf("post-rename package changed: sha=%s err=%v", actual, err)
-	}
-
-	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
-		t.Fatal(err)
-	}
-	locked, lockErr := d.WithTaskArchiveWorkerLock(ctx, func() error {
-		if _, err := initCredentialVault(dir, d, envWithBoth); err != nil {
-			return err
-		}
-		if _, err := os.Stat(journalPath); err != nil {
-			t.Fatalf("lock-held startup removed rotation journal: %v", err)
-		}
-		var sha string
-		if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&sha); err != nil {
-			return err
-		}
-		if sha != archive.SHA256 {
-			t.Fatalf("lock-held startup mutated archive checksum: %s", sha)
-		}
-		return nil
-	})
-	if lockErr != nil || !locked {
-		t.Fatalf("lock-held init check locked=%v err=%v", locked, lockErr)
-	}
-
-	activeOnlyEnv := func(name string) string {
-		if name == "ARTIFEX_SECRET_KEY" {
-			return newKeyB64
-		}
-		return ""
-	}
-	vault, err := initCredentialVault(dir, d, activeOnlyEnv)
-	if err != nil {
-		t.Fatalf("enabled recovery after post-rename crash: %v", err)
-	}
-	if err := vault.VerifyActiveKey(ctx); err != nil {
-		t.Fatalf("active verification after recovery: %v", err)
-	}
-	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
-		t.Fatalf("rotation journal remained after recovery: %v", err)
-	}
-	if err := d.QueryRow(`SELECT sha256, compressed_size FROM task_archives WHERE id=$1`, archive.ID).Scan(&recordedSHA, &recordedCompressed); err != nil {
-		t.Fatal(err)
-	}
-	if recordedSHA != newSHA || recordedCompressed != newCompressed {
-		t.Fatalf("archive metadata not reconciled: sha=%s size=%d want=%s/%d", recordedSHA, recordedCompressed, newSHA, newCompressed)
-	}
-}
-
-func TestColdTempReconcilePurgesStagedDeletingTempAndPreservesJournaled(t *testing.T) {
-	d, dir := openVaultTestDBWithDir(t)
-	if err := d.EnsureLLMRecordsTable(); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.EnsureLLMUsageTable(); err != nil {
-		t.Fatal(err)
-	}
-	_, archive, _, path := archiveColdOnlyTask(t, d, dir, "temp-reconcile")
-	root := filepath.Dir(path)
-	staged := path + ".deleting-" + itoa64(archive.ID)
-	stagedTemp := filepath.Join(root, "."+filepath.Base(staged)+".rotating-deadbeef")
-	baseTemp := filepath.Join(root, "."+filepath.Base(path)+".rotating-cafebabe")
-	journalTemp := filepath.Join(root, "."+filepath.Base(path)+".rotating-journaled")
-	unrelated := filepath.Join(root, "keep.txt")
-	for _, file := range []string{stagedTemp, baseTemp, journalTemp, unrelated} {
-		if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+		snapshot, err := d.SnapshotTaskArchive(task.ID)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	journal, _ := json.Marshal(coldRotationJournal{
-		ArchiveID: archive.ID, Path: path, Temp: journalTemp,
-		OldSHA: archive.SHA256, OldOriginal: archive.OriginalSize, OldCompressed: archive.CompressedSize,
-		NewSHA: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", NewOriginal: 1, NewCompressed: 1,
-	})
-	keysDir := filepath.Join(dir, "keys")
-	if err := os.MkdirAll(keysDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	journalPath := filepath.Join(keysDir, "rotation-"+itoa64(archive.ID)+".json")
-	if err := os.WriteFile(journalPath, journal, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	vault := &CredentialVault{db: d, dataDir: dir}
-	f, err := vault.openColdFS()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := vault.reconcileColdTempFiles(context.Background(), f); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	f.Close()
-	for _, gone := range []string{stagedTemp, baseTemp} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("reconcile kept owned temp %s: %v", filepath.Base(gone), err)
+		path := filepath.Join(dir, "archives", "tasks", name+".tar.zst")
+		sha, original, compressed := encodeTestColdPackage(t, path, snapshot)
+		if err := d.CompleteTaskArchive(queued.ID, snapshot, path, sha, original, compressed); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if _, err := os.Stat(journalTemp); err != nil {
-		t.Fatalf("reconcile removed journaled temp: %v", err)
-	}
-	if raw, err := os.ReadFile(unrelated); err != nil || string(raw) != "fixture" {
-		t.Fatalf("reconcile touched unrelated file: %q err=%v", raw, err)
+		ready, err := d.GetTaskArchive(queued.ID)
+		if err != nil || ready == nil || ready.State != ArchiveReady {
+			t.Fatalf("archive not ready: %+v err=%v", ready, err)
+		}
+		return ready, snapshot, path
 	}
 
-	// PurgeColdRemnants removes both base and staged-delete rotation temps and
-	// clears the archive's rotation journal/temp after permanent deletion.
-	if err := os.WriteFile(stagedTemp, []byte("fixture"), 0o600); err != nil {
-		t.Fatal(err)
+	archive, snapshot, path := archiveOnce("lifecycle-one")
+	var live int
+	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("live rows after archive=%d err=%v", live, err)
 	}
-	if err := os.WriteFile(baseTemp, []byte("fixture"), 0o600); err != nil {
-		t.Fatal(err)
+	coldRows, err := decodeArchiveRows(snapshot.Tables["task_credentials"])
+	if err != nil || len(coldRows) != 1 {
+		t.Fatalf("cold credential rows=%d err=%v", len(coldRows), err)
 	}
-	if err := vault.purgeColdRemnantsForArchive(context.Background(), archive.ID, path); err != nil {
-		t.Fatal(err)
+	coldCipher, _ := coldRows[0]["secret_ciphertext"].(string)
+	aad := taskCredentialAAD(task.ID, "lifecycle.example.test", "lifecycle-user")
+	if _, err := openSecret(testVaultKeyBytes(t), aad, coldCipher); err != nil {
+		t.Fatalf("cold ciphertext does not decrypt with installation key: %v", err)
 	}
-	for _, gone := range []string{stagedTemp, baseTemp, journalTemp, journalPath} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
-			t.Fatalf("purge kept owned remnant %s: %v", filepath.Base(gone), err)
+	_, otherKeyB64 := newTestVaultKey(t)
+	if _, err := initCredentialVault(dir, d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return otherKeyB64
 		}
+		return ""
+	}); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("wrong-key init with cold credential error=%v", err)
 	}
-	if raw, err := os.ReadFile(unrelated); err != nil || string(raw) != "fixture" {
-		t.Fatalf("purge touched unrelated file: %q err=%v", raw, err)
+	if _, err := initCredentialVault(dir, d, testVaultGetenv); err != nil {
+		t.Fatalf("same-key init failed: %v", err)
+	}
+
+	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := d.ClaimTaskArchiveJob(ctx)
+	if err != nil || claimed == nil || claimed.State != Restoring {
+		t.Fatalf("restore claim failed: %v", err)
+	}
+	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+		t.Fatalf("same-key restore failed: %v", err)
+	}
+	if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := d.CredentialVault().ListTaskCredentialsForAgent(ctx, task.ID, "lifecycle.example.test")
+	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "lifecycle-secret" {
+		t.Fatalf("restored credential readback count=%d err=%v", len(entries), err)
+	}
+	var restoredCipher string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&restoredCipher); err != nil {
+		t.Fatal(err)
+	}
+	if restoredCipher == coldCipher {
+		t.Fatal("restore reused archived ciphertext")
+	}
+	if _, err := openSecret(testVaultKeyBytes(t), aad, restoredCipher); err != nil {
+		t.Fatalf("restored ciphertext does not decrypt with installation key: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("archive package missing before final deletion: %v", err)
+	}
+
+	archive2, snapshot2, _ := archiveOnce("lifecycle-two")
+	if snapshot2.DataCounts["task_credentials"] != 1 {
+		t.Fatalf("second archive credential count=%d", snapshot2.DataCounts["task_credentials"])
+	}
+	if _, err := d.QueueTaskArchiveDelete(archive2.ID); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err = d.ClaimTaskArchiveJob(ctx)
+	if err != nil || claimed == nil || claimed.State != Deleting {
+		t.Fatalf("delete claim failed: %v", err)
+	}
+	purge, err := d.DeleteTaskArchiveStubWithPurge(archive2.ID, nil)
+	if err != nil || purge == nil || purge.ArchiveID != archive2.ID {
+		t.Fatalf("final retention delete failed: purge=%+v err=%v", purge, err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("final retention delete left task credential rows=%d err=%v", live, err)
+	}
+	var archives int
+	if err := d.QueryRow(`SELECT count(*) FROM task_archives WHERE id=$1`, archive2.ID).Scan(&archives); err != nil || archives != 0 {
+		t.Fatalf("final retention delete left archive metadata=%d err=%v", archives, err)
+	}
+	var purges int
+	if err := d.QueryRow(`SELECT count(*) FROM task_archive_purges WHERE archive_id=$1`, archive2.ID).Scan(&purges); err != nil || purges != 1 {
+		t.Fatalf("durable purge outbox rows=%d err=%v", purges, err)
 	}
 }

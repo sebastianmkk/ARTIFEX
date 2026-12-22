@@ -113,18 +113,23 @@ BEGIN IF OLD.id = ` + strconv.FormatInt(taskID, 10) + ` THEN RAISE EXCEPTION 'in
 	}
 }
 
-func TestTaskArchiveDeletePurgesOwnedRotationRemnantsOnly(t *testing.T) {
+func TestTaskArchiveFinalDeleteRemovesStagedPackageAndRecoveryCopy(t *testing.T) {
 	s := credentialRetentionServer(t)
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	_, job := makeReadyCredentialArchive(t, s, "rotation-remnant")
-	dir := filepath.Dir(job.ArchivePath)
-	owned := filepath.Join(dir, "."+filepath.Base(job.ArchivePath)+".rotating-residue")
-	unrelated := filepath.Join(dir, ".unrelated.tar.zst.rotating-keep")
-	if err := os.WriteFile(owned, []byte("owned rotation residue"), 0o600); err != nil {
+	taskID, job := makeReadyCredentialArchive(t, s, "staged-recovery-purge")
+	original := job.ArchivePath
+	staged := original + ".deleting-" + strconv.FormatInt(job.ID, 10)
+	recovery := staged + ".recovery"
+	if err := os.Rename(original, staged); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Link(staged, recovery); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(original)
+	unrelated := filepath.Join(dir, "unrelated.txt")
 	if err := os.WriteFile(unrelated, []byte("unrelated keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -133,13 +138,22 @@ func TestTaskArchiveDeletePurgesOwnedRotationRemnantsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("final delete with owned rotation residue: %v", err)
+		t.Fatalf("final delete with staged package and recovery copy: %v", err)
 	}
-	if _, err := os.Stat(owned); !os.IsNotExist(err) {
-		t.Fatalf("owned rotation residue remained after expiry: %v", err)
+	for _, path := range []string{original, staged, recovery} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("archive package remnant %s remained after expiry: %v", filepath.Base(path), err)
+		}
 	}
 	if raw, err := os.ReadFile(unrelated); err != nil || string(raw) != "unrelated keep" {
-		t.Fatalf("unrelated rotation-like file was modified: %q err=%v", raw, err)
+		t.Fatalf("unrelated file was modified: %q err=%v", raw, err)
+	}
+	var rows int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("task credential rows remained after expiry=%d err=%v", rows, err)
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id=$1`, taskID).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("task row remained after expiry=%d err=%v", rows, err)
 	}
 }
 

@@ -59,12 +59,6 @@ func TestCredentialVaultRowIterationErrorsPropagate(t *testing.T) {
 	if err := verifyTaskCredentialRows(rows(1), check); !errors.Is(err, sentinel) {
 		t.Fatalf("task verify rows error = %v", err)
 	}
-	if _, err := readRotationRows(rows(1), true); !errors.Is(err, sentinel) {
-		t.Fatalf("task rotation rows error = %v", err)
-	}
-	if _, err := readRotationRows(rows(1), false); !errors.Is(err, sentinel) {
-		t.Fatalf("common rotation rows error = %v", err)
-	}
 	if _, err := readCommonSnapshotRows(rows(0)); !errors.Is(err, sentinel) {
 		t.Fatalf("common snapshot rows error = %v", err)
 	}
@@ -334,11 +328,11 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	}
 }
 
-func TestCredentialVaultDisabledRotationPreservesRows(t *testing.T) {
+func TestCredentialVaultDisabledPreservesRowsAndFailsClosed(t *testing.T) {
 	d := openVaultTestDB(t)
 	ctx := context.Background()
 	vault := d.CredentialVault()
-	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "disabled-rotate.example.test", Username: "u", Password: "disabled-secret"})
+	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "disabled-vault.example.test", Username: "u", Password: "disabled-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,33 +343,32 @@ func TestCredentialVaultDisabledRotationPreservesRows(t *testing.T) {
 	if err := d.SetBool(SettingCredentialVaultEnabled, false); err != nil {
 		t.Fatal(err)
 	}
-	_, newKeyB64 := newTestVaultKey(t)
-	newKey, err := ParseCredentialKey(newKeyB64)
+	_, wrongKeyB64 := newTestVaultKey(t)
+	if _, err := initCredentialVault(d.CredentialVault().dataDir, d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return wrongKeyB64
+		}
+		return ""
+	}); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("disabled startup with wrong key error = %v", err)
+	}
+	reloaded, err := initCredentialVault(d.CredentialVault().dataDir, d, testVaultGetenv)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("disabled same-key startup failed: %v", err)
 	}
-	ring, err := NewCredentialKeyring(newKey, testVaultKeyBytes(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	disabledVault, err := NewCredentialVault(d, ring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	disabledVault.dataDir = vault.dataDir
-	d.SetCredentialVault(disabledVault)
-	if _, err := disabledVault.Rotate(ctx, 100); !errors.Is(err, ErrCredentialVaultDisabled) {
-		t.Fatalf("disabled rotation error = %v, want ErrCredentialVaultDisabled", err)
-	}
+	d.SetCredentialVault(reloaded)
 	var after string
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, row.ID).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if after != before {
-		t.Fatal("disabled rotation rewrote encrypted row")
+		t.Fatal("disabled startup rewrote encrypted row")
 	}
-	if _, err := disabledVault.ListCommonCredentialMetadata(ctx, "disabled-rotate.example.test", "", 1, 20); !errors.Is(err, ErrCredentialVaultDisabled) {
+	if _, err := reloaded.ListCommonCredentialMetadata(ctx, "disabled-vault.example.test", "", 1, 20); !errors.Is(err, ErrCredentialVaultDisabled) {
 		t.Fatalf("disabled read error = %v", err)
+	}
+	if _, err := reloaded.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "disabled-write.example.test", Username: "u", Password: "p"}); !errors.Is(err, ErrCredentialVaultDisabled) {
+		t.Fatalf("disabled write error = %v", err)
 	}
 }
 

@@ -61,15 +61,6 @@ func (s *Server) confirmTaskArchivePurge(purge *pgdb.TaskArchivePurge) error {
 			return err
 		}
 	}
-	if err := purgeTaskArchiveOwnedRemnants(f, purge.ArchivePath, purge.ArchiveID); err != nil {
-		return err
-	}
-	if err := pgdb.ClearRotationJournal(s.m.dir, purge.ArchiveID); err != nil {
-		return err
-	}
-	if err := purgeTaskArchiveOwnedRemnants(f, purge.ArchivePath, purge.ArchiveID); err != nil {
-		return err
-	}
 	return s.m.pg.CompleteTaskArchivePurge(s.ctx, purge.ArchiveID)
 }
 

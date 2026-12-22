@@ -3,11 +3,6 @@ package db
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 )
 
@@ -74,87 +69,4 @@ func (d *DB) PendingTaskArchivePurgeIDs(ctx context.Context) (map[int64]bool, er
 func (d *DB) CompleteTaskArchivePurge(ctx context.Context, archiveID int64) error {
 	_, err := d.ExecContext(ctx, `DELETE FROM task_archive_purges WHERE archive_id=$1`, archiveID)
 	return err
-}
-
-func (v *CredentialVault) rotationJournalTemps(f *vaultFS) (map[string]bool, error) {
-	dir := filepath.Join(f.dir, credentialKeyDirName)
-	entries, err := f.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	temps := map[string]bool{}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "rotation-") || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		idText := strings.TrimSuffix(strings.TrimPrefix(name, "rotation-"), ".json")
-		archiveID, err := strconv.ParseInt(idText, 10, 64)
-		if err != nil || archiveID <= 0 {
-			return nil, ErrCredentialVaultKey
-		}
-		journal, ok, err := v.readColdJournal(f, archiveID)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		if journal.Temp != "" {
-			temps[filepath.Clean(journal.Temp)] = true
-		}
-	}
-	return temps, nil
-}
-
-// RotationJournalTempPaths lists rotation temps referenced by existing
-// keys/rotation-<id>.json journals so startup cleanup preserves them.
-func RotationJournalTempPaths(dataDir string) (map[string]bool, error) {
-	if strings.TrimSpace(dataDir) == "" {
-		return map[string]bool{}, nil
-	}
-	f, err := openVaultFS(dataDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	v := &CredentialVault{dataDir: f.dir}
-	return v.rotationJournalTemps(f)
-}
-
-func (v *CredentialVault) clearRotationJournalFS(f *vaultFS, archiveID int64) error {
-	journal, ok, err := v.readColdJournal(f, archiveID)
-	if err != nil {
-		return err
-	}
-	if ok && journal.Temp != "" {
-		if err := f.Remove(journal.Temp); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return v.removeRotationJournalFS(f, archiveID)
-}
-
-// ClearRotationJournal removes one archive's stale rotation temp and journal
-// after the archive is permanently deleted.
-func ClearRotationJournal(dataDir string, archiveID int64) error {
-	if strings.TrimSpace(dataDir) == "" || archiveID <= 0 {
-		return nil
-	}
-	f, err := openVaultFS(dataDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	v := &CredentialVault{dataDir: f.dir}
-	return v.clearRotationJournalFS(f, archiveID)
 }

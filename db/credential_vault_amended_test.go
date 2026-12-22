@@ -42,7 +42,7 @@ func TestColdInventoryIntegrityBeforeKeyLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Corrupted recorded checksum must fail startup/verification/rotation and
+	// Corrupted recorded checksum must fail startup/verification and
 	// never be silently replaced with the real digest.
 	realSHA, err := fileSHA256(path)
 	if err != nil {
@@ -61,21 +61,15 @@ func TestColdInventoryIntegrityBeforeKeyLifecycle(t *testing.T) {
 	if err := d.CredentialVault().VerifyActiveKey(ctx); !errors.Is(err, ErrCredentialVaultKey) && !errors.Is(err, ErrCredentialKeyMismatch) {
 		t.Fatalf("corrupt archive digest VerifyActiveKey error = %v", err)
 	}
-	newKey, _ := newTestVaultKey(t)
-	ring, err := NewCredentialKeyring(newKey, testVaultKeyBytes(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rot := &CredentialVault{db: d, keys: ring, dataDir: dir}
-	if _, err := rot.Rotate(ctx, 100); err == nil {
-		t.Fatal("rotation succeeded despite corrupt archive digest")
-	}
 	var recorded string
 	if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&recorded); err != nil || recorded != badSHA {
-		t.Fatalf("failed rotation replaced corrupt digest: sha=%s err=%v", recorded, err)
+		t.Fatalf("failed startup replaced corrupt digest: sha=%s err=%v", recorded, err)
 	}
 	if _, err := d.Exec(`UPDATE task_archives SET sha256=$2 WHERE id=$1`, archive.ID, realSHA); err != nil {
 		t.Fatal(err)
+	}
+	if err := d.CredentialVault().VerifyActiveKey(ctx); err != nil {
+		t.Fatalf("same-key verification after restoring digest failed: %v", err)
 	}
 
 	// A retained delete_queued package still holding encrypted rows must block
@@ -94,7 +88,7 @@ func TestColdInventoryIntegrityBeforeKeyLifecycle(t *testing.T) {
 	}
 }
 
-func TestColdRotationInterruptedRewriteRecoveryDisabledLockAndActiveOnly(t *testing.T) {
+func TestColdArchiveSingleKeyBindingAndDisabledStartup(t *testing.T) {
 	d, dir := openVaultTestDBWithDir(t)
 	ctx := context.Background()
 	if err := d.EnsureLLMRecordsTable(); err != nil {
@@ -103,14 +97,7 @@ func TestColdRotationInterruptedRewriteRecoveryDisabledLockAndActiveOnly(t *test
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}
-	oldKey := testVaultKeyBytes(t)
-	newKey, newKeyB64 := newTestVaultKey(t)
-	taskID, queuedArchive, snapshot, path := archiveColdOnlyTask(t, d, dir, "interrupted-rewrite")
-	archive, err := d.GetTaskArchive(queuedArchive.ID)
-	if err != nil || archive == nil || archive.SHA256 == "" {
-		t.Fatalf("read completed archive fixture: %v", err)
-	}
-
+	taskID, archive, snapshot, path := archiveColdOnlyTask(t, d, dir, "single-key-binding")
 	root := readTestColdManifest(t, path)
 	var tables map[string]json.RawMessage
 	if err := json.Unmarshal(root["tables"], &tables); err != nil {
@@ -122,51 +109,31 @@ func TestColdRotationInterruptedRewriteRecoveryDisabledLockAndActiveOnly(t *test
 	}
 	domain, _ := rows[0]["domain"].(string)
 	username, _ := rows[0]["username"].(string)
-	oldCipher, _ := rows[0]["secret_ciphertext"].(string)
+	archivedCipher, _ := rows[0]["secret_ciphertext"].(string)
 	aad := taskCredentialAAD(taskID, domain, username)
-	plaintext, err := openSecret(oldKey, aad, oldCipher)
+	plaintext, err := openSecret(testVaultKeyBytes(t), aad, archivedCipher)
+	if err != nil {
+		t.Fatalf("fixture archived row does not decrypt with installation key: %v", err)
+	}
+	newKey, newKeyB64 := newTestVaultKey(t)
+	if _, err := openSecret(newKey, aad, archivedCipher); err == nil {
+		t.Fatal("fixture archived row unexpectedly decrypts with another key")
+	}
+	beforeBytes, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rotatedCipher, err := sealSecret(newKey, aad, plaintext)
-	if err != nil {
+	var beforeSHA string
+	var beforeOriginal, beforeCompressed int64
+	if err := d.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, archive.ID).Scan(&beforeSHA, &beforeOriginal, &beforeCompressed); err != nil {
 		t.Fatal(err)
 	}
-	rows[0]["secret_ciphertext"] = rotatedCipher
-	rotatedRows, _ := json.Marshal(rows)
-	rotatedTables := map[string]json.RawMessage{}
-	for k, v := range snapshot.Tables {
-		rotatedTables[k] = v
-	}
-	rotatedTables["task_credentials"] = rotatedRows
-	rotatedSnapshot := *snapshot
-	rotatedSnapshot.Tables = rotatedTables
-	temp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".rotating-fixture")
-	newSHA, newOriginal, newCompressed := encodeTestColdPackage(t, temp, &rotatedSnapshot)
-	oldInfo, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	journal := coldRotationJournal{
-		ArchiveID: archive.ID, Path: path, Temp: temp,
-		OldSHA: archive.SHA256, OldOriginal: archive.OriginalSize, OldCompressed: oldInfo.Size(),
-		NewSHA: newSHA, NewOriginal: newOriginal, NewCompressed: newCompressed,
-	}
-	journalRaw, _ := json.Marshal(journal)
-	keysDir := filepath.Join(dir, "keys")
-	if err := os.MkdirAll(keysDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	journalPath := filepath.Join(keysDir, "rotation-"+itoa64(archive.ID)+".json")
-	if err := os.WriteFile(journalPath, journalRaw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Disabled startup must not mutate metadata, package, journal or temp.
 	if err := d.SetBool(SettingCredentialVaultEnabled, false); err != nil {
 		t.Fatal(err)
 	}
-	disabledEnv := func(name string) string {
+	// A mismatched active key with the retired key supplied via
+	// ARTIFEX_SECRET_KEY_OLD must fail closed without mutating archive state.
+	if _, err := initCredentialVault(dir, d, func(name string) string {
 		switch name {
 		case "ARTIFEX_SECRET_KEY":
 			return newKeyB64
@@ -174,70 +141,66 @@ func TestColdRotationInterruptedRewriteRecoveryDisabledLockAndActiveOnly(t *test
 			return testVaultKeyB64
 		}
 		return ""
+	}); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("wrong active key with retired key env error = %v", err)
 	}
-	if _, err := initCredentialVault(dir, d, disabledEnv); err != nil {
-		t.Fatalf("disabled startup with pending journal failed: %v", err)
+	// Same-key disabled startup verifies and preserves every byte.
+	vault, err := initCredentialVault(dir, d, testVaultGetenv)
+	if err != nil {
+		t.Fatalf("disabled same-key startup failed: %v", err)
 	}
-	if _, err := os.Stat(journalPath); err != nil {
-		t.Fatalf("disabled startup removed rotation journal: %v", err)
+	if err := vault.VerifyActiveKey(ctx); err != nil {
+		t.Fatalf("same-key verification failed: %v", err)
 	}
-	if _, err := os.Stat(temp); err != nil {
-		t.Fatalf("disabled startup removed rotation temp: %v", err)
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var recordedSHA string
-	if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&recordedSHA); err != nil || recordedSHA != archive.SHA256 {
-		t.Fatalf("disabled startup mutated archive checksum: %s err=%v", recordedSHA, err)
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatal("disabled startup rewrote archived package")
 	}
-
-	// Enabled startup while another worker holds the archive lock must defer
-	// recovery without rewriting.
+	var afterSHA string
+	var afterOriginal, afterCompressed int64
+	if err := d.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, archive.ID).Scan(&afterSHA, &afterOriginal, &afterCompressed); err != nil {
+		t.Fatal(err)
+	}
+	if afterSHA != beforeSHA || afterOriginal != beforeOriginal || afterCompressed != beforeCompressed {
+		t.Fatal("disabled startup mutated archive metadata")
+	}
+	// Enabled restore with the same installation key recovers the plaintext and
+	// writes fresh task-AAD ciphertext.
 	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	locked, lockErr := d.WithTaskArchiveWorkerLock(ctx, func() error {
-		if _, err := initCredentialVault(dir, d, disabledEnv); err != nil {
-			return err
-		}
-		if _, err := os.Stat(journalPath); err != nil {
-			t.Fatalf("lock-held startup removed rotation journal: %v", err)
-		}
-		if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&recordedSHA); err != nil || recordedSHA != archive.SHA256 {
-			t.Fatalf("lock-held startup mutated archive checksum: %s err=%v", recordedSHA, err)
-		}
-		return nil
-	})
-	if lockErr != nil || !locked {
-		t.Fatalf("lock-held init check locked=%v err=%v", locked, lockErr)
+	d.SetCredentialVault(vault)
+	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
 	}
-
-	// Active-only restart completes the interrupted rewrite and verifies all
-	// live/cold rows under the new key.
-	activeOnlyEnv := func(name string) string {
-		if name == "ARTIFEX_SECRET_KEY" {
-			return newKeyB64
-		}
-		return ""
+	claimed, err := d.ClaimTaskArchiveJob(ctx)
+	if err != nil || claimed == nil || claimed.State != Restoring {
+		t.Fatalf("restore claim failed: %v", err)
 	}
-	vault, err := initCredentialVault(dir, d, activeOnlyEnv)
-	if err != nil {
-		t.Fatalf("active-only recovery failed: %v", err)
+	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
+		t.Fatalf("same-key restore failed: %v", err)
 	}
-	if err := vault.VerifyActiveKey(ctx); err != nil {
-		t.Fatalf("active-only verification after recovery failed: %v", err)
+	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, domain)
+	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "cold-synthetic-pw" {
+		t.Fatalf("restored credential readback failed (count=%d err=%v)", len(entries), err)
 	}
-	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
-		t.Fatalf("rotation journal remained after recovery: %v", err)
+	var restoredCipher string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1`, taskID).Scan(&restoredCipher); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(temp); !os.IsNotExist(err) {
-		t.Fatalf("rotation temp remained after recovery: %v", err)
+	if restoredCipher == archivedCipher {
+		t.Fatal("restore reused archived ciphertext")
 	}
-	if err := d.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, archive.ID).Scan(&recordedSHA); err != nil || recordedSHA != newSHA {
-		t.Fatalf("archive checksum not reconciled: got=%s want=%s err=%v", recordedSHA, newSHA, err)
+	if _, err := openSecret(testVaultKeyBytes(t), aad, restoredCipher); err != nil {
+		t.Fatalf("restored row does not decrypt with installation key: %v", err)
 	}
-	actualSHA, err := fileSHA256(path)
-	if err != nil || actualSHA != newSHA {
-		t.Fatalf("package file not replaced by recovery: sha=%s err=%v", actualSHA, err)
+	if _, err := openSecret(newKey, aad, restoredCipher); err == nil {
+		t.Fatal("restored row decrypts with an unrelated key")
 	}
+	_ = plaintext
 }
 
 func TestRestoredTaskWithConsumedPackageAcceptedAfterRestart(t *testing.T) {

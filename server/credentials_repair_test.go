@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -160,7 +161,7 @@ func TestTaskArchiveFinalDeleteFilesystemFailureAndRetry(t *testing.T) {
 	_ = ctx
 }
 
-func TestManagerDisabledStartupDoesNotRotateVaultRows(t *testing.T) {
+func TestManagerDisabledStartupSingleKeyFailsClosedAndPreservesRows(t *testing.T) {
 	dsn := freshCredentialTestDSN(t)
 	t.Setenv("ARTIFEX_PG_DSN", dsn)
 	t.Setenv("ARTIFEX_SECRET_KEY", "")
@@ -175,12 +176,12 @@ func TestManagerDisabledStartupDoesNotRotateVaultRows(t *testing.T) {
 	}
 	ctx := context.Background()
 	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{
-		Domain: "disabled-startup-rotate.example.test", Username: "u", Password: "disabled-startup-secret",
+		Domain: "disabled-startup.example.test", Username: "u", Password: "disabled-startup-secret",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var before string
-	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup-rotate.example.test'`).Scan(&before); err != nil {
+	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup.example.test'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	if err := m1.pg.SetBool(pgdb.SettingCredentialVaultEnabled, false); err != nil {
@@ -201,26 +202,30 @@ func TestManagerDisabledStartupDoesNotRotateVaultRows(t *testing.T) {
 	newKey := base64.StdEncoding.EncodeToString(newKeyBytes)
 	t.Setenv("ARTIFEX_SECRET_KEY", newKey)
 	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKey)
+	if m, err := NewManager(dir, ""); err == nil {
+		_ = m.Close()
+		t.Fatal("disabled startup accepted mismatched active key with retired key env")
+	}
+	// Same key from the key file succeeds while disabled; the retired-key env
+	// value is ignored and no row is rewritten.
+	t.Setenv("ARTIFEX_SECRET_KEY", "")
 	m2, err := NewManager(dir, "")
 	if err != nil {
-		t.Fatalf("disabled startup with old key failed: %v", err)
+		t.Fatalf("disabled same-key startup failed: %v", err)
 	}
 	defer m2.Close()
 	var after string
-	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup-rotate.example.test'`).Scan(&after); err != nil {
+	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup.example.test'`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if after != before {
-		t.Fatal("disabled startup rotation rewrote a common credential row")
+		t.Fatal("disabled startup rewrote a common credential row")
 	}
-	if _, err := m2.pg.CredentialVault().Rotate(ctx, 100); err == nil {
-		t.Fatal("disabled vault rotation succeeded")
+	if _, err := m2.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "disabled-startup.example.test", "", 1, 20); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
+		t.Fatalf("disabled read error = %v", err)
 	}
-	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup-rotate.example.test'`).Scan(&after); err != nil {
-		t.Fatal(err)
-	}
-	if after != before {
-		t.Fatal("disabled direct rotation rewrote a common credential row")
+	if _, err := m2.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "disabled-write.example.test", Username: "u", Password: "p"}); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
+		t.Fatalf("disabled write error = %v", err)
 	}
 }
 
@@ -240,17 +245,17 @@ func TestCredentialWorkspaceKeyAliasesProtected(t *testing.T) {
 	if err := os.Link(filepath.Join(keysDir, "secret.key"), filepath.Join(base, "hard-key")); err != nil {
 		t.Fatal(err)
 	}
-	rotationJournal := filepath.Join(keysDir, "rotation-999.json")
-	if err := os.WriteFile(rotationJournal, []byte(`{"fixture":true}`), 0o600); err != nil {
+	keyArtifact := filepath.Join(keysDir, "artifact.json")
+	if err := os.WriteFile(keyArtifact, []byte(`{"fixture":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(rotationJournal, filepath.Join(base, "hard-rotation")); err != nil {
+	if err := os.Link(keyArtifact, filepath.Join(base, "hard-artifact")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(base, "ordinary.txt"), []byte("ordinary workspace file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"alias-key", "alias-keys", "alias-keys/secret.key", "hard-key", "hard-rotation", "keys", "keys/secret.key", "keys/rotation-999.json"} {
+	for _, rel := range []string{"alias-key", "alias-keys", "alias-keys/secret.key", "hard-key", "hard-artifact", "keys", "keys/secret.key", "keys/artifact.json"} {
 		if _, ok := s.wsResolve(rel); ok {
 			t.Fatalf("workspace resolved protected key alias %q", rel)
 		}
@@ -283,7 +288,7 @@ func TestCredentialWorkspaceKeyAliasesProtected(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("workspace list status=%d", listRec.Code)
 	}
-	for _, hidden := range []string{"alias-key", "alias-keys", "hard-key", "hard-rotation", "keys"} {
+	for _, hidden := range []string{"alias-key", "alias-keys", "hard-key", "hard-artifact", "keys"} {
 		if strings.Contains(listRec.Body.String(), `"name":"`+hidden+`"`) {
 			t.Fatalf("workspace list exposed protected key alias %q", hidden)
 		}

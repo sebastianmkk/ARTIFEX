@@ -396,80 +396,60 @@ func TestCredentialVaultStartupFailsClosedOnMissingOrWrongKey(t *testing.T) {
 	}
 }
 
-func TestCredentialVaultRotationResumesAfterFailure(t *testing.T) {
+func TestCredentialVaultRetiredKeyEnvIgnoredAndDoesNotRotate(t *testing.T) {
 	d := openVaultTestDB(t)
 	ctx := context.Background()
-	vault1 := d.CredentialVault()
-	for i := 0; i < 4; i++ {
-		if _, err := vault1.UpsertCommonCredential(ctx, CommonCredentialInput{
-			Domain: fmt.Sprintf("vault-rotate-%d.example.test", i), Username: "synthetic-user", Password: fmt.Sprintf("synthetic-pass-%d", i),
-		}); err != nil {
-			t.Fatal(err)
-		}
+	vault := d.CredentialVault()
+	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{
+		Domain: "vault-retired-key.example.test", Username: "synthetic-user", Password: "synthetic-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM common_credentials WHERE domain LIKE 'vault-rotate-%'`)
+		_, _ = d.Exec(`DELETE FROM common_credentials WHERE id=$1`, row.ID)
 	})
+	var before string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, row.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 	oldKey := vaultTestKey(t)
 	newKey := make([]byte, CredentialKeySize)
 	_, _ = rand.Read(newKey)
-	// Corrupt the third row so rotation fails after rotating earlier rows.
-	var thirdID int64
-	var thirdCipher string
-	if err := d.QueryRow(`SELECT id, secret_ciphertext FROM common_credentials WHERE domain='vault-rotate-2.example.test'`).Scan(&thirdID, &thirdCipher); err != nil {
-		t.Fatal(err)
-	}
-	broken, _ := sealSecret(newKey, "wrong:aad", []byte(`{"password":"x"}`))
-	if _, err := d.Exec(`UPDATE common_credentials SET secret_ciphertext=$2 WHERE id=$1`, thirdID, broken); err != nil {
-		t.Fatal(err)
-	}
-	ring2, err := NewCredentialKeyring(newKey, oldKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	vault2, err := NewCredentialVault(d, ring2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d.SetCredentialVault(vault2)
-	t.Cleanup(func() { d.SetCredentialVault(vault1) })
-	if _, err := vault2.Rotate(ctx, 1); err == nil {
-		t.Fatal("rotation succeeded despite undecryptable row")
-	}
-	// Rows before the failed row are durable under the new key; the failure is resumable.
-	var firstCipher string
-	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='vault-rotate-0.example.test'`).Scan(&firstCipher); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openSecret(newKey, commonCredentialAAD("vault-rotate-0.example.test", "synthetic-user"), firstCipher); err != nil {
-		t.Fatal("row before failure not rotated")
-	}
-	if _, err := d.Exec(`UPDATE common_credentials SET secret_ciphertext=$2 WHERE id=$1`, thirdID, thirdCipher); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := vault2.Rotate(ctx, 1); err != nil {
-		t.Fatal("resumed rotation failed")
-	}
-	if err := vault2.VerifyActiveKey(ctx); err != nil {
-		t.Fatal("active key verification failed after rotation")
-	}
-	// All rows now decrypt with the active key and no longer with the old key.
-	rows, err := d.Query(`SELECT domain, username, secret_ciphertext FROM common_credentials WHERE domain LIKE 'vault-rotate-%'`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var domain, username, cipher string
-		if err := rows.Scan(&domain, &username, &cipher); err != nil {
-			t.Fatal(err)
+	newKeyB64 := base64.StdEncoding.EncodeToString(newKey)
+
+	// A superseded key in ARTIFEX_SECRET_KEY_OLD must not decrypt live rows or
+	// trigger rotation: startup with a mismatched active key fails closed and
+	// leaves the stored ciphertext untouched.
+	envBoth := func(name string) string {
+		switch name {
+		case "ARTIFEX_SECRET_KEY":
+			return newKeyB64
+		case "ARTIFEX_SECRET_KEY_OLD":
+			return testVaultKeyB64
 		}
-		if _, err := openSecret(newKey, commonCredentialAAD(domain, username), cipher); err != nil {
-			t.Fatal("row")
+		return ""
+	}
+	if _, err := initCredentialVault(t.TempDir(), d, envBoth); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("startup with mismatched active key and retired key error = %v", err)
+	}
+	var after string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, row.ID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatal("failed startup with retired key env rewrote ciphertext")
+	}
+	if _, err := openSecret(oldKey, commonCredentialAAD("vault-retired-key.example.test", "synthetic-user"), after); err != nil {
+		t.Fatalf("retired-key fixture ciphertext no longer decrypts with its installation key: %v", err)
+	}
+	if _, err := initCredentialVault(t.TempDir(), d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return testVaultKeyB64
 		}
-		if _, err := openSecret(oldKey, commonCredentialAAD(domain, username), cipher); err == nil {
-			t.Fatal("row")
-		}
+		return ""
+	}); err != nil {
+		t.Fatalf("same-key startup failed: %v", err)
 	}
 }
 

@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,17 +29,21 @@ func testArchiveFileSHA(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestPreRenameRotationSurvivesDisabledRecoveryAndResumesWithNewSHA(t *testing.T) {
+func TestColdArchiveSameKeyRestoreAndNoMetadataRewrite(t *testing.T) {
 	s := credentialRetentionServer(t)
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	_, job := makeReadyCredentialArchive(t, s, "rotation-rollback")
+	taskID, job := makeReadyCredentialArchive(t, s, "same-key-archive")
 	dir := s.m.dir
 	path := job.ArchivePath
-	oldSHA, oldOriginal, oldCompressed := job.SHA256, job.OriginalSize, job.CompressedSize
-	oldBytes, err := os.ReadFile(path)
+	beforeBytes, err := os.ReadFile(path)
 	if err != nil {
+		t.Fatal(err)
+	}
+	var beforeSHA string
+	var beforeOriginal, beforeCompressed int64
+	if err := s.m.pg.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, job.ID).Scan(&beforeSHA, &beforeOriginal, &beforeCompressed); err != nil {
 		t.Fatal(err)
 	}
 	oldKeyRaw, err := os.ReadFile(filepath.Join(dir, "keys", "secret.key"))
@@ -53,113 +56,56 @@ func TestPreRenameRotationSurvivesDisabledRecoveryAndResumesWithNewSHA(t *testin
 		t.Fatal(err)
 	}
 	newKeyB64 := base64.StdEncoding.EncodeToString(newKeyBytes)
-	t.Setenv("ARTIFEX_SECRET_KEY", newKeyB64)
-	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKeyB64)
-	vault, err := pgdb.InitCredentialVault(dir, s.m.pg)
-	if err != nil {
-		t.Fatalf("init rotation keyring: %v", err)
-	}
-	stats, err := vault.Rotate(context.Background(), 100)
-	if err != nil {
-		t.Fatalf("rotate archive package: %v", err)
-	}
-	if stats.TaskRotated == 0 {
-		t.Fatal("rotation did not rewrite the archived credential row")
-	}
-	newBytes, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var newSHA string
-	var newOriginal, newCompressed int64
-	if err := s.m.pg.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, job.ID).Scan(&newSHA, &newOriginal, &newCompressed); err != nil {
-		t.Fatal(err)
-	}
-	if newSHA == oldSHA {
-		t.Fatal("rotation did not produce a distinct archive SHA")
-	}
 
-	// Reconstruct the pre-rename crash: old package on disk + old DB metadata,
-	// rotated package in the journaled temp.
-	if err := os.WriteFile(path, oldBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.m.pg.Exec(`UPDATE task_archives SET sha256=$2, original_size=$3, compressed_size=$4 WHERE id=$1`, job.ID, oldSHA, oldOriginal, oldCompressed); err != nil {
-		t.Fatal(err)
-	}
-	temp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".rotating-fixture")
-	if err := os.WriteFile(temp, newBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	journal, err := json.Marshal(struct {
-		ArchiveID     int64  `json:"archive_id"`
-		Path          string `json:"path"`
-		Temp          string `json:"temp"`
-		OldSHA        string `json:"old_sha"`
-		OldOriginal   int64  `json:"old_original"`
-		OldCompressed int64  `json:"old_compressed"`
-		NewSHA        string `json:"new_sha"`
-		NewOriginal   int64  `json:"new_original"`
-		NewCompressed int64  `json:"new_compressed"`
-	}{job.ID, path, temp, oldSHA, oldOriginal, oldCompressed, newSHA, newOriginal, newCompressed})
-	if err != nil {
-		t.Fatal(err)
-	}
-	journalPath := filepath.Join(dir, "keys", fmt.Sprintf("rotation-%d.json", job.ID))
-	if err := os.WriteFile(journalPath, journal, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Disabled rollback startup must keep the journal and temp intact.
+	// Disabled same-key startup verifies the cold package without rewriting it.
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, false); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("ARTIFEX_SECRET_KEY", "")
+	t.Setenv("ARTIFEX_SECRET_KEY_OLD", "")
 	if _, err := pgdb.InitCredentialVault(dir, s.m.pg); err != nil {
-		t.Fatalf("disabled startup with pending pre-rename rotation: %v", err)
+		t.Fatalf("disabled same-key startup failed: %v", err)
 	}
-	if err := recoverTaskArchiveDeletePackages(dir, s.m.pg); err != nil {
-		t.Fatalf("disabled delete-package recovery: %v", err)
+	// A mismatched active key with the retired key in the env must fail closed
+	// and leave package bytes and metadata untouched.
+	t.Setenv("ARTIFEX_SECRET_KEY", newKeyB64)
+	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKeyB64)
+	if _, err := pgdb.InitCredentialVault(dir, s.m.pg); err == nil {
+		t.Fatal("init with mismatched active key and retired key env succeeded")
 	}
-	if _, err := os.Stat(temp); err != nil {
-		t.Fatalf("disabled recovery removed journaled rotation temp: %v", err)
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(journalPath); err != nil {
-		t.Fatalf("disabled recovery removed rotation journal: %v", err)
+	if string(afterBytes) != string(beforeBytes) {
+		t.Fatal("archive package bytes changed during startup")
 	}
-	var dbSHA string
-	if err := s.m.pg.QueryRow(`SELECT sha256 FROM task_archives WHERE id=$1`, job.ID).Scan(&dbSHA); err != nil || dbSHA != oldSHA {
-		t.Fatalf("disabled recovery mutated archive sha=%s err=%v", dbSHA, err)
+	var afterSHA string
+	var afterOriginal, afterCompressed int64
+	if err := s.m.pg.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, job.ID).Scan(&afterSHA, &afterOriginal, &afterCompressed); err != nil {
+		t.Fatal(err)
+	}
+	if afterSHA != beforeSHA || afterOriginal != beforeOriginal || afterCompressed != beforeCompressed {
+		t.Fatal("archive metadata changed during startup")
 	}
 
-	// Re-enabling resumes and completes the rotation with the distinct new SHA.
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARTIFEX_SECRET_KEY", newKeyB64)
+	t.Setenv("ARTIFEX_SECRET_KEY", "")
 	t.Setenv("ARTIFEX_SECRET_KEY_OLD", "")
-	resumed, err := pgdb.InitCredentialVault(dir, s.m.pg)
-	if err != nil {
-		t.Fatalf("re-enabled startup after disabled rollback: %v", err)
-	}
-	if err := resumed.VerifyActiveKey(context.Background()); err != nil {
-		t.Fatalf("active verification after resume: %v", err)
-	}
-	if _, err := os.Stat(temp); !os.IsNotExist(err) {
-		t.Fatalf("rotation temp remained after resume: %v", err)
-	}
-	if _, err := os.Stat(journalPath); !os.IsNotExist(err) {
-		t.Fatalf("rotation journal remained after resume: %v", err)
-	}
-	var gotSHA string
-	var gotOriginal, gotCompressed int64
-	if err := s.m.pg.QueryRow(`SELECT sha256, original_size, compressed_size FROM task_archives WHERE id=$1`, job.ID).Scan(&gotSHA, &gotOriginal, &gotCompressed); err != nil {
+	if _, err := s.m.pg.QueueTaskArchiveRestore(job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if gotSHA != newSHA || gotOriginal != newOriginal || gotCompressed != newCompressed {
-		t.Fatalf("resumed archive metadata sha=%s orig=%d comp=%d want=%s/%d/%d", gotSHA, gotOriginal, gotCompressed, newSHA, newOriginal, newCompressed)
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatalf("same-key restore failed: %v", err)
 	}
-	if actual := testArchiveFileSHA(t, path); actual != newSHA {
-		t.Fatalf("resumed package sha=%s want=%s", actual, newSHA)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("restore did not consume archive package: %v", err)
+	}
+	entries, err := s.m.pg.CredentialVault().ListTaskCredentialsForAgent(context.Background(), taskID, "amended-same-key-archive.example.test")
+	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "amended-synthetic-secret" {
+		t.Fatalf("restored same-key credential readback count=%d err=%v", len(entries), err)
 	}
 }
 
@@ -250,7 +196,6 @@ func TestRecoveryOnlyPreCommitCrashBlocksMissingKeyInit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("ARTIFEX_SECRET_KEY", "")
-	t.Setenv("ARTIFEX_SECRET_KEY_OLD", "")
 	if _, err := pgdb.InitCredentialVault(s.m.dir, s.m.pg); !errors.Is(err, pgdb.ErrCredentialVaultKey) {
 		t.Fatalf("missing-key init with recovery-only package error=%v", err)
 	}
@@ -262,49 +207,36 @@ func TestRecoveryOnlyPreCommitCrashBlocksMissingKeyInit(t *testing.T) {
 	}
 }
 
-func TestFinalDeletePurgesStagedDeletingRotationTemp(t *testing.T) {
+func TestFinalDeletePurgesStagedAndRecoveryPackageRemnants(t *testing.T) {
 	s := credentialRetentionServer(t)
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	taskID, job := makeReadyCredentialArchive(t, s, "staged-rotation-remnant")
+	taskID, job := makeReadyCredentialArchive(t, s, "staged-delete-remnant")
 	original := job.ArchivePath
 	staged := original + ".deleting-" + strconv.FormatInt(job.ID, 10)
 	recovery := staged + ".recovery"
-	payload, err := os.ReadFile(original)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Rename(original, staged); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Dir(original)
-	remnant := filepath.Join(dir, "."+filepath.Base(staged)+".rotating-cafebabe")
-	if err := os.WriteFile(remnant, payload, 0o600); err != nil {
+	unrelated := filepath.Join(dir, "ordinary-note.txt")
+	if err := os.WriteFile(unrelated, []byte("preserve"), 0o600); err != nil {
 		t.Fatal(err)
-	}
-	otherOwned := filepath.Join(dir, ".task-999-999.tar.zst.rotating-keep")
-	ordinary := filepath.Join(dir, "ordinary-note.txt")
-	for _, path := range []string{otherOwned, ordinary} {
-		if err := os.WriteFile(path, []byte("preserve"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 	}
 	if _, err := s.m.pg.QueueTaskArchiveDelete(job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("final delete with staged rotation temp: %v", err)
+		t.Fatalf("final delete with staged package: %v", err)
 	}
-	for _, path := range []string{original, staged, recovery, remnant} {
+	for _, path := range []string{original, staged, recovery} {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("staged deletion artifact %s remained after expiry: %v", filepath.Base(path), err)
 		}
 	}
-	for _, path := range []string{otherOwned, ordinary} {
-		if raw, err := os.ReadFile(path); err != nil || string(raw) != "preserve" {
-			t.Fatalf("unrelated file %s modified: %q err=%v", filepath.Base(path), raw, err)
-		}
+	if raw, err := os.ReadFile(unrelated); err != nil || string(raw) != "preserve" {
+		t.Fatalf("unrelated file %s modified: %q err=%v", filepath.Base(unrelated), raw, err)
 	}
 	var rows int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id=$1`, taskID).Scan(&rows); err != nil || rows != 0 {
@@ -475,50 +407,62 @@ func TestCustomToolSecretDefaultReturnsHTTP400(t *testing.T) {
 	}
 }
 
-func TestRecoverTaskArchiveDeletePackagesPurgesStagedDeletingTempOnly(t *testing.T) {
+func TestRecoverTaskArchiveDeletePackagesHonorsPendingPurgeAndRemovesOrphans(t *testing.T) {
 	s := credentialRetentionServer(t)
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
 		t.Fatal(err)
 	}
-	_, job := makeReadyCredentialArchive(t, s, "delete-package-temp")
-	dir := filepath.Dir(job.ArchivePath)
-	base := filepath.Base(job.ArchivePath)
-	stagedTemp := filepath.Join(dir, "."+base+".deleting-"+strconv.FormatInt(job.ID, 10)+".rotating-cafebabe")
-	journalTemp := filepath.Join(dir, "."+base+".rotating-journaled")
+	_, job := makeReadyCredentialArchive(t, s, "delete-package-recovery")
+	original := job.ArchivePath
+	staged := original + ".deleting-" + strconv.FormatInt(job.ID, 10)
+	recovery := staged + ".recovery"
+	if err := os.Rename(original, staged); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(staged, recovery); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.QueueTaskArchiveDelete(job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.ClaimTaskArchiveJob(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	purge, err := s.m.pg.DeleteTaskArchiveStubWithPurge(job.ID, nil)
+	if err != nil || purge == nil {
+		t.Fatalf("committed delete stub with purge failed: purge=%+v err=%v", purge, err)
+	}
+	dir := filepath.Dir(original)
+	orphan := filepath.Join(dir, ".task-1-999999.tar.zst.deleting-999999.recovery")
 	unrelated := filepath.Join(dir, "unrelated.txt")
-	for _, path := range []string{stagedTemp, journalTemp, unrelated} {
+	for _, path := range []string{orphan, unrelated} {
 		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	journal, _ := json.Marshal(struct {
-		ArchiveID     int64  `json:"archive_id"`
-		Path          string `json:"path"`
-		Temp          string `json:"temp"`
-		OldSHA        string `json:"old_sha"`
-		OldOriginal   int64  `json:"old_original"`
-		OldCompressed int64  `json:"old_compressed"`
-		NewSHA        string `json:"new_sha"`
-		NewOriginal   int64  `json:"new_original"`
-		NewCompressed int64  `json:"new_compressed"`
-	}{job.ID, job.ArchivePath, journalTemp, job.SHA256, job.OriginalSize, job.CompressedSize, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 1, 1})
-	journalPath := filepath.Join(s.m.dir, "keys", fmt.Sprintf("rotation-%d.json", job.ID))
-	if err := os.WriteFile(journalPath, journal, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg); err != nil {
 		t.Fatalf("delete package recovery: %v", err)
 	}
-	if _, err := os.Stat(stagedTemp); !os.IsNotExist(err) {
-		t.Fatalf("staged deleting rotation temp remained: %v", err)
+	if _, err := os.Stat(recovery); err != nil {
+		t.Fatalf("pending-purge recovery package removed: %v", err)
 	}
-	if _, err := os.Stat(journalTemp); err != nil {
-		t.Fatalf("journaled rotation temp removed: %v", err)
-	}
-	if _, err := os.Stat(unrelated); err != nil {
-		t.Fatalf("unrelated file removed: %v", err)
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan recovery package remained: %v", err)
 	}
 	if raw, err := os.ReadFile(unrelated); err != nil || string(raw) != "fixture" {
 		t.Fatalf("unrelated file modified: %q err=%v", raw, err)
+	}
+	if err := s.confirmTaskArchivePurge(purge); err != nil {
+		t.Fatalf("confirmed purge failed: %v", err)
+	}
+	if _, err := os.Stat(recovery); !os.IsNotExist(err) {
+		t.Fatalf("recovery package remained after confirmed purge: %v", err)
+	}
+	purges, err := s.m.pg.PendingTaskArchivePurges(context.Background())
+	if err != nil || len(purges) != 0 {
+		t.Fatalf("pending purge row remained: %+v err=%v", purges, err)
 	}
 }

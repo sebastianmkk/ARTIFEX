@@ -586,11 +586,9 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
 	cleanup := func() error {
 		if moved {
-			if err := removeTaskArchivePackageConfirmed(f, staged); err != nil {
-				return err
-			}
+			return removeTaskArchivePackageConfirmed(f, staged)
 		}
-		return purgeTaskArchiveOwnedRemnants(f, job.ArchivePath, job.ID)
+		return nil
 	}
 	purge, err := s.m.pg.DeleteTaskArchiveStubWithPurge(job.ID, cleanup)
 	if err != nil {
