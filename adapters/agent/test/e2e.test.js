@@ -61,6 +61,41 @@ test("MCP stdio → real authenticated backend → persisted task, controls, cov
   assert.equal(page.tasks.length, 0);
 });
 
+test("MCP create_task has the credential notice and returns metadata only for initial credentials", async (t) => {
+  const client = await connect(t);
+  const { tools } = await client.listTools();
+  const create = tools.find((tool) => tool.name === "artifex_create_task");
+  const notice = "Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.";
+  assert.ok(create.description.includes(notice));
+  assert.ok(create.inputSchema.properties.description.description.includes(notice));
+  assert.ok(create.inputSchema.properties.goal.description.includes(notice));
+  const secret = "mcp-synthetic-password";
+  const created = await call(client, "create_task", {
+    name: "MCP credential vault fixture",
+    description: "Synthetic credential vault fixture; do not contact targets.",
+    goal: "Verify initial credential metadata.",
+    credentials: [{ domain: "mcp-vault.example.test", username: "mcp-user", password: secret }],
+  });
+  assert.match(created.id, /^[1-9][0-9]*$/);
+  assert.ok(Array.isArray(created.credentials));
+  assert.equal(created.credentials.length, 1);
+  assert.equal(created.credentials[0].domain, "mcp-vault.example.test");
+  assert.equal(created.credentials[0].has_secret, true);
+  const serialized = JSON.stringify(created);
+  assert.ok(!serialized.includes(secret));
+  assert.ok(!serialized.includes("enc:v1:"));
+  await call(client, "control_task", { task_id: created.id, action: "pause" });
+  const badSecret = "mcp-synthetic-invalid-secret";
+  const bad = await client.callTool({ name: "artifex_create_task", arguments: {
+    name: "MCP invalid credential fixture", description: "Synthetic invalid credential fixture.",
+    goal: "Verify atomic failure.", credentials: [{ domain: "", username: "mcp-user", password: badSecret }],
+  } });
+  assert.equal(bad.isError, true);
+  assert.ok(!JSON.stringify(bad).includes(badSecret));
+  const listed = await call(client, "list_tasks", { limit: 100 });
+  assert.ok(!listed.tasks.some((task) => task.name === "MCP invalid credential fixture"));
+});
+
 test("MCP surfaces authentication, missing tasks and invalid input as errors; read-only mode hides writes", async (t) => {
   const readonly = await connect(t, { ARTIFEX_ALLOW_WRITES: "false" });
   assert.equal((await readonly.listTools()).tools.length, 6);

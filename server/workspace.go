@@ -35,6 +35,10 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
+	keyRoot := filepath.Join(base, "keys")
+	if abs == keyRoot || strings.HasPrefix(abs, keyRoot+string(os.PathSeparator)) {
+		return "", false
+	}
 	return abs, true
 }
 
@@ -79,6 +83,9 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		if abs == filepath.Clean(s.m.dir) && e.Name() == "keys" {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue

@@ -117,6 +117,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -274,6 +275,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds); err != nil {
 		return nil, err
+	}
+	if err := restoreTaskCredentialsTx(tx, d.vault, taskID, snapshot.Tables["task_credentials"]); err != nil {
+		return nil, locale.Errorf("restore task_credentials: %w", err)
 	}
 
 	remappedTables, err := remapArchiveAssetReferences(snapshot.Tables, assetMap)
@@ -819,6 +823,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key='task_language.'||$1::bigint::text`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_credentials WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1 AND archived_at IS NOT NULL`, taskID); err != nil {

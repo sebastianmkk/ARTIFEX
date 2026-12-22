@@ -4,7 +4,7 @@ import { translate as swt } from "@/i18n/runtime";
 import { useI18n } from "@/i18n";
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, GlobeIcon, KeyboardIcon, LayersIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { CpuIcon, FlaskConicalIcon, GlobeIcon, KeyRoundIcon, KeyboardIcon, LayersIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -52,6 +52,7 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental noa context compression, off by default.
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  const [credentialVaultEnabled, setCredentialVaultEnabled] = React.useState(false);
   // Browser-only preference stored directly in localStorage, not /api/settings.
   const sendMode = useChatSendMode();
 
@@ -72,6 +73,7 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setCredentialVaultEnabled(!!s.credential_vault_enabled);
   }, []);
 
   const saveWorkers = () => {
@@ -152,6 +154,14 @@ export default function SystemSettingsPage() {
       .setSettings({ constraints_inject_planner: v })
       .then(apply)
       .catch(() => setInjectPlanner(!v)); // revert on failure
+  };
+
+  const toggleCredentialVault = (v: boolean) => {
+    setCredentialVaultEnabled(v);
+    api
+      .setSettings({ credential_vault_enabled: v })
+      .then(apply)
+      .catch(() => setCredentialVaultEnabled(!v));
   };
 
   const toggleAgentTrafficBinding = (v: boolean) => {
@@ -326,6 +336,25 @@ export default function SystemSettingsPage() {
       {/* Use columns instead of grid: search cards vary greatly in height with conditional provider-key inputs. Columns balance content without grid row gaps. Cards provide margin-bottom because column-gap handles only horizontal spacing. */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
         <APIKeySettings />
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <KeyRoundIcon className="size-4" />
+              {swt("interface.m2943")}</CardTitle>
+            <CardDescription>{swt("interface.m2944")}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex items-center justify-between gap-4">
+            <Label htmlFor="credential-vault-enabled" className="text-sm font-normal text-muted-foreground">
+              {credentialVaultEnabled ? swt("interface.m2891") : swt("interface.m2892")}
+            </Label>
+            <Switch
+              id="credential-vault-enabled"
+              checked={credentialVaultEnabled}
+              disabled={!loaded}
+              onCheckedChange={toggleCredentialVault}
+            />
+          </CardContent>
+        </Card>
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">

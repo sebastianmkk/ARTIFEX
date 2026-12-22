@@ -1607,3 +1607,83 @@ CREATE INDEX IF NOT EXISTS idx_foothold_appraisals_fh ON foothold_appraisals(foo
 -- global setting, 'on' = force on for this task, 'off' = force off even when
 -- the global switch is on.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auto_redteam TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- J. Encrypted credential vaults (task + global common).
+-- =====================================================================
+-- Common accounts are snapshotted into newly created tasks. Operators manage
+-- them here; existing task snapshots are independent rows in task_credentials.
+CREATE TABLE IF NOT EXISTS common_credentials (
+    id                BIGSERIAL PRIMARY KEY,
+    domain            TEXT NOT NULL,
+    username          TEXT NOT NULL,
+    auth_type         TEXT NOT NULL DEFAULT 'basic',
+    secret_ciphertext TEXT NOT NULL,
+    note              TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_common_credentials_domain_username UNIQUE (domain, username),
+    CONSTRAINT common_credentials_domain_bounds CHECK (
+        domain <> '' AND domain = lower(btrim(domain)) AND char_length(domain) <= 253
+    ),
+    CONSTRAINT common_credentials_username_bounds CHECK (
+        username <> '' AND username = btrim(username) AND char_length(username) <= 320
+    ),
+    CONSTRAINT common_credentials_auth_type_bounds CHECK (
+        auth_type <> '' AND auth_type = btrim(auth_type) AND char_length(auth_type) <= 64
+    ),
+    CONSTRAINT common_credentials_note_bounds CHECK (
+        note IS NULL OR char_length(note) <= 2000
+    ),
+    CONSTRAINT common_credentials_ciphertext_envelope CHECK (
+        secret_ciphertext LIKE 'enc:v1:%' AND char_length(secret_ciphertext) <= 48000
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_common_credentials_domain ON common_credentials(domain);
+DROP TRIGGER IF EXISTS trg_common_credentials_upd ON common_credentials;
+CREATE TRIGGER trg_common_credentials_upd BEFORE UPDATE ON common_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_credentials (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    domain               TEXT NOT NULL,
+    username             TEXT NOT NULL,
+    auth_type            TEXT NOT NULL DEFAULT 'basic',
+    secret_ciphertext    TEXT,
+    origin               TEXT NOT NULL CHECK (origin IN ('task','common')),
+    source               TEXT NOT NULL CHECK (source IN ('user','agent')),
+    common_credential_id BIGINT REFERENCES common_credentials(id) ON DELETE SET NULL,
+    note                 TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_task_credentials_task_domain_username UNIQUE (task_id, domain, username),
+    CONSTRAINT task_credentials_domain_bounds CHECK (
+        domain <> '' AND domain = lower(btrim(domain)) AND char_length(domain) <= 253
+    ),
+    CONSTRAINT task_credentials_username_bounds CHECK (
+        username <> '' AND username = btrim(username) AND char_length(username) <= 320
+    ),
+    CONSTRAINT task_credentials_auth_type_bounds CHECK (
+        auth_type <> '' AND auth_type = btrim(auth_type) AND char_length(auth_type) <= 64
+    ),
+    CONSTRAINT task_credentials_note_bounds CHECK (
+        note IS NULL OR char_length(note) <= 2000
+    ),
+    CONSTRAINT task_credentials_ciphertext_envelope CHECK (
+        secret_ciphertext IS NULL OR secret_ciphertext = '' OR
+        (secret_ciphertext LIKE 'enc:v1:%' AND char_length(secret_ciphertext) <= 48000)
+    ),
+    CONSTRAINT task_credentials_origin_secret CHECK (
+        origin <> 'common' OR (secret_ciphertext IS NOT NULL AND secret_ciphertext LIKE 'enc:v1:%')
+    ),
+    CONSTRAINT task_credentials_agent_secret CHECK (
+        NOT (origin = 'task' AND source = 'agent') OR
+        (secret_ciphertext IS NOT NULL AND secret_ciphertext LIKE 'enc:v1:%')
+    ),
+    CONSTRAINT task_credentials_common_source CHECK (origin <> 'common' OR source = 'user')
+);
+CREATE INDEX IF NOT EXISTS idx_task_credentials_task_domain ON task_credentials(task_id, domain);
+DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
+CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

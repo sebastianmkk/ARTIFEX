@@ -662,9 +662,12 @@ export default function AssetsPage() {
                         const item = authItem as Record<string, string>;
                         const label = item.type || item.username || swt("interface.m0248");
                         return (
-                          <span key={i} className="inline-flex items-center gap-1 text-[11px]">
+                          <span key={i} className="inline-flex items-center gap-1 text-[11px]" title={swt("interface.m2912")}>
                             <KeyRoundIcon className="size-3 text-muted-foreground" />
                             <span className="font-mono">{label}</span>
+                            <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                              legacy
+                            </Badge>
                           </span>
                         );
                       })

@@ -45,6 +45,9 @@ func TestAgentAdapterE2E(t *testing.T) {
 	if _, err := m.pg.Exec("UPDATE mcp_servers SET enabled=false"); err != nil {
 		t.Fatal(err)
 	}
+	if err := m.pg.SetBool("credential_vault_enabled", true); err != nil {
+		t.Fatal(err)
+	}
 	findingID, err := m.pg.AddFinding(0, 0, "fixture", "adapter fixture", "high", "SIMULATED adapter finding", "SIMULATED local evidence; no target was tested.", "fixture", nil)
 	if err != nil {
 		t.Fatal(err)

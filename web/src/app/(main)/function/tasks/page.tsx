@@ -52,6 +52,7 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
+import { TaskCredentialRowsEditor } from "@/components/task-credential-rows";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import { TaskRetentionSettings } from "@/components/task-retention-settings";
 import {
@@ -124,6 +125,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import {
+  buildCreateTaskCredentials,
+  emptyCredentialRow,
+  validateCredentialRows,
+  type CredentialRowDraft,
+} from "@/lib/credential-vault";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -3183,6 +3190,8 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // Seed intent lets Workers start before initial planning; off by default for standard plan-then-execute flow.
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // Coverage defaults on. Off disables calculation/display, scope accumulation, and scope tools; company links remain.
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // Task-specific asset interception rules, never written to the global table.
+  const [credentialRows, setCredentialRows] = React.useState<CredentialRowDraft[]>([emptyCredentialRow()]);
+  const [credentialErrors, setCredentialErrors] = React.useState<Record<number, Record<string, string>>>({});
   // Before task creation, stage uploads in drafts/<draftId>/uploads/ and append returned absolute paths to description.
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3233,6 +3242,13 @@ function CreateTaskSheet({
       toast.error(swt("interface.m1025", { p0: MAX_SOURCE_TASKS }));
       return;
     }
+    const validation = validateCredentialRows(credentialRows);
+    if (validation.invalid) {
+      setCredentialErrors(validation.errors);
+      toast.error(swt("interface.m2951"));
+      return;
+    }
+    setCredentialErrors({});
     setCreating(true);
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
@@ -3252,6 +3268,7 @@ function CreateTaskSheet({
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
+        credentials: buildCreateTaskCredentials(credentialRows),
       });
       toast.success(swt("interface.m1026"));
       setName("");
@@ -3267,6 +3284,8 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setInterceptRules([]);
+      setCredentialRows([emptyCredentialRow()]);
+      setCredentialErrors({});
       setUploadCount(0);
       draftIdRef.current = "";
       setOpen(false);
@@ -3279,7 +3298,16 @@ function CreateTaskSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) {
+          setCredentialRows([emptyCredentialRow()]);
+          setCredentialErrors({});
+        }
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm">
           <PlusIcon /> {swt("interface.m1028")}</Button>
@@ -3333,6 +3361,21 @@ function CreateTaskSheet({
               />
               <FieldDescription>{swt("interface.m1032")}</FieldDescription>
             </Field>
+            <p
+              role="note"
+              data-testid="credential-vault-notice"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
+            >
+              {swt("interface.m2947")}
+            </p>
+            <TaskCredentialRowsEditor
+              rows={credentialRows}
+              errors={credentialErrors}
+              onChange={(next) => {
+                setCredentialRows(next);
+                setCredentialErrors({});
+              }}
+            />
             <div className="grid gap-2">
               <Label htmlFor="description">{swt("interface.m0605")}</Label>
               <Textarea

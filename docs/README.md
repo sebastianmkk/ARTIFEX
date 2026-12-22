@@ -2,6 +2,7 @@
 
 - [Setup and operation](../README.md)
 - [Verification and known limitations](VERIFICATION.md)
+- [Encrypted credential vaults](credential-vault.md)
 - [LLM provider templates](llm-providers.md)
 - [Claude Code, Codex and Pi adapter](../adapters/agent/README.md)
 - [Traffic evidence](traffic-evidence.md)

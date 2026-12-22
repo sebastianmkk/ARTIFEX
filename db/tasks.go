@@ -166,6 +166,8 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules are task-level asset rules inserted into task_intercept_rules in the task-creation transaction.
 	InterceptRules []TaskInterceptRuleInput
+	// Credentials are optional operator-supplied initial task-vault entries.
+	Credentials []TaskCredentialInput
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -182,6 +184,10 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 		return nil, err
 	}
 	opts.CompanyIDs = companyIDs
+	preparedCredentials, err := prepareTaskCredentialInputs(opts.Credentials)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -301,7 +307,29 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 	} else {
 		t.LLMFailoverState = "ready"
 	}
-	return t, tx.Commit()
+	vaultEnabled, err := credentialVaultEnabledTx(tx)
+	if err != nil {
+		return nil, err
+	}
+	if len(preparedCredentials) > 0 && !vaultEnabled {
+		return nil, ErrCredentialVaultDisabled
+	}
+	if vaultEnabled {
+		vault := d.CredentialVault()
+		if vault == nil {
+			return nil, ErrCredentialVaultKey
+		}
+		if err := insertInitialTaskCredentialsTx(tx, vault, t.ID, preparedCredentials); err != nil {
+			return nil, err
+		}
+		if err := snapshotCommonCredentialsTx(tx, vault, t.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64, lang locale.Lang) error {
