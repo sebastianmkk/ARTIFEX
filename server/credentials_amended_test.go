@@ -18,7 +18,7 @@ import (
 func makeReadyCredentialArchive(t *testing.T, s *Server, name string) (int64, *pgdb.TaskArchive) {
 	t.Helper()
 	task, err := s.m.CreateTaskWithOptions(name, "amended archive fixture", pgdb.TaskCreateOptions{
-		Credentials: []pgdb.TaskCredentialInput{{Domain: "amended-" + name + ".example.test", Username: "fixture-user", Password: "amended-synthetic-secret"}},
+		Credentials: []pgdb.TaskCredentialInput{{Key: "amended_" + name, Value: "amended-synthetic-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +167,7 @@ func TestTaskArchivePackageExcludesCredentialKeyHardLinkAlias(t *testing.T) {
 		t.Fatalf("fixture key missing: %v", err)
 	}
 	task, err := s.m.CreateTaskWithOptions("key alias archive", "amended key fixture", pgdb.TaskCreateOptions{
-		Credentials: []pgdb.TaskCredentialInput{{Domain: "key-alias.example.test", Username: "fixture-user", Password: "key-alias-synthetic"}},
+		Credentials: []pgdb.TaskCredentialInput{{Key: "key_alias_fixture", Value: "key-alias-synthetic"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -258,11 +258,11 @@ func TestToolSchemaComposedAndRootDefaultsBlockedAtStorageProjectionRuntime(t *t
 	for name, badSchema := range map[string]map[string]any{
 		"root-default": {
 			"type": "object", "properties": base["properties"], "required": base["required"],
-			"default": map[string]any{"username": "root-default-marker"},
+			"default": map[string]any{"key": "root-default-marker"},
 		},
 		"composed-default": {
 			"type": "object", "properties": base["properties"], "required": base["required"],
-			"$defs": map[string]any{"cred": map[string]any{"type": "object", "properties": map[string]any{"password": map[string]any{"type": "string", "default": "composed-default-marker"}}}},
+			"$defs": map[string]any{"cred": map[string]any{"type": "object", "properties": map[string]any{"value": map[string]any{"type": "string", "default": "composed-default-marker"}}}},
 		},
 	} {
 		body, _ := json.Marshal(map[string]any{"description": "fixture desc", "schema": badSchema, "agents": []string{"worker"}, "enabled": true})
@@ -274,7 +274,7 @@ func TestToolSchemaComposedAndRootDefaultsBlockedAtStorageProjectionRuntime(t *t
 	// Simulate a polluted stored row; projection and runtime must strip defaults.
 	polluted := map[string]any{
 		"type": "object", "properties": base["properties"], "required": base["required"],
-		"default": map[string]any{"username": "stored-root-marker"},
+		"default": map[string]any{"key": "stored-root-marker"},
 		"$defs":   map[string]any{"cred": map[string]any{"default": "stored-composed-marker"}},
 	}
 	pollutedRaw, _ := json.Marshal(polluted)

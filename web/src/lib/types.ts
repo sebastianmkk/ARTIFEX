@@ -67,14 +67,12 @@ export interface Task {
 export interface CredentialMetadata {
   id: number;
   task_id?: number;
-  domain: string;
-  username: string;
-  auth_type: string;
+  key: string;
+  description?: string;
   origin?: string;
   source?: string;
-  has_secret: boolean;
+  has_value: boolean;
   common_credential_id?: number;
-  note?: string;
   created_at: string;
   updated_at: string;
 }
@@ -87,14 +85,9 @@ export interface CredentialPage {
 }
 
 export interface CredentialInput {
-  domain: string;
-  username: string;
-  auth_type?: string;
-  password?: string;
-  token?: string;
-  cookie?: string;
-  secret?: string;
-  note?: string;
+  key: string;
+  value?: string;
+  description?: string;
 }
 
 export interface CredentialUpdateInput extends CredentialInput {

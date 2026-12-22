@@ -14,7 +14,7 @@ func archiveAndCompleteTask(t *testing.T, d *DB, taskID int64) (*TaskArchive, *T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.vault.SaveTaskCredential(context.Background(), taskID, TaskCredentialInput{Domain: "vault-arc-queued.example.test", Username: "queued", Password: "queued-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
+	if _, err := d.vault.SaveTaskCredential(context.Background(), taskID, TaskCredentialInput{Key: "arc_queued_key", Value: "queued-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
 		t.Fatal("save while archive queued err")
 	}
 	claimed, err := d.ClaimTaskArchiveJob(context.Background())
@@ -45,7 +45,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	ctx := context.Background()
 	vault := d.CredentialVault()
-	commonRow, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "vault-arc.example.test", Username: "common-user", Password: "arc-common-pw"})
+	commonRow, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Key: "arc_common_key", Value: "arc-common-pw"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,15 +53,15 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 
 	task, err := d.CreateTaskWithOptions("vault archive", "verify restore", TaskCreateOptions{
 		Credentials: []TaskCredentialInput{
-			{Domain: "vault-arc-init.example.test", Username: "init-user", Password: "arc-initial-pw"},
-			{Domain: "vault-arc-empty.example.test", Username: "empty-user"},
+			{Key: "arc_init_key", Value: "arc-initial-pw", Description: "initial"},
+			{Key: "arc_empty_key", Description: "populate later"},
 		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cleanupTaskOnDB(t, d, task.ID)
-	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Domain: "vault-arc-agent.example.test", Username: "agent-user", Password: "arc-agent-pw"}); err != nil {
+	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Key: "arc_agent_key", Value: "arc-agent-pw"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.SetPaused(task.ID, true); err != nil {
@@ -82,7 +82,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	if archive.State != ArchiveReady {
 		t.Fatal("archive state")
 	}
-	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Domain: "vault-arc-late.example.test", Username: "late", Password: "late-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
+	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Key: "arc_late_key", Value: "late-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
 		t.Fatal("save on archived task err")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
@@ -106,16 +106,16 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 4 {
 		t.Fatal("restored credential rows")
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-arc-init.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "arc-initial-pw" {
+	initEntry, err := vault.GetTaskCredentialForAgent(ctx, task.ID, "arc_init_key")
+	if err != nil || initEntry.Value != "arc-initial-pw" {
 		t.Fatal("restored initial secret")
 	}
-	commonEntries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-arc.example.test")
-	if err != nil || len(commonEntries) != 1 || commonEntries[0].Secret["password"] != "arc-common-pw" || commonEntries[0].Origin != "common" {
+	commonEntry, err := vault.GetTaskCredentialForAgent(ctx, task.ID, "arc_common_key")
+	if err != nil || commonEntry.Value != "arc-common-pw" || commonEntry.Origin != "common" {
 		t.Fatal("restored common snapshot")
 	}
 	restoredCipher := ""
-	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND username='init-user'`, task.ID).Scan(&restoredCipher); err != nil {
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND key='arc_init_key'`, task.ID).Scan(&restoredCipher); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(rawCreds, restoredCipher) {
@@ -142,21 +142,21 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	targetEntries, err := vault.ListTaskCredentialsForAgent(ctx, target.ID, "vault-arc-init.example.test")
-	if err != nil || len(targetEntries) != 1 || targetEntries[0].Secret["password"] != "arc-initial-pw" {
+	targetEntry, err := vault.GetTaskCredentialForAgent(ctx, target.ID, "arc_init_key")
+	if err != nil || targetEntry.Value != "arc-initial-pw" {
 		t.Fatal("new-task-id restore")
 	}
 	var targetCipher string
-	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND username='init-user'`, target.ID).Scan(&targetCipher); err != nil {
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND key='arc_init_key'`, target.ID).Scan(&targetCipher); err != nil {
 		t.Fatal(err)
 	}
 	if targetCipher == restoredCipher {
 		t.Fatal("changed task id restore reused ciphertext")
 	}
-	if _, err := openSecret(vault.keys.active, taskCredentialAAD(target.ID, "vault-arc-init.example.test", "init-user"), targetCipher); err != nil {
+	if _, err := openSecret(vault.keys.active, taskCredentialAAD(target.ID, "arc_init_key"), targetCipher); err != nil {
 		t.Fatal("changed task id ciphertext does not decrypt under new AAD")
 	}
-	if _, err := openSecret(vault.keys.active, taskCredentialAAD(task.ID, "vault-arc-init.example.test", "init-user"), targetCipher); err == nil {
+	if _, err := openSecret(vault.keys.active, taskCredentialAAD(task.ID, "arc_init_key"), targetCipher); err == nil {
 		t.Fatal("changed task id ciphertext decrypts under old task AAD")
 	}
 
@@ -323,12 +323,12 @@ BEGIN RAISE EXCEPTION 'injected final delete failure'; END $$ LANGUAGE plpgsql`)
 
 	// Direct permanent task deletion cascades all task credential rows.
 	direct, err := d.CreateTaskWithOptions("vault direct delete", "cascade", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: "vault-direct.example.test", Username: "direct-user", Password: "direct-pw"}},
+		Credentials: []TaskCredentialInput{{Key: "direct_key", Value: "direct-pw"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := vault.SaveTaskCredential(ctx, direct.ID, TaskCredentialInput{Domain: "vault-direct-agent.example.test", Username: "agent", Password: "direct-agent-pw"}); err != nil {
+	if _, err := vault.SaveTaskCredential(ctx, direct.ID, TaskCredentialInput{Key: "direct_agent_key", Value: "direct-agent-pw"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DeleteTask(direct.ID); err != nil {

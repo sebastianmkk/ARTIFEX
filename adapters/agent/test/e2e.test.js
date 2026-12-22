@@ -78,13 +78,13 @@ test("MCP create_task has the credential notice and returns metadata only for in
     name: "MCP credential vault fixture",
     description: "Synthetic credential vault fixture; do not contact targets.",
     goal: "Verify initial credential metadata.",
-    credentials: [{ domain: "mcp-vault.example.test", username: "mcp-user", password: secret }],
+    credentials: [{ key: "mcp_vault_token", value: secret, description: "Synthetic MCP credential" }],
   });
   assert.match(created.id, /^[1-9][0-9]*$/);
   assert.ok(Array.isArray(created.credentials));
   assert.equal(created.credentials.length, 1);
-  assert.equal(created.credentials[0].domain, "mcp-vault.example.test");
-  assert.equal(created.credentials[0].has_secret, true);
+  assert.equal(created.credentials[0].key, "mcp_vault_token");
+  assert.equal(created.credentials[0].has_value, true);
   const serialized = JSON.stringify(created);
   assert.ok(!serialized.includes(secret));
   assert.ok(!serialized.includes("enc:v1:"));
@@ -92,20 +92,20 @@ test("MCP create_task has the credential notice and returns metadata only for in
   const badSecret = "mcp-synthetic-invalid-secret";
   const bad = await client.callTool({ name: "artifex_create_task", arguments: {
     name: "MCP invalid credential fixture", description: "Synthetic invalid credential fixture.",
-    goal: "Verify atomic failure.", credentials: [{ domain: "", username: "mcp-user", password: badSecret }],
+    goal: "Verify atomic failure.", credentials: [{ key: "", value: badSecret }],
   } });
   assert.equal(bad.isError, true);
   assert.ok(!JSON.stringify(bad).includes(badSecret));
   const listed = await call(client, "list_tasks", { limit: 100 });
   assert.ok(!listed.tasks.some((task) => task.name === "MCP invalid credential fixture"));
-  // Valid adapter schema, backend-rejected duplicate identities: zero task/credential writes and clean logs.
+  // Valid adapter schema, backend-rejected duplicate keys: zero task/credential writes and clean logs.
   const duplicateSecret = "mcp-duplicate-synthetic-secret-1";
   const duplicateSecond = "mcp-duplicate-synthetic-secret-2";
   const duplicate = await client.callTool({ name: "artifex_create_task", arguments: {
     name: "MCP duplicate credential fixture", description: "Synthetic duplicate credential fixture.",
     goal: "Verify backend atomic rejection.", credentials: [
-      { domain: "mcp-duplicate.example.test", username: "dup", password: duplicateSecret },
-      { domain: " MCP-DUPLICATE.example.test ", username: "dup", password: duplicateSecond },
+      { key: "mcp_duplicate_key", value: duplicateSecret },
+      { key: " mcp_duplicate_key ", value: duplicateSecond },
     ],
   } });
   assert.equal(duplicate.isError, true);

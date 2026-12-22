@@ -6,14 +6,9 @@ const limit = z.number().int().min(1).max(100).default(20);
 const outputSchema = z.object({ data: z.unknown() });
 const credentialVaultNotice = "Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.";
 const credentialRow = z.strictObject({
-  domain: z.string().trim().min(1).max(253),
-  username: z.string().trim().min(1).max(320),
-  auth_type: z.string().trim().max(64).optional(),
-  password: z.string().max(32768).optional(),
-  token: z.string().max(32768).optional(),
-  cookie: z.string().max(32768).optional(),
-  secret: z.string().max(32768).optional(),
-  note: z.string().max(2000).optional(),
+  key: z.string().trim().min(1).max(256),
+  value: z.string().max(32768).optional(),
+  description: z.string().max(2000).optional(),
 });
 
 function tool(name, title, description, shape, readOnly, run) {

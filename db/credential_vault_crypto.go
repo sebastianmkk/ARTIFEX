@@ -8,16 +8,13 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/sebastian93921/artifex/locale"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -30,12 +27,10 @@ const (
 	CredentialKeySize        = 32
 	credentialNonceSize      = 12
 
-	CredentialDomainMax        = 253
-	CredentialUsernameMax      = 320
-	CredentialNoteMax          = 2000
-	CredentialAuthTypeMax      = 64
-	CredentialSecretPayloadMax = 32 * 1024
-	credentialCiphertextMax    = 48000
+	CredentialKeyMax         = 256
+	CredentialDescriptionMax = 2000
+	CredentialValueMax       = 32 * 1024
+	credentialCiphertextMax  = 48000
 
 	credentialKeyDirName  = "keys"
 	credentialKeyFilename = "secret.key"
@@ -78,12 +73,12 @@ func ParseCredentialKey(raw string) ([]byte, error) {
 	return nil, ErrCredentialVaultKey
 }
 
-func taskCredentialAAD(taskID int64, domain, username string) string {
-	return fmt.Sprintf("task_credentials:v1:%d:%s:%s", taskID, domain, username)
+func taskCredentialAAD(taskID int64, key string) string {
+	return fmt.Sprintf("task_credentials:v1:%d:%s", taskID, key)
 }
 
-func commonCredentialAAD(domain, username string) string {
-	return "common_credentials:v1:" + domain + ":" + username
+func commonCredentialAAD(key string) string {
+	return "common_credentials:v1:" + key
 }
 
 func sealSecret(key []byte, aad string, plaintext []byte) (string, error) {
@@ -408,12 +403,12 @@ type credentialRows interface {
 
 func verifyCommonCredentialRows(rows credentialRows, check func(aad, envelope string) error) error {
 	for rows.Next() {
-		var domain, username, envelope string
-		if err := rows.Scan(&domain, &username, &envelope); err != nil {
+		var key, envelope string
+		if err := rows.Scan(&key, &envelope); err != nil {
 			rows.Close()
 			return err
 		}
-		if err := check(commonCredentialAAD(domain, username), envelope); err != nil {
+		if err := check(commonCredentialAAD(key), envelope); err != nil {
 			rows.Close()
 			return err
 		}
@@ -428,15 +423,15 @@ func verifyCommonCredentialRows(rows credentialRows, check func(aad, envelope st
 func verifyTaskCredentialRows(rows credentialRows, check func(aad, envelope string) error) error {
 	for rows.Next() {
 		var taskID int64
-		var domain, username, envelope string
-		if err := rows.Scan(&taskID, &domain, &username, &envelope); err != nil {
+		var key, envelope string
+		if err := rows.Scan(&taskID, &key, &envelope); err != nil {
 			rows.Close()
 			return err
 		}
 		if envelope == "" {
 			continue
 		}
-		if err := check(taskCredentialAAD(taskID, domain, username), envelope); err != nil {
+		if err := check(taskCredentialAAD(taskID, key), envelope); err != nil {
 			rows.Close()
 			return err
 		}
@@ -453,19 +448,23 @@ func (v *CredentialVault) verifyRows(ctx context.Context) error {
 		return ErrCredentialVaultKey
 	}
 	check := func(aad, envelope string) error {
-		if _, err := openSecret(v.keys.active, aad, envelope); err != nil {
+		plaintext, err := openSecret(v.keys.active, aad, envelope)
+		if err != nil {
+			return ErrCredentialKeyMismatch
+		}
+		if len(plaintext) == 0 || len(plaintext) > CredentialValueMax || !utf8.Valid(plaintext) {
 			return ErrCredentialKeyMismatch
 		}
 		return nil
 	}
-	rows, err := v.db.QueryContext(ctx, `SELECT domain, username, secret_ciphertext FROM common_credentials`)
+	rows, err := v.db.QueryContext(ctx, `SELECT key, secret_ciphertext FROM common_credentials`)
 	if err != nil {
 		return err
 	}
 	if err := verifyCommonCredentialRows(rows, check); err != nil {
 		return err
 	}
-	rows, err = v.db.QueryContext(ctx, `SELECT task_id, domain, username, COALESCE(secret_ciphertext,'') FROM task_credentials`)
+	rows, err = v.db.QueryContext(ctx, `SELECT task_id, key, COALESCE(secret_ciphertext,'') FROM task_credentials`)
 	if err != nil {
 		return err
 	}
@@ -479,131 +478,39 @@ func (v *CredentialVault) VerifyActiveKey(ctx context.Context) error {
 	return v.verifyRows(ctx)
 }
 
-func hasControlOrSpace(s string) bool {
+func hasCredentialKeyInvalidChar(s string) bool {
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '\uFEFF' {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || r == '\uFEFF' {
 			return true
 		}
 	}
 	return false
 }
 
-func validCredentialHostname(host string) bool {
-	if host == "" {
-		return false
+func normalizeCredentialKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if key == "" || !utf8.ValidString(key) || utf8.RuneCountInString(key) > CredentialKeyMax || hasCredentialKeyInvalidChar(key) {
+		return "", locale.Errorf("%w: key is required and must be bounded", ErrCredentialInvalid)
 	}
-	for i, r := range host {
-		if r >= 'A' && r <= 'Z' {
-			return false
-		}
-		if i == 0 {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') {
-				return false
-			}
-			continue
-		}
-		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '.' && r != '_' && r != '-' {
-			return false
-		}
-	}
-	return true
+	return key, nil
 }
 
-func validCredentialPort(port string) bool {
-	if port == "" || len(port) > 5 || port[0] < '1' || port[0] > '9' {
-		return false
-	}
-	for _, r := range port {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	n, err := strconv.Atoi(port)
-	return err == nil && n >= 1 && n <= 65535
-}
-
-func validCredentialIPv6(value string) bool {
-	if !strings.Contains(value, ":") || strings.Contains(value, "%") {
-		return false
-	}
-	if strings.HasPrefix(value, "[") || strings.HasSuffix(value, "]") {
-		return false
-	}
-	return net.ParseIP(value) != nil
-}
-
-func validCredentialDomainGrammar(domain string) bool {
-	if domain == "" || utf8.RuneCountInString(domain) > CredentialDomainMax || hasControlOrSpace(domain) ||
-		strings.ContainsAny(domain, "/\\?#@") {
-		return false
-	}
-	if !strings.Contains(domain, ":") {
-		return true
-	}
-	if strings.HasPrefix(domain, "[") {
-		end := strings.Index(domain, "]:")
-		if end <= 1 {
-			return false
-		}
-		return validCredentialIPv6(domain[1:end]) && validCredentialPort(domain[end+2:])
-	}
-	if host, port, ok := strings.Cut(domain, ":"); ok && validCredentialPort(port) {
-		return validCredentialHostname(host)
-	}
-	return validCredentialIPv6(domain)
-}
-
-func normalizeCredentialDomain(raw string) (string, error) {
-	domain := strings.ToLower(strings.TrimSpace(raw))
-	if !validCredentialDomainGrammar(domain) {
-		return "", locale.Errorf("%w: domain is required and must be a valid bounded domain", ErrCredentialInvalid)
-	}
-	return domain, nil
-}
-
-func normalizeCredentialUsername(raw string) (string, error) {
-	username := strings.TrimSpace(raw)
-	if username == "" || utf8.RuneCountInString(username) > CredentialUsernameMax ||
-		hasControlOrSpace(username) || strings.ContainsAny(username, ":") {
-		return "", locale.Errorf("%w: username is required and must be bounded", ErrCredentialInvalid)
-	}
-	return username, nil
-}
-
-func normalizeCredentialAuthType(raw string) (string, error) {
-	authType := strings.TrimSpace(raw)
-	if authType == "" {
-		authType = "basic"
-	}
-	if utf8.RuneCountInString(authType) > CredentialAuthTypeMax || hasControlOrSpace(authType) {
-		return "", locale.Errorf("%w: auth_type must be bounded", ErrCredentialInvalid)
-	}
-	return authType, nil
-}
-
-func normalizeCredentialNote(raw string) (string, error) {
-	if utf8.RuneCountInString(raw) > CredentialNoteMax || strings.ContainsRune(raw, 0) {
-		return "", locale.Errorf("%w: note must be bounded", ErrCredentialInvalid)
+func normalizeCredentialDescription(raw string) (string, error) {
+	if !utf8.ValidString(raw) || utf8.RuneCountInString(raw) > CredentialDescriptionMax || strings.ContainsRune(raw, 0) {
+		return "", locale.Errorf("%w: description must be bounded", ErrCredentialInvalid)
 	}
 	return raw, nil
 }
 
-func buildCredentialSecretPayload(password, token, cookie, secret string) ([]byte, error) {
-	values := map[string]string{}
-	for key, value := range map[string]string{"password": password, "token": token, "cookie": cookie, "secret": secret} {
-		if value != "" {
-			values[key] = value
-		}
-	}
-	if len(values) == 0 {
+func buildCredentialValuePayload(value string) ([]byte, error) {
+	if value == "" {
 		return nil, nil
 	}
-	payload, err := json.Marshal(values)
-	if err != nil {
-		return nil, err
+	if !utf8.ValidString(value) {
+		return nil, locale.Errorf("%w: value must be valid UTF-8", ErrCredentialInvalid)
 	}
-	if len(payload) > CredentialSecretPayloadMax {
-		return nil, locale.Errorf("%w: secret payload exceeds 32 KiB", ErrCredentialInvalid)
+	if len(value) > CredentialValueMax {
+		return nil, locale.Errorf("%w: credential value exceeds 32 KiB", ErrCredentialInvalid)
 	}
-	return payload, nil
+	return []byte(value), nil
 }

@@ -824,17 +824,14 @@ export const api = {
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
-  commonCredentials: (input?: { page?: number; size?: number; q?: string; domain?: string }) => {
+  commonCredentials: (input?: { page?: number; size?: number; q?: string }) => {
     const query = new URLSearchParams();
     query.set("page", String(input?.page ?? 1));
     query.set("size", String(input?.size ?? 20));
     if (input?.q) query.set("q", input.q);
-    if (input?.domain) query.set("domain", input.domain);
     return get<CredentialPage>(`/credentials/common?${query.toString()}`).then((r) => ({ ...r, items: arr(r.items) }));
   },
   saveCommonCredential: (input: CredentialUpdateInput) => put<CredentialMetadata>("/credentials/common", input),
-  importLegacyCredentials: (replace = false) =>
-    post<{ imported: number; skipped: number; conflicts: number; replaced: number }>("/credentials/common/import-legacy", { replace }),
   deleteCommonCredential: (id: number) => del<{ deleted: boolean }>(`/credentials/common/${id}`),
   taskCredentials: (taskId: string) =>
     get<{ items: CredentialMetadata[]; total: number }>(`/tasks/${taskId}/credentials`).then((r) => ({

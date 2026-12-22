@@ -15,7 +15,7 @@ var ErrCredentialSchema = fmt.Errorf("credential tool schema structure is fixed:
 
 func CredentialTool(toolKey string) bool {
 	switch strings.TrimSpace(toolKey) {
-	case "save_task_credential", "list_task_credentials":
+	case "save_task_credential", "list_task_credentials", "get_task_credential":
 		return true
 	}
 	return false
@@ -28,12 +28,16 @@ type credentialSchemaShape struct {
 
 var credentialSchemaShapes = map[string]credentialSchemaShape{
 	"save_task_credential": {
-		fields:   []string{"domain", "username", "password", "auth_type", "note"},
-		required: []string{"domain", "username", "password"},
+		fields:   []string{"key", "value", "description"},
+		required: []string{"key", "value"},
 	},
 	"list_task_credentials": {
-		fields:   []string{"domain"},
-		required: []string{"domain"},
+		fields:   []string{},
+		required: []string{},
+	},
+	"get_task_credential": {
+		fields:   []string{"key"},
+		required: []string{"key"},
 	},
 }
 
@@ -118,15 +122,33 @@ func equalStrings(a, b []string) bool {
 
 func validCredentialSchemaShape(toolKey string, schema map[string]any) bool {
 	shape, ok := credentialSchemaShapes[strings.TrimSpace(toolKey)]
-	if !ok || schema == nil || len(schema) != 3 {
+	if !ok || schema == nil {
 		return false
 	}
 	if schema["type"] != "object" {
 		return false
 	}
-	required, ok := stringList(schema["required"])
-	if !ok || !equalStrings(required, shape.required) {
-		return false
+	if len(shape.required) == 0 {
+		if len(schema) == 2 {
+			if _, hasProps := schema["properties"]; !hasProps {
+				return false
+			}
+		} else if len(schema) == 3 {
+			required, ok := stringList(schema["required"])
+			if !ok || len(required) != 0 {
+				return false
+			}
+		} else {
+			return false
+		}
+	} else {
+		if len(schema) != 3 {
+			return false
+		}
+		required, ok := stringList(schema["required"])
+		if !ok || !equalStrings(required, shape.required) {
+			return false
+		}
 	}
 	props, ok := schema["properties"].(map[string]any)
 	if !ok || len(props) != len(shape.fields) {
@@ -159,7 +181,7 @@ func validCredentialSchemaShape(toolKey string, schema map[string]any) bool {
 func canonicalCredentialSchema(toolKey string, source map[string]any) map[string]any {
 	shape, ok := credentialSchemaShapes[strings.TrimSpace(toolKey)]
 	if !ok {
-		return map[string]any{"type": "object", "properties": map[string]any{}, "required": []string{}}
+		return map[string]any{"type": "object", "properties": map[string]any{}}
 	}
 	props := map[string]any{}
 	var sourceProps map[string]any
@@ -179,11 +201,14 @@ func canonicalCredentialSchema(toolKey string, source map[string]any) map[string
 		}
 		props[field] = prop
 	}
-	return map[string]any{
+	out := map[string]any{
 		"type":       "object",
 		"properties": props,
-		"required":   append([]string(nil), shape.required...),
 	}
+	if len(shape.required) > 0 {
+		out["required"] = append([]string(nil), shape.required...)
+	}
+	return out
 }
 
 func schemaRejectsKeyword(toolKey string, node map[string]any, inSensitive bool, keyword string) bool {

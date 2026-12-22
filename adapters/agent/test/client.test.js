@@ -122,11 +122,11 @@ test("create_task documents the credential notice and accepts optional initial c
   assert.equal(create.schema.shape.goal.description, notice);
   const parsed = create.schema.parse({
     description: "lab", goal: "test",
-    credentials: [{ domain: "app.example.test", username: "synthetic-user", auth_type: "basic", password: "synthetic-password", note: "fixture" }],
+    credentials: [{ key: "api_bearer_token", value: "synthetic-token", description: "fixture" }],
   });
-  assert.equal(parsed.credentials[0].domain, "app.example.test");
+  assert.equal(parsed.credentials[0].key, "api_bearer_token");
   assert.throws(() => create.schema.parse({
     description: "lab", goal: "test",
-    credentials: [{ domain: "app.example.test", username: "u", unexpected: "x" }],
+    credentials: [{ key: "api_bearer_token", unexpected: "x" }],
   }));
 });

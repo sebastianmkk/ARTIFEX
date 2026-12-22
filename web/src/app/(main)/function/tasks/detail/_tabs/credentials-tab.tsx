@@ -60,8 +60,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
         <TableHeader>
           <TableRow>
             <TableHead>{swt("interface.m2898")}</TableHead>
-            <TableHead>{swt("interface.m2899")}</TableHead>
-            <TableHead>{swt("interface.m2900")}</TableHead>
+            <TableHead>{swt("interface.m2902")}</TableHead>
             <TableHead>{swt("interface.m2922")}</TableHead>
             <TableHead>{swt("interface.m2923")}</TableHead>
             <TableHead>{swt("interface.m2924")}</TableHead>
@@ -71,14 +70,15 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
         </TableHeader>
         <TableBody>
           {items.map((row) => (
-            <TableRow key={`${row.id}-${row.domain}-${row.username}`} data-testid={`task-credential-${row.id}`}>
-              <TableCell className="font-mono text-xs">{row.domain}</TableCell>
-              <TableCell className="font-mono text-xs">{row.username}</TableCell>
-              <TableCell className="text-xs">{row.auth_type}</TableCell>
+            <TableRow key={`${row.id}-${row.key}`} data-testid={`task-credential-${row.id}`}>
+              <TableCell className="font-mono text-xs">{row.key}</TableCell>
+              <TableCell className="max-w-[20rem] truncate text-xs" title={row.description}>
+                {row.description || "—"}
+              </TableCell>
               <TableCell className="text-xs">{originLabel(row)}</TableCell>
               <TableCell className="text-xs">{sourceLabel(row)}</TableCell>
               <TableCell className="text-xs">
-                {row.has_secret ? swt("common.yes") : swt("common.no")}
+                {row.has_value ? swt("common.yes") : swt("common.no")}
               </TableCell>
               <TableCell className="text-muted-foreground text-xs">{row.created_at ? new Date(row.created_at).toLocaleString() : "—"}</TableCell>
               <TableCell className="text-muted-foreground text-xs">{row.updated_at ? new Date(row.updated_at).toLocaleString() : "—"}</TableCell>

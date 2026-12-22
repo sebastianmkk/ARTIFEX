@@ -3,7 +3,7 @@
 import { useI18n } from "@/i18n";
 import * as React from "react";
 
-import { ImportIcon, KeyRoundIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
+import { KeyRoundIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
 import {
@@ -18,7 +18,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
@@ -33,7 +32,7 @@ import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import { AUTH_TYPE_OPTIONS, credentialSecretField, trimCredentialWhitespace, validateCredentialRow } from "@/lib/credential-vault";
+import { trimCredentialWhitespace, validateCredentialRow } from "@/lib/credential-vault";
 import type { CredentialMetadata } from "@/lib/types";
 
 export default function CredentialsPage() {
@@ -51,16 +50,11 @@ export default function CredentialsPage() {
 
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<CredentialMetadata | null>(null);
-  const [domain, setDomain] = React.useState("");
-  const [username, setUsername] = React.useState("");
-  const [authType, setAuthType] = React.useState("basic");
-  const [secret, setSecret] = React.useState("");
-  const [note, setNote] = React.useState("");
+  const [key, setKey] = React.useState("");
+  const [value, setValue] = React.useState("");
+  const [description, setDescription] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState<CredentialMetadata | null>(null);
-  const [importing, setImporting] = React.useState(false);
-  const [importOpen, setImportOpen] = React.useState(false);
-  const [importReplace, setImportReplace] = React.useState(false);
 
   const load = React.useCallback(() => {
     setLoading(true);
@@ -85,68 +79,53 @@ export default function CredentialsPage() {
 
   function openCreate() {
     setEditing(null);
-    setDomain("");
-    setUsername("");
-    setAuthType("basic");
-    setSecret("");
-    setNote("");
+    setKey("");
+    setValue("");
+    setDescription("");
     setOpen(true);
   }
 
   function openEdit(row: CredentialMetadata) {
     setEditing(row);
-    setDomain(row.domain);
-    setUsername(row.username);
-    setAuthType(row.auth_type || "basic");
-    setSecret("");
-    setNote(row.note ?? "");
+    setKey(row.key);
+    setValue("");
+    setDescription(row.description ?? "");
     setOpen(true);
   }
 
   function resetForm() {
-    setSecret("");
+    setValue("");
     setEditing(null);
-    setDomain("");
-    setUsername("");
-    setAuthType("basic");
-    setNote("");
+    setKey("");
+    setDescription("");
   }
 
   async function save() {
     const normalized = {
-      domain: trimCredentialWhitespace(domain).toLowerCase(),
-      username: trimCredentialWhitespace(username),
-      authType: trimCredentialWhitespace(authType).toLowerCase() || "basic",
-      secret,
-      note,
+      key: trimCredentialWhitespace(key),
+      value,
+      description,
     };
     const fieldErrors = validateCredentialRow(normalized);
     if (Object.keys(fieldErrors).length > 0) {
-      toast.error(swt((fieldErrors.domain || fieldErrors.username || fieldErrors.secret || fieldErrors.auth_type || fieldErrors.note) as "interface.m2933"));
+      toast.error(swt((fieldErrors.key || fieldErrors.value || fieldErrors.description) as "interface.m2933"));
       return;
     }
-    if (!editing && !secret) {
+    if (!editing && !value) {
       toast.error(swt("interface.m2948"));
       return;
     }
     const payload: {
       id?: number;
-      domain: string;
-      username: string;
-      auth_type: string;
-      password?: string;
-      token?: string;
-      cookie?: string;
-      secret?: string;
-      note?: string;
+      key: string;
+      value?: string;
+      description?: string;
     } = {
-      domain: normalized.domain,
-      username: normalized.username,
-      auth_type: normalized.authType,
-      note,
+      key: normalized.key,
+      description,
     };
     if (editing?.id) payload.id = editing.id;
-    if (secret !== "") payload[credentialSecretField(authType)] = secret;
+    if (value !== "") payload.value = value;
     setSaving(true);
     try {
       await api.saveCommonCredential(payload);
@@ -174,29 +153,6 @@ export default function CredentialsPage() {
     }
   }
 
-  async function importLegacy() {
-    setImportOpen(false);
-    setImporting(true);
-    try {
-      const result = await api.importLegacyCredentials(importReplace);
-      if (result.replaced > 0) {
-        toast.success(swt("interface.m2964", { p0: result.imported, p1: result.skipped, p2: result.replaced }));
-      } else {
-        toast.success(swt("interface.m2953", { p0: result.imported, p1: result.skipped }));
-      }
-      const kept = Math.max(0, result.conflicts - result.replaced);
-      if (kept > 0) {
-        toast.warning(swt("interface.m2961", { p0: kept }));
-      }
-      load();
-    } catch (err) {
-      toast.error(swt("common.operationFailed") + (err as Error).message);
-    } finally {
-      setImporting(false);
-      setImportReplace(false);
-    }
-  }
-
   const pageCount = Math.max(1, Math.ceil(total / size));
 
   return (
@@ -209,9 +165,6 @@ export default function CredentialsPage() {
           <p className="text-muted-foreground mt-1 text-sm">{swt("interface.m2897")}</p>
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" onClick={() => setImportOpen(true)} disabled={importing}>
-            {importing ? <Spinner /> : <ImportIcon />} {swt("interface.m2952")}
-          </Button>
           <Button size="sm" onClick={openCreate}>
             <PlusIcon /> {swt("interface.m2896")}
           </Button>
@@ -253,8 +206,6 @@ export default function CredentialsPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>{swt("interface.m2898")}</TableHead>
-                  <TableHead>{swt("interface.m2899")}</TableHead>
-                  <TableHead>{swt("interface.m2900")}</TableHead>
                   <TableHead>{swt("interface.m2901")}</TableHead>
                   <TableHead>{swt("interface.m2902")}</TableHead>
                   <TableHead>{swt("interface.m2920")}</TableHead>
@@ -264,14 +215,12 @@ export default function CredentialsPage() {
               <TableBody>
                 {items.map((row) => (
                   <TableRow key={row.id} data-testid={`common-credential-${row.id}`}>
-                    <TableCell className="font-mono text-xs">{row.domain}</TableCell>
-                    <TableCell className="font-mono text-xs">{row.username}</TableCell>
-                    <TableCell className="text-xs">{row.auth_type}</TableCell>
+                    <TableCell className="font-mono text-xs">{row.key}</TableCell>
                     <TableCell>
-                      <Badge variant="outline">{row.has_secret ? swt("interface.m2910") : swt("interface.m2911")}</Badge>
+                      <Badge variant="outline">{row.has_value ? swt("interface.m2910") : swt("interface.m2911")}</Badge>
                     </TableCell>
-                    <TableCell className="max-w-[14rem] truncate text-xs" title={row.note}>
-                      {row.note || "—"}
+                    <TableCell className="max-w-[20rem] truncate text-xs" title={row.description}>
+                      {row.description || "—"}
                     </TableCell>
                     <TableCell className="text-muted-foreground text-xs">
                       {row.updated_at ? new Date(row.updated_at).toLocaleString() : "—"}
@@ -336,42 +285,28 @@ export default function CredentialsPage() {
           </DialogHeader>
           <div className="grid gap-3">
             <div className="grid gap-1">
-              <Label htmlFor="credential-domain">{swt("interface.m2898")}</Label>
-              <Input id="credential-domain" value={domain} autoComplete="off" onChange={(e) => setDomain(e.target.value)} />
+              <Label htmlFor="credential-key">{swt("interface.m2898")}</Label>
+              <Input id="credential-key" value={key} autoComplete="off" onChange={(e) => setKey(e.target.value)} />
             </div>
             <div className="grid gap-1">
-              <Label htmlFor="credential-username">{swt("interface.m2899")}</Label>
-              <Input id="credential-username" value={username} autoComplete="off" onChange={(e) => setUsername(e.target.value)} />
-            </div>
-            <div className="grid gap-1">
-              <Label htmlFor="credential-auth-type">{swt("interface.m2900")}</Label>
-              <select
-                id="credential-auth-type"
-                className="border-input bg-background h-9 rounded-md border px-3 text-sm"
-                value={authType}
-                onChange={(e) => setAuthType(e.target.value)}
-              >
-                {AUTH_TYPE_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {swt(option.labelKey)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="grid gap-1">
-              <Label htmlFor="credential-secret">{swt("interface.m2901")}</Label>
+              <Label htmlFor="credential-value">{swt("interface.m2901")}</Label>
               <Input
-                id="credential-secret"
+                id="credential-value"
                 type="password"
-                value={secret}
+                value={value}
                 autoComplete="new-password"
                 placeholder={editing ? swt("interface.m2903") : ""}
-                onChange={(e) => setSecret(e.target.value)}
+                onChange={(e) => setValue(e.target.value)}
               />
             </div>
             <div className="grid gap-1">
-              <Label htmlFor="credential-note">{swt("interface.m2902")}</Label>
-              <Input id="credential-note" value={note} autoComplete="off" onChange={(e) => setNote(e.target.value)} />
+              <Label htmlFor="credential-description">{swt("interface.m2902")}</Label>
+              <Input
+                id="credential-description"
+                value={description}
+                autoComplete="off"
+                onChange={(e) => setDescription(e.target.value)}
+              />
             </div>
           </div>
           <DialogFooter>
@@ -401,29 +336,6 @@ export default function CredentialsPage() {
           <AlertDialogFooter>
             <AlertDialogCancel>{swt("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={() => void confirmDelete()}>{swt("interface.m2917")}</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-
-      <AlertDialog
-        open={importOpen}
-        onOpenChange={(next) => {
-          setImportOpen(next);
-          if (!next) setImportReplace(false);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{swt("interface.m2952")}</AlertDialogTitle>
-            <AlertDialogDescription>{swt("interface.m2963")}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <label className="flex items-center gap-2 text-sm">
-            <Checkbox checked={importReplace} onCheckedChange={(checked) => setImportReplace(checked === true)} />
-            {swt("interface.m2960")}
-          </label>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{swt("common.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={() => void importLegacy()}>{swt("interface.m2952")}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

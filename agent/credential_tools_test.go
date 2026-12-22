@@ -13,7 +13,7 @@ func TestCredentialVaultToolCatalogAndTaskContext(t *testing.T) {
 	for _, seed := range seeds {
 		byKey[seed.Key] = seed.Agents
 	}
-	for _, name := range []string{"save_task_credential", "list_task_credentials"} {
+	for _, name := range []string{"save_task_credential", "list_task_credentials", "get_task_credential"} {
 		agents, ok := byKey[name]
 		if !ok {
 			t.Fatalf("credential tool %s missing from builtin catalog", name)
@@ -40,8 +40,7 @@ func TestCredentialVaultToolCatalogAndTaskContext(t *testing.T) {
 
 	// Standalone (task-less) ToolSet cannot call credential tools.
 	ts := NewToolSet(nil, "worker")
-	raw, _ := json.Marshal(map[string]any{"domain": "app.example.test"})
-	res, err := ts.listTaskCredentials().Call(context.Background(), raw, nil)
+	res, err := ts.listTaskCredentials().Call(context.Background(), json.RawMessage(`{}`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +48,15 @@ func TestCredentialVaultToolCatalogAndTaskContext(t *testing.T) {
 	if !strings.Contains(text, "task context") {
 		t.Fatalf("task-less list result = %q", text)
 	}
-	saveRaw, _ := json.Marshal(map[string]any{"domain": "app.example.test", "username": "a", "password": "p"})
+	getRaw, _ := json.Marshal(map[string]any{"key": "api_token"})
+	res, err = ts.getTaskCredential().Call(context.Background(), getRaw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToLower(res.Flatten()), "task context") {
+		t.Fatalf("task-less get result = %q", res.Flatten())
+	}
+	saveRaw, _ := json.Marshal(map[string]any{"key": "api_token", "value": "p", "description": "d"})
 	res, err = ts.saveTaskCredential().Call(context.Background(), saveRaw, nil)
 	if err != nil {
 		t.Fatal(err)

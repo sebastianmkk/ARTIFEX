@@ -8,7 +8,7 @@ import { PlusIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { AUTH_TYPE_OPTIONS, type CredentialRowDraft, emptyCredentialRow } from "@/lib/credential-vault";
+import { type CredentialRowDraft, emptyCredentialRow } from "@/lib/credential-vault";
 
 export function TaskCredentialRowsEditor({
   rows,
@@ -42,75 +42,48 @@ export function TaskCredentialRowsEditor({
         const rowErrors = errors[index] ?? {};
         return (
           <div key={index} className="grid gap-2 rounded-md border p-3" data-testid={`credential-row-${index}`}>
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid gap-2 sm:grid-cols-2">
               <div className="grid gap-1">
-                <Label htmlFor={`cred-domain-${index}`} className="text-xs">
+                <Label htmlFor={`cred-key-${index}`} className="text-xs">
                   {swt("interface.m2898")}
                 </Label>
                 <Input
-                  id={`cred-domain-${index}`}
-                  value={row.domain}
-                  placeholder="example.test"
+                  id={`cred-key-${index}`}
+                  value={row.key}
+                  placeholder="admin_password"
                   autoComplete="off"
-                  onChange={(e) => updateRow(index, { domain: e.target.value })}
+                  onChange={(e) => updateRow(index, { key: e.target.value })}
                 />
-                {rowErrors.domain && <p className="text-destructive text-xs">{swt(rowErrors.domain as "interface.m2933")}</p>}
+                {rowErrors.key && <p className="text-destructive text-xs">{swt(rowErrors.key as "interface.m2933")}</p>}
               </div>
               <div className="grid gap-1">
-                <Label htmlFor={`cred-username-${index}`} className="text-xs">
-                  {swt("interface.m2899")}
-                </Label>
-                <Input
-                  id={`cred-username-${index}`}
-                  value={row.username}
-                  autoComplete="off"
-                  onChange={(e) => updateRow(index, { username: e.target.value })}
-                />
-                {rowErrors.username && <p className="text-destructive text-xs">{swt(rowErrors.username as "interface.m2934")}</p>}
-              </div>
-              <div className="grid gap-1">
-                <Label htmlFor={`cred-auth-${index}`} className="text-xs">
-                  {swt("interface.m2900")}
-                </Label>
-                <select
-                  id={`cred-auth-${index}`}
-                  className="border-input bg-background h-9 rounded-md border px-3 text-sm"
-                  value={row.authType}
-                  onChange={(e) => updateRow(index, { authType: e.target.value })}
-                >
-                  {AUTH_TYPE_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {swt(option.labelKey)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
-              <div className="grid gap-1">
-                <Label htmlFor={`cred-secret-${index}`} className="text-xs">
+                <Label htmlFor={`cred-value-${index}`} className="text-xs">
                   {swt("interface.m2901")}
                 </Label>
                 <Input
-                  id={`cred-secret-${index}`}
+                  id={`cred-value-${index}`}
                   type="password"
-                  value={row.secret}
+                  value={row.value}
                   autoComplete="new-password"
-                  onChange={(e) => updateRow(index, { secret: e.target.value })}
+                  onChange={(e) => updateRow(index, { value: e.target.value })}
                 />
-                {rowErrors.secret && <p className="text-destructive text-xs">{swt(rowErrors.secret as "interface.m2955")}</p>}
+                {rowErrors.value && <p className="text-destructive text-xs">{swt(rowErrors.value as "interface.m2955")}</p>}
               </div>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-[1fr_auto]">
               <div className="grid gap-1">
-                <Label htmlFor={`cred-note-${index}`} className="text-xs">
+                <Label htmlFor={`cred-description-${index}`} className="text-xs">
                   {swt("interface.m2902")}
                 </Label>
                 <Input
-                  id={`cred-note-${index}`}
-                  value={row.note}
+                  id={`cred-description-${index}`}
+                  value={row.description}
                   autoComplete="off"
-                  onChange={(e) => updateRow(index, { note: e.target.value })}
+                  onChange={(e) => updateRow(index, { description: e.target.value })}
                 />
-                {rowErrors.note && <p className="text-destructive text-xs">{swt(rowErrors.note as "interface.m2954")}</p>}
+                {rowErrors.description && (
+                  <p className="text-destructive text-xs">{swt(rowErrors.description as "interface.m2954")}</p>
+                )}
               </div>
               <div className="flex items-end">
                 <Button

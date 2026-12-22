@@ -130,7 +130,7 @@ func readTestColdManifest(t *testing.T, path string) map[string]json.RawMessage 
 func archiveColdOnlyTask(t *testing.T, d *DB, dir, name string) (int64, *TaskArchive, *TaskArchiveSnapshot, string) {
 	t.Helper()
 	task, err := d.CreateTaskWithOptions("cold archive", "cold key lifecycle", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: name + ".example.test", Username: "cold-user", Password: "cold-synthetic-pw"}},
+		Credentials: []TaskCredentialInput{{Key: name + "_key", Value: "cold-synthetic-pw", Description: "cold fixture"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +218,7 @@ func TestCredentialVaultColdOnlySingleKeyArchiveRestore(t *testing.T) {
 		t.Fatalf("archived credential rows=%d err=%v", len(archiveRows), err)
 	}
 	archivedCipher, _ := archiveRows[0]["secret_ciphertext"].(string)
-	archiveAAD := taskCredentialAAD(taskID, "cold-only.example.test", "cold-user")
+	archiveAAD := taskCredentialAAD(taskID, "cold-only_key")
 	if _, err := openSecret(oldKey, archiveAAD, archivedCipher); err != nil {
 		t.Fatalf("archived ciphertext does not decrypt under the same installation key: %v", err)
 	}
@@ -243,9 +243,9 @@ func TestCredentialVaultColdOnlySingleKeyArchiveRestore(t *testing.T) {
 	if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := sameKeyVault.ListTaskCredentialsForAgent(ctx, taskID, "cold-only.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "cold-synthetic-pw" {
-		t.Fatalf("restored same-key credential readback failed (count=%d err=%v)", len(entries), err)
+	entry, err := sameKeyVault.GetTaskCredentialForAgent(ctx, taskID, "cold-only_key")
+	if err != nil || entry.Value != "cold-synthetic-pw" {
+		t.Fatalf("restored same-key credential readback failed (err=%v)", err)
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&live); err != nil || live != 1 {
 		t.Fatalf("restored live rows = %d err=%v", live, err)
@@ -260,7 +260,7 @@ func TestCredentialVaultColdOnlySingleKeyArchiveRestore(t *testing.T) {
 	if _, err := openSecret(oldKey, archiveAAD, cipher); err != nil {
 		t.Fatalf("restored ciphertext does not decrypt under the same installation key: %v", err)
 	}
-	if _, err := openSecret(oldKey, taskCredentialAAD(taskID+1, "cold-only.example.test", "cold-user"), cipher); err == nil {
+	if _, err := openSecret(oldKey, taskCredentialAAD(taskID+1, "cold-only_key"), cipher); err == nil {
 		t.Fatal("restored ciphertext decrypts under a different task AAD")
 	}
 	// The retired-key env value never becomes an alternate decrypt key.
@@ -364,7 +364,7 @@ func TestCredentialVaultMixedLiveAndColdSameKeyRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	vault := d.CredentialVault()
-	commonRow, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "mixed-common.example.test", Username: "mixed-user", Password: "mixed-common-pw"})
+	commonRow, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Key: "mixed_common_key", Value: "mixed-common-pw"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,13 +395,12 @@ func TestCredentialVaultMixedLiveAndColdSameKeyRetention(t *testing.T) {
 		t.Fatalf("archived rows=%d err=%v", len(rows), err)
 	}
 	for _, row := range rows {
-		domain, _ := row["domain"].(string)
-		username, _ := row["username"].(string)
+		key, _ := row["key"].(string)
 		cipher, _ := row["secret_ciphertext"].(string)
 		if !strings.HasPrefix(cipher, credentialEnvelopePrefix) {
 			t.Fatal("archived row lacks encrypted envelope")
 		}
-		if _, err := openSecret(testVaultKeyBytes(t), taskCredentialAAD(taskID, domain, username), cipher); err != nil {
+		if _, err := openSecret(testVaultKeyBytes(t), taskCredentialAAD(taskID, key), cipher); err != nil {
 			t.Fatalf("archived row does not decrypt under single installation key: %v", err)
 		}
 	}
@@ -409,7 +408,7 @@ func TestCredentialVaultMixedLiveAndColdSameKeyRetention(t *testing.T) {
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, commonRow.ID).Scan(&storedCommon); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openSecret(testVaultKeyBytes(t), commonCredentialAAD("mixed-common.example.test", "mixed-user"), storedCommon); err != nil {
+	if _, err := openSecret(testVaultKeyBytes(t), commonCredentialAAD("mixed_common_key"), storedCommon); err != nil {
 		t.Fatalf("live common row does not decrypt under single installation key: %v", err)
 	}
 	if _, err := os.Stat(path); err != nil {

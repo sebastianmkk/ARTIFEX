@@ -64,7 +64,7 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	const tokenSecret = "api-synthetic-token-1"
 
 	// API-03: unauthenticated writes fail and write nothing.
-	w := keyRequest(t, h, "PUT", "/api/credentials/common", "", `{"domain":"api-vault.example.test","username":"u","password":"p"}`)
+	w := keyRequest(t, h, "PUT", "/api/credentials/common", "", `{"key":"api_vault_token","value":"p"}`)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatal("unauth put status")
 	}
@@ -77,7 +77,7 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 		Key string `json:"key"`
 	}
 	decodeJSONBody(t, keyResp.Body.Bytes(), &apiKey)
-	apiKeyReq := httptest.NewRequest("PUT", "/api/credentials/common", strings.NewReader(`{"domain":"api-vault.example.test","username":"u","password":"p"}`))
+	apiKeyReq := httptest.NewRequest("PUT", "/api/credentials/common", strings.NewReader(`{"key":"api_vault_token","value":"p"}`))
 	apiKeyReq.Header.Set("X-API-Key", apiKey.Key)
 	apiKeyRec := httptest.NewRecorder()
 	h.ServeHTTP(apiKeyRec, apiKeyReq)
@@ -90,14 +90,14 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	}
 
 	// Create common credential: metadata response only, no plaintext/ciphertext.
-	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"domain":" API-Vault.Example.TEST ","username":" api-user ","auth_type":"bearer","token":%q,"note":"first note"}`, tokenSecret))
+	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"key":" api_vault_token ","value":%q,"description":"first description"}`, tokenSecret))
 	if w.Code != http.StatusOK {
 		t.Fatal("create common status")
 	}
 	assertNoSecretMaterial(t, "create common", w.Body.String(), tokenSecret, "api-synthetic-token")
 	var created pgdb.CredentialMetadata
 	decodeJSONBody(t, w.Body.Bytes(), &created)
-	if created.ID <= 0 || created.Domain != "api-vault.example.test" || created.Username != "api-user" || created.AuthType != "bearer" || !created.HasSecret {
+	if created.ID <= 0 || created.Key != "api_vault_token" || created.Description != "first description" || !created.HasValue {
 		t.Fatal("created metadata")
 	}
 	var storedCipher string
@@ -108,8 +108,8 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 		t.Fatal("stored common ciphertext envelope invalid")
 	}
 
-	// Blank secret on edit preserves the existing ciphertext.
-	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"id":%d,"domain":"api-vault.example.test","username":"api-user","auth_type":"basic","note":"edited"}`, created.ID))
+	// Blank value on edit preserves the existing ciphertext.
+	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"id":%d,"key":"api_vault_token","description":"edited"}`, created.ID))
 	if w.Code != http.StatusOK {
 		t.Fatal("edit common status")
 	}
@@ -119,30 +119,30 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if afterCipher != storedCipher {
-		t.Fatal("blank secret edit changed stored ciphertext")
+		t.Fatal("blank value edit changed stored ciphertext")
 	}
 
 	// Validation errors are 400 and leak nothing.
 	for _, body := range []string{
-		`{"domain":"api-empty.example.test","username":"u"}`,
-		`{"domain":"","username":"u","password":"x"}`,
-		`{"domain":"` + strings.Repeat("a", 254) + `.test","username":"u","password":"x"}`,
-		`{"domain":"api-long-secret.example.test","username":"u","password":"` + strings.Repeat("p", 33000) + `"}`,
+		`{"key":"api_empty_value"}`,
+		`{"key":"","value":"x"}`,
+		`{"key":"` + strings.Repeat("a", 257) + `","value":"x"}`,
+		`{"key":"api_long_value","value":"` + strings.Repeat("p", 33000) + `"}`,
 		`not-json`,
 	} {
 		w = keyRequest(t, h, "PUT", "/api/credentials/common", token, body)
 		if w.Code != http.StatusBadRequest && w.Code != http.StatusConflict {
 			t.Fatal("invalid common body status")
 		}
-		assertNoSecretMaterial(t, "invalid common", w.Body.String(), "password")
+		assertNoSecretMaterial(t, "invalid common", w.Body.String(), "pppppppp")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatal("invalid common writes changed row count")
 	}
 
-	// Add more common rows to exercise bounded metadata pagination, search and filter.
+	// Add more common rows to exercise bounded metadata pagination and search.
 	for i := 0; i < 5; i++ {
-		w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"domain":"api-page-%d.example.test","username":"page-user-%d","password":"page-secret-%d"}`, i, i, i))
+		w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"key":"api_page_key_%d","value":"page-secret-%d","description":"page desc %d"}`, i, i, i))
 		if w.Code != http.StatusOK {
 			t.Fatal("page common create status")
 		}
@@ -166,30 +166,30 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	if page.Page != 2 || page.Size != 2 || len(page.Items) != 2 || page.Total != 6 {
 		t.Fatal("page2")
 	}
-	w = keyRequest(t, h, "GET", "/api/credentials/common?q=page-user-3", token, "")
+	w = keyRequest(t, h, "GET", "/api/credentials/common?q=api_page_key_3", token, "")
 	if w.Code != http.StatusOK {
 		t.Fatal("search common status")
 	}
 	decodeJSONBody(t, w.Body.Bytes(), &page)
-	if page.Total != 1 || page.Items[0].Username != "page-user-3" {
+	if page.Total != 1 || page.Items[0].Key != "api_page_key_3" {
 		t.Fatal("search page")
 	}
-	w = keyRequest(t, h, "GET", "/api/credentials/common?domain=API-VAULT.example.test", token, "")
+	w = keyRequest(t, h, "GET", "/api/credentials/common?q=edited", token, "")
 	decodeJSONBody(t, w.Body.Bytes(), &page)
 	if page.Total != 1 || page.Items[0].ID != created.ID {
-		t.Fatal("domain filter page")
+		t.Fatal("description search page")
 	}
 
-	if _, err := s.m.pg.Exec(`DELETE FROM common_credentials WHERE domain LIKE 'api-page-%'`); err != nil {
+	if _, err := s.m.pg.Exec(`DELETE FROM common_credentials WHERE key LIKE 'api_page_key_%'`); err != nil {
 		t.Fatal(err)
 	}
 	// Create task with optional initial credentials: atomic, metadata-only response.
 	var tasksBefore int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM tasks`).Scan(&tasksBefore)
-	createBody := fmt.Sprintf(`{"description":"api vault task","goal":"verify initial credentials","credentials":[
-		{"domain":"api-task.example.test","username":"task-user","password":"task-initial-secret","note":"task note"},
-		{"domain":"api-empty.example.test","username":"create-me"}
-	]}`)
+	createBody := `{"description":"api vault task","goal":"verify initial credentials","credentials":[
+		{"key":"task_initial_key","value":"task-initial-secret","description":"task description"},
+		{"key":"create_me_key","description":"populate later"}
+	]}`
 	w = keyRequest(t, h, "POST", "/api/tasks", token, createBody)
 	if w.Code != http.StatusCreated {
 		t.Fatal("create task with credentials status")
@@ -209,15 +209,15 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	origins := map[string]int{}
 	for _, meta := range createdTask.Credentials {
 		origins[meta.Origin]++
-		if !meta.HasSecret && meta.Username != "create-me" {
-			t.Fatal("unexpected missing secret metadata")
+		if !meta.HasValue && meta.Key != "create_me_key" {
+			t.Fatal("unexpected missing value metadata")
 		}
 	}
 	if origins["task"] != 2 || origins["common"] != 1 {
 		t.Fatal("create task response metadata origins")
 	}
 	// Invalid credential input fails atomically: no task created.
-	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"bad creds","goal":"should fail","credentials":[{"domain":"","username":"u","password":"p"}]}`)
+	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"bad creds","goal":"should fail","credentials":[{"key":"","value":"p"}]}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatal("invalid initial credentials status")
 	}
@@ -232,7 +232,7 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 		t.Fatal("create task without credentials status")
 	}
 
-	// GET task credentials: metadata only, optional domain filter, task isolation.
+	// GET task credentials: metadata only, task isolation.
 	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials", token, "")
 	if w.Code != http.StatusOK {
 		t.Fatal("task credentials status")
@@ -246,11 +246,6 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	if taskCreds.Total != 3 || len(taskCreds.Items) != 3 {
 		t.Fatal("task credential metadata")
 	}
-	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials?domain=API-EMPTY.example.test", token, "")
-	decodeJSONBody(t, w.Body.Bytes(), &taskCreds)
-	if taskCreds.Total != 1 || taskCreds.Items[0].Username != "create-me" || taskCreds.Items[0].HasSecret {
-		t.Fatal("filtered task credentials")
-	}
 	w = keyRequest(t, h, "GET", "/api/tasks/999999999/credentials", token, "")
 	if w.Code != http.StatusNotFound {
 		t.Fatal("missing task credentials status")
@@ -262,13 +257,19 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 
 	// CRT-06: no post-creation operator task credential mutation routes exist.
 	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
-		w = keyRequest(t, h, method, "/api/tasks/"+createdTask.ID+"/credentials", token, `{"domain":"mutate.example.test","username":"u","password":"p"}`)
+		w = keyRequest(t, h, method, "/api/tasks/"+createdTask.ID+"/credentials", token, `{"key":"mutate_key","value":"p"}`)
 		if w.Code != http.StatusMethodNotAllowed && w.Code != http.StatusNotFound {
 			t.Fatal("credential test failure")
 		}
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, createdTask.ID).Scan(&rows); err != nil || rows != 3 {
 		t.Fatal("mutation attempt changed task credential rows")
+	}
+
+	// Legacy import route is removed.
+	w = keyRequest(t, h, "POST", "/api/credentials/common/import-legacy", token, `{}`)
+	if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("legacy import route unexpectedly existed: status=%d", w.Code)
 	}
 
 	// Delete common entry leaves task snapshot in place; delete missing -> 404.
@@ -325,11 +326,11 @@ SELECT id,name,description,goal,status,paused,queued,archived_at,deleted_at,comp
 	if w.Code != http.StatusForbidden {
 		t.Fatal("disabled task credentials status")
 	}
-	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"api-disabled.example.test","username":"u","password":"p"}`)
+	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"key":"api_disabled_key","value":"p"}`)
 	if w.Code != http.StatusForbidden {
 		t.Fatal("disabled common put status")
 	}
-	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"disabled creds","goal":"rejected","credentials":[{"domain":"api-disabled.example.test","username":"u","password":"p"}]}`)
+	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"disabled creds","goal":"rejected","credentials":[{"key":"api_disabled_key","value":"p"}]}`)
 	if w.Code != http.StatusForbidden && w.Code != http.StatusBadRequest {
 		t.Fatal("disabled task create status")
 	}
@@ -426,15 +427,15 @@ func TestCredentialVaultLogRedactionAndRollbackPreservesKeyMaterial(t *testing.T
 	token, _ := signJWT(s.jwtKey)
 	const firstSecret = "log-synthetic-secret-1"
 	const taskSecret = "log-synthetic-secret-2"
-	w := keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"log-vault.example.test","username":"log-user","password":"`+firstSecret+`"}`)
+	w := keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"key":"log_vault_key","value":"`+firstSecret+`"}`)
 	if w.Code != http.StatusOK {
 		t.Fatal("log test put status")
 	}
-	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"log task","goal":"log check","credentials":[{"domain":"log-task.example.test","username":"log-user","password":"`+taskSecret+`"}]}`)
+	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"log task","goal":"log check","credentials":[{"key":"log_task_key","value":"`+taskSecret+`"}]}`)
 	if w.Code != http.StatusCreated {
 		t.Fatal("log test task status")
 	}
-	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"","username":"log-user","password":"`+firstSecret+`"}`)
+	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"key":"","value":"`+firstSecret+`"}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatal("log test invalid status")
 	}
@@ -588,11 +589,11 @@ func TestCredentialVaultStartupUsesSingleKeyAndIgnoresRetiredKeyEnv(t *testing.T
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "single-key-start.example.test", Username: "u", Password: "single-key-secret"}); err != nil {
+	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Key: "single_key_start", Value: "single-key-secret"}); err != nil {
 		t.Fatal(err)
 	}
 	var cipherBefore string
-	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='single-key-start.example.test'`).Scan(&cipherBefore); err != nil {
+	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE key='single_key_start'`).Scan(&cipherBefore); err != nil {
 		t.Fatal(err)
 	}
 	oldRaw, err := os.ReadFile(filepath.Join(dir, "keys", "secret.key"))
@@ -625,7 +626,7 @@ func TestCredentialVaultStartupUsesSingleKeyAndIgnoresRetiredKeyEnv(t *testing.T
 		t.Fatalf("same-key startup with retired key env failed: %v", err)
 	}
 	var cipherAfter string
-	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='single-key-start.example.test'`).Scan(&cipherAfter); err != nil {
+	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE key='single_key_start'`).Scan(&cipherAfter); err != nil {
 		t.Fatal(err)
 	}
 	if cipherAfter != cipherBefore {
@@ -640,8 +641,8 @@ func TestCredentialVaultStartupUsesSingleKeyAndIgnoresRetiredKeyEnv(t *testing.T
 		t.Fatalf("same-key startup failed: %v", err)
 	}
 	defer m3.Close()
-	page, err := m3.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "single-key-start.example.test", "", 1, 20)
-	if err != nil || page.Total != 1 || !page.Items[0].HasSecret {
+	page, err := m3.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "single_key_start", 1, 20)
+	if err != nil || page.Total != 1 || !page.Items[0].HasValue {
 		t.Fatal("same-key credential lookup failed")
 	}
 }

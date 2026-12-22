@@ -62,85 +62,69 @@ func TestCredentialVaultRowIterationErrorsPropagate(t *testing.T) {
 	if _, err := readCommonSnapshotRows(rows(0)); !errors.Is(err, sentinel) {
 		t.Fatalf("common snapshot rows error = %v", err)
 	}
-	if _, err := readLegacyAssetRows(rows(0)); !errors.Is(err, sentinel) {
-		t.Fatalf("legacy asset rows error = %v", err)
-	}
 }
 
 func TestCredentialIdentityGrammarSerializationAndDatabaseValidation(t *testing.T) {
 	d := openVaultTestDB(t)
 	ctx := context.Background()
 	vault := d.CredentialVault()
-	if _, err := normalizeCredentialDomain("a:b"); !errors.Is(err, ErrCredentialInvalid) {
-		t.Fatalf("invalid host:port domain accepted: %v", err)
+	if _, err := normalizeCredentialKey("\tadmin_token "); err != nil {
+		t.Fatalf("trimmed key rejected: %v", err)
 	}
-	if _, err := normalizeCredentialUsername("b:c"); !errors.Is(err, ErrCredentialInvalid) {
-		t.Fatalf("colon username accepted: %v", err)
-	}
-	if _, err := normalizeCredentialDomain("\tapp.example.test"); err != nil {
-		t.Fatalf("trimmed domain rejected: %v", err)
-	}
-	for _, raw := range []string{"Example.TEST", "api.example.test:8443", "127.0.0.1:8080", "[::1]:8443", "::1", "host.test"} {
-		if _, err := normalizeCredentialDomain(raw); err != nil {
-			t.Fatalf("supported domain %q rejected: %v", raw, err)
+	for _, raw := range []string{"admin_password", "api.example.test:8443/token", "AWS Secret Key", "ssh:deploy-key", "cookie:session"} {
+		if _, err := normalizeCredentialKey(raw); err != nil {
+			t.Fatalf("supported key %q rejected: %v", raw, err)
 		}
 	}
-	for _, bad := range []string{"", "\t", "a b", "https://app.example.test", "app.example.test/path", "a:b", "user@app.example.test"} {
-		if _, err := normalizeCredentialDomain(bad); !errors.Is(err, ErrCredentialInvalid) {
-			t.Fatalf("invalid domain %q accepted: %v", bad, err)
+	for _, bad := range []string{"", "   ", "\t", "bad\nkey", "bad\tkey", "bad\x00key"} {
+		if _, err := normalizeCredentialKey(bad); !errors.Is(err, ErrCredentialInvalid) {
+			t.Fatalf("invalid key %q accepted: %v", bad, err)
 		}
 	}
-	for _, bad := range []string{"", "\t", "a b", "a:b", "bad\nuser"} {
-		if _, err := normalizeCredentialUsername(bad); !errors.Is(err, ErrCredentialInvalid) {
-			t.Fatalf("invalid username %q accepted: %v", bad, err)
-		}
-	}
+	// Verify AAD injectivity even when keys contain colons or digits.
 	seen := map[string]string{}
-	domains := []string{"example.test", "api.example.test:8443", "127.0.0.1:8080", "[::1]:8443", "::1", "host.test"}
-	usernames := []string{"alice", "bob-1", "user.name", "u_2"}
-	for _, dom := range domains {
-		for _, user := range usernames {
-			key := taskCredentialAAD(7, dom, user)
-			id := dom + "\x00" + user
-			if prev, ok := seen[key]; ok && prev != id {
-				t.Fatalf("AAD collision between %q and %q", prev, id)
+	for _, taskID := range []int64{1, 12, 123} {
+		for _, k := range []string{"3:abc", "23:abc", "abc", "1:2:3"} {
+			aad := taskCredentialAAD(taskID, k)
+			id := itoa64(taskID) + "\x00" + k
+			if prev, ok := seen[aad]; ok && prev != id {
+				t.Fatalf("task AAD collision between %q and %q", prev, id)
 			}
-			seen[key] = id
-			commonKey := commonCredentialAAD(dom, user)
-			if prev, ok := seen[commonKey]; ok && prev != id {
-				t.Fatalf("common AAD collision between %q and %q", prev, id)
+			seen[aad] = id
+			commonAAD := commonCredentialAAD(k)
+			cid := "common\x00" + k
+			if prev, ok := seen[commonAAD]; ok && prev != cid {
+				t.Fatalf("common AAD collision between %q and %q", prev, cid)
 			}
-			seen[commonKey] = id
+			seen[commonAAD] = cid
 		}
 	}
 	for _, stmt := range []string{
-		`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES (E'\t','u','enc:v1:AAAA')`,
-		`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES ('app.example.test',E'\t','enc:v1:AAAA')`,
-		`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES ('app.example.test','u:v','enc:v1:AAAA')`,
-		`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES ('app.example.test:bad','u','enc:v1:AAAA')`,
-		`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES ('https://app.example.test','u','enc:v1:AAAA')`,
-		`INSERT INTO common_credentials(domain,username,auth_type,secret_ciphertext) VALUES ('app.example.test','u',E'\t','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key,secret_ciphertext) VALUES (E'\t','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key,secret_ciphertext) VALUES (' leading','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key,secret_ciphertext) VALUES (E'bad\nkey','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key,secret_ciphertext) VALUES ('ok_key','plaintext')`,
 	} {
 		if _, err := d.Exec(stmt); err == nil {
 			t.Fatalf("database accepted invalid credential row: %s", stmt)
 		}
 	}
-	hostPort, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: " API.Example.TEST:8443 ", Username: "host-user", Password: "host-port-secret"})
-	if err != nil || hostPort.Domain != "api.example.test:8443" {
-		t.Fatalf("host:port common credential failed: %v", err)
+	colonKey, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Key: " API.Example.TEST:8443/token ", Value: "host-port-secret", Description: "with colon"})
+	if err != nil || colonKey.Key != "API.Example.TEST:8443/token" {
+		t.Fatalf("colon common credential failed: %v", err)
 	}
-	task, err := d.CreateTaskWithOptions("hostport task", "identity grammar", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: "Example.test:443", Username: "user-1", Password: "task-port-secret"}},
+	task, err := d.CreateTaskWithOptions("colon key task", "identity grammar", TaskCreateOptions{
+		Credentials: []TaskCredentialInput{{Key: "service:443/admin", Value: "task-port-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, " EXAMPLE.TEST:443 ")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "task-port-secret" {
-		t.Fatalf("task host:port lookup failed: count=%d err=%v", len(entries), err)
+	entry, err := vault.GetTaskCredentialForAgent(ctx, task.ID, " service:443/admin ")
+	if err != nil || entry.Value != "task-port-secret" {
+		t.Fatalf("task key lookup failed: err=%v", err)
 	}
 	archiveRows, _ := json.Marshal([]map[string]any{
-		{"task_id": task.ID, "domain": "\t", "username": "u", "auth_type": "basic", "origin": "task", "source": "user"},
+		{"task_id": task.ID, "key": "\t", "origin": "task", "source": "user"},
 	})
 	tx, err := d.Begin()
 	if err != nil {
@@ -148,11 +132,11 @@ func TestCredentialIdentityGrammarSerializationAndDatabaseValidation(t *testing.
 	}
 	if err := restoreTaskCredentialsTx(tx, vault, task.ID, archiveRows); err == nil {
 		tx.Rollback()
-		t.Fatal("restore accepted whitespace-only archived identity")
+		t.Fatal("restore accepted whitespace-only archived key")
 	}
 	tx.Rollback()
 	archiveRows, _ = json.Marshal([]map[string]any{
-		{"task_id": task.ID, "domain": "ok.example.test", "username": "bad:user", "auth_type": "basic", "origin": "task", "source": "user"},
+		{"task_id": task.ID, "key": "bad\nkey", "origin": "task", "source": "user"},
 	})
 	tx, err = d.Begin()
 	if err != nil {
@@ -160,7 +144,7 @@ func TestCredentialIdentityGrammarSerializationAndDatabaseValidation(t *testing.
 	}
 	if err := restoreTaskCredentialsTx(tx, vault, task.ID, archiveRows); err == nil {
 		tx.Rollback()
-		t.Fatal("restore accepted colon username")
+		t.Fatal("restore accepted control char key")
 	}
 	tx.Rollback()
 }
@@ -194,10 +178,10 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	}
 	vault := d.CredentialVault()
 
-	// Order 1: queue holds/acquirers the task row first; the waiting save must
+	// Order 1: queue holds/acquires the task row first; the waiting save must
 	// recheck archive state in a fresh statement and be refused.
 	task1, err := d.CreateTaskWithOptions("race queue first", "archive", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: "race-one.example.test", Username: "seed", Password: "seed-pw"}},
+		Credentials: []TaskCredentialInput{{Key: "race_one_seed", Value: "seed-pw"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +205,7 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	waitForBlockedLocks(t, d, 1)
 	saveDone := make(chan error, 1)
 	go func() {
-		_, err := vault.SaveTaskCredential(ctx, task1.ID, TaskCredentialInput{Domain: "race-one.example.test", Username: "agent-late", Password: "late-pw"})
+		_, err := vault.SaveTaskCredential(ctx, task1.ID, TaskCredentialInput{Key: "race_one_late", Value: "late-pw"})
 		saveDone <- err
 	}()
 	waitForBlockedLocks(t, d, 2)
@@ -249,7 +233,7 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	// Order 2: the save acquires the task row first and commits; the archive
 	// waits, then snapshots the acknowledged save.
 	task2, err := d.CreateTaskWithOptions("race save first", "archive", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: "race-two.example.test", Username: "seed", Password: "seed-pw"}},
+		Credentials: []TaskCredentialInput{{Key: "race_two_seed", Value: "seed-pw"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +250,7 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	}
 	saveDone = make(chan error, 1)
 	go func() {
-		_, err := vault.SaveTaskCredential(ctx, task2.ID, TaskCredentialInput{Domain: "race-two.example.test", Username: "agent-first", Password: "first-pw"})
+		_, err := vault.SaveTaskCredential(ctx, task2.ID, TaskCredentialInput{Key: "race_two_agent_first", Value: "first-pw"})
 		saveDone <- err
 	}()
 	waitForBlockedLocks(t, d, 1)
@@ -310,21 +294,13 @@ func TestCredentialVaultSaveAndArchiveSerializeBothLockOrders(t *testing.T) {
 	if _, err := d.RestoreTaskArchive(claimed.ID, snap2, 0); err != nil {
 		t.Fatalf("restore after save-first failed: %v", err)
 	}
-	if _, err := vault.ListTaskCredentialsForAgent(ctx, task2.ID, "race-two.example.test"); err != nil {
-		t.Fatal(err)
+	list, err := vault.ListTaskCredentialsForAgent(ctx, task2.ID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("restored save-first credentials count=%d err=%v", len(list), err)
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, task2.ID, "race-two.example.test")
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("restored save-first credentials count=%d err=%v", len(entries), err)
-	}
-	found := false
-	for _, e := range entries {
-		if e.Username == "agent-first" && e.Origin == "task" && e.Source == "agent" && e.Secret["password"] == "first-pw" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("acknowledged save-first credential was lost on restore")
+	got, err := vault.GetTaskCredentialForAgent(ctx, task2.ID, "race_two_agent_first")
+	if err != nil || got.Origin != "task" || got.Source != "agent" || got.Value != "first-pw" {
+		t.Fatalf("acknowledged save-first credential was lost on restore: %+v err=%v", got, err)
 	}
 }
 
@@ -332,7 +308,7 @@ func TestCredentialVaultDisabledPreservesRowsAndFailsClosed(t *testing.T) {
 	d := openVaultTestDB(t)
 	ctx := context.Background()
 	vault := d.CredentialVault()
-	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "disabled-vault.example.test", Username: "u", Password: "disabled-secret"})
+	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Key: "disabled_vault_key", Value: "disabled-secret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,80 +340,10 @@ func TestCredentialVaultDisabledPreservesRowsAndFailsClosed(t *testing.T) {
 	if after != before {
 		t.Fatal("disabled startup rewrote encrypted row")
 	}
-	if _, err := reloaded.ListCommonCredentialMetadata(ctx, "disabled-vault.example.test", "", 1, 20); !errors.Is(err, ErrCredentialVaultDisabled) {
+	if _, err := reloaded.ListCommonCredentialMetadata(ctx, "disabled_vault_key", 1, 20); !errors.Is(err, ErrCredentialVaultDisabled) {
 		t.Fatalf("disabled read error = %v", err)
 	}
-	if _, err := reloaded.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "disabled-write.example.test", Username: "u", Password: "p"}); !errors.Is(err, ErrCredentialVaultDisabled) {
+	if _, err := reloaded.UpsertCommonCredential(ctx, CommonCredentialInput{Key: "disabled_write_key", Value: "p"}); !errors.Is(err, ErrCredentialVaultDisabled) {
 		t.Fatalf("disabled write error = %v", err)
-	}
-}
-
-func TestLegacyAssetAuthImportConflictsAndExplicitReplacement(t *testing.T) {
-	d := openVaultTestDB(t)
-	ctx := context.Background()
-	vault := d.CredentialVault()
-	if _, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "legacy-conflict.example.test", Username: "existing", Password: "current-secret"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO assets(type, domain, auth) VALUES ('root_domain','legacy-conflict.example.test', ARRAY[
-		'{"type":"basic","username":"existing","password":"legacy-secret"}'::jsonb,
-		'{"type":"basic","username":"new-user","password":"legacy-new-secret"}'::jsonb
-	])`); err != nil {
-		t.Fatal(err)
-	}
-	res, err := vault.ImportLegacyAssetAuth(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Imported != 1 || res.Conflicts != 1 || res.Skipped != 1 || res.Replaced != 0 {
-		t.Fatalf("default legacy import result = %+v", res)
-	}
-	page, err := vault.ListCommonCredentialMetadata(ctx, "legacy-conflict.example.test", "", 1, 20)
-	if err != nil || page.Total != 2 {
-		t.Fatalf("common after default import total=%d err=%v", page.Total, err)
-	}
-	task, err := d.CreateTaskWithOptions("legacy conflict readback", "read", TaskCreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "legacy-conflict.example.test")
-	if err != nil || len(got) != 2 {
-		t.Fatalf("imported snapshot count=%d err=%v", len(got), err)
-	}
-	foundExisting := false
-	for _, e := range got {
-		if e.Username == "existing" {
-			foundExisting = true
-			if e.Secret["password"] != "current-secret" {
-				t.Fatal("default import replaced existing common credential")
-			}
-		}
-	}
-	if !foundExisting {
-		t.Fatal("existing common credential missing from snapshot")
-	}
-	res, err = vault.ImportLegacyAssetAuth(ctx, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Replaced != 2 || res.Imported != 2 || res.Conflicts != 2 {
-		t.Fatalf("explicit replacement import result = %+v", res)
-	}
-	task2, err := d.CreateTaskWithOptions("legacy replaced readback", "read", TaskCreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err = vault.ListTaskCredentialsForAgent(ctx, task2.ID, "legacy-conflict.example.test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	replaced := false
-	for _, e := range got {
-		if e.Username == "existing" && e.Secret["password"] == "legacy-secret" {
-			replaced = true
-		}
-	}
-	if !replaced {
-		t.Fatal("explicit replacement did not update existing common credential")
 	}
 }

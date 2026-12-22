@@ -107,10 +107,9 @@ func TestColdArchiveSingleKeyBindingAndDisabledStartup(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("fixture archived credential rows=%d err=%v", len(rows), err)
 	}
-	domain, _ := rows[0]["domain"].(string)
-	username, _ := rows[0]["username"].(string)
+	key, _ := rows[0]["key"].(string)
 	archivedCipher, _ := rows[0]["secret_ciphertext"].(string)
-	aad := taskCredentialAAD(taskID, domain, username)
+	aad := taskCredentialAAD(taskID, key)
 	plaintext, err := openSecret(testVaultKeyBytes(t), aad, archivedCipher)
 	if err != nil {
 		t.Fatalf("fixture archived row does not decrypt with installation key: %v", err)
@@ -183,9 +182,9 @@ func TestColdArchiveSingleKeyBindingAndDisabledStartup(t *testing.T) {
 	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
 		t.Fatalf("same-key restore failed: %v", err)
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, domain)
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "cold-synthetic-pw" {
-		t.Fatalf("restored credential readback failed (count=%d err=%v)", len(entries), err)
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskID, key)
+	if err != nil || entry.Value != "cold-synthetic-pw" {
+		t.Fatalf("restored credential readback failed (err=%v)", err)
 	}
 	var restoredCipher string
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1`, taskID).Scan(&restoredCipher); err != nil {
@@ -243,9 +242,9 @@ func TestRestoredTaskWithConsumedPackageAcceptedAfterRestart(t *testing.T) {
 	if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatalf("restore metadata retry failed: %v", err)
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, "restored-restart.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "cold-synthetic-pw" {
-		t.Fatalf("restored credential readback count=%d err=%v", len(entries), err)
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskID, "restored-restart_key")
+	if err != nil || entry.Value != "cold-synthetic-pw" {
+		t.Fatalf("restored credential readback err=%v", err)
 	}
 }
 
@@ -359,37 +358,35 @@ func itoa64(v int64) string {
 
 func TestCredentialIdentityGrammarAlignedAcrossGoAndSQL(t *testing.T) {
 	d := openFreshVaultDB(t)
-	for _, good := range []string{"2001:db8:0:0:0:0:0:1", "2001:db8::1", "[2001:db8::1]:8443", "::ffff:192.0.2.1"} {
-		if _, err := normalizeCredentialDomain(good); err != nil {
-			t.Fatalf("Go rejected valid domain %q: %v", good, err)
+	for _, good := range []string{"admin_password", "app.example.test:8443/token", "AWS Secret Key", "ssh:deploy-key"} {
+		if _, err := normalizeCredentialKey(good); err != nil {
+			t.Fatalf("Go rejected valid key %q: %v", good, err)
 		}
 		cipher := "enc:v1:AAAA"
-		if _, err := d.Exec(`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES($1,$2,$3)`, good, "user", cipher); err != nil {
-			t.Fatalf("SQL rejected valid domain %q: %v", good, err)
+		if _, err := d.Exec(`INSERT INTO common_credentials(key,secret_ciphertext) VALUES($1,$2)`, good, cipher); err != nil {
+			t.Fatalf("SQL rejected valid key %q: %v", good, err)
 		}
 	}
-	badDomains := []string{"2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0",
-		"1.2.3.4::", "1.2.3.4::1", "[1.2.3.4::]:8080", "2001:db8::1.2.3"}
+	badKeys := []string{"", " ", "\t", "\u00a0", "bad\nkey", "bad\rkey", "bad\tkey", "bad\u2028key", "bad\ufeffkey"}
 	task, err := d.CreateTaskWithOptions("identity parity", "sql identity fixture", TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	taskID := task.ID
-	for _, bad := range badDomains {
-		if _, err := normalizeCredentialDomain(bad); !errors.Is(err, ErrCredentialInvalid) {
-			t.Fatalf("Go accepted invalid domain %q: %v", bad, err)
+	for _, bad := range badKeys {
+		if _, err := normalizeCredentialKey(bad); !errors.Is(err, ErrCredentialInvalid) {
+			t.Fatalf("Go accepted invalid key %q: %v", bad, err)
 		}
-		if _, err := d.Exec(`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES($1,$2,$3)`, bad, "user", "enc:v1:AAAA"); err == nil {
-			t.Fatalf("SQL common_credentials accepted invalid domain %q", bad)
+		if _, err := d.Exec(`INSERT INTO common_credentials(key,secret_ciphertext) VALUES($1,'enc:v1:AAAA')`, bad); err == nil {
+			t.Fatalf("SQL common_credentials accepted invalid key %q", bad)
 		}
-		if _, err := d.Exec(`INSERT INTO task_credentials(task_id,domain,username,origin,source,secret_ciphertext) VALUES($1,$2,'user','task','user','enc:v1:AAAA')`, taskID, bad); err == nil {
-			t.Fatalf("SQL task_credentials accepted invalid domain %q", bad)
+		if _, err := d.Exec(`INSERT INTO task_credentials(task_id,key,origin,source,secret_ciphertext) VALUES($1,$2,'task','user','enc:v1:AAAA')`, taskID, bad); err == nil {
+			t.Fatalf("SQL task_credentials accepted invalid key %q", bad)
 		}
 	}
-	if _, err := d.Exec(`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES('nbsp.example.test',$1,'enc:v1:AAAA')`, "\u00a0"); err == nil {
-		t.Fatal("SQL accepted non-breaking-space-only username")
-	}
-	if _, err := normalizeCredentialUsername("\u00a0"); !errors.Is(err, ErrCredentialInvalid) {
-		t.Fatalf("Go accepted non-breaking-space username: %v", err)
+	for _, untrimmed := range []string{" leading", "trailing ", "\u00a0nbsp", "nbsp\u00a0"} {
+		if _, err := d.Exec(`INSERT INTO common_credentials(key,secret_ciphertext) VALUES($1,'enc:v1:AAAA')`, untrimmed); err == nil {
+			t.Fatalf("SQL common_credentials accepted untrimmed key %q", untrimmed)
+		}
 	}
 }

@@ -95,10 +95,9 @@ func TestColdArchiveRecoveryOnlySingleKeyFailsClosedAndPreservesPackage(t *testi
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("recovery package credential rows=%d err=%v", len(rows), err)
 	}
-	domain, _ := rows[0]["domain"].(string)
-	username, _ := rows[0]["username"].(string)
+	key, _ := rows[0]["key"].(string)
 	cipher, _ := rows[0]["secret_ciphertext"].(string)
-	if _, err := openSecret(testVaultKeyBytes(t), taskCredentialAAD(archive.TaskID, domain, username), cipher); err != nil {
+	if _, err := openSecret(testVaultKeyBytes(t), taskCredentialAAD(archive.TaskID, key), cipher); err != nil {
 		t.Fatalf("recovery package ciphertext does not decrypt with same key: %v", err)
 	}
 }
@@ -113,7 +112,7 @@ func TestCredentialVaultSingleKeyArchiveRestoreRearchiveAndRetentionDelete(t *te
 		t.Fatal(err)
 	}
 	task, err := d.CreateTaskWithOptions("single-key lifecycle", "archive restore retention", TaskCreateOptions{
-		Credentials: []TaskCredentialInput{{Domain: "lifecycle.example.test", Username: "lifecycle-user", Password: "lifecycle-secret"}},
+		Credentials: []TaskCredentialInput{{Key: "lifecycle_key", Value: "lifecycle-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +156,7 @@ func TestCredentialVaultSingleKeyArchiveRestoreRearchiveAndRetentionDelete(t *te
 		t.Fatalf("cold credential rows=%d err=%v", len(coldRows), err)
 	}
 	coldCipher, _ := coldRows[0]["secret_ciphertext"].(string)
-	aad := taskCredentialAAD(task.ID, "lifecycle.example.test", "lifecycle-user")
+	aad := taskCredentialAAD(task.ID, "lifecycle_key")
 	if _, err := openSecret(testVaultKeyBytes(t), aad, coldCipher); err != nil {
 		t.Fatalf("cold ciphertext does not decrypt with installation key: %v", err)
 	}
@@ -187,9 +186,9 @@ func TestCredentialVaultSingleKeyArchiveRestoreRearchiveAndRetentionDelete(t *te
 	if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := d.CredentialVault().ListTaskCredentialsForAgent(ctx, task.ID, "lifecycle.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "lifecycle-secret" {
-		t.Fatalf("restored credential readback count=%d err=%v", len(entries), err)
+	entry, err := d.CredentialVault().GetTaskCredentialForAgent(ctx, task.ID, "lifecycle_key")
+	if err != nil || entry.Value != "lifecycle-secret" {
+		t.Fatalf("restored credential readback err=%v", err)
 	}
 	var restoredCipher string
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&restoredCipher); err != nil {

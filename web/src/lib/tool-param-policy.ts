@@ -1,4 +1,4 @@
-const CREDENTIAL_TOOLS = new Set(["save_task_credential", "list_task_credentials"]);
+const CREDENTIAL_TOOLS = new Set(["save_task_credential", "list_task_credentials", "get_task_credential"]);
 
 const SENSITIVE_PARAMS = new Set([
   "password",

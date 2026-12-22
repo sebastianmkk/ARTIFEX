@@ -557,13 +557,16 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	if vault := t.vault; vault != nil && t.taskID > 0 && vault.Enabled() {
-		if meta, err := vault.ListTaskCredentialMetadata(context.Background(), t.taskID, ""); err == nil {
+		if meta, err := vault.ListTaskCredentialMetadata(context.Background(), t.taskID); err == nil {
 			labels := make([]map[string]any, 0, len(meta))
 			for _, m := range meta {
-				labels = append(labels, map[string]any{
-					"domain": m.Domain, "username": m.Username, "auth_type": m.AuthType,
-					"origin": m.Origin, "source": m.Source, "has_secret": m.HasSecret,
-				})
+				item := map[string]any{
+					"key": m.Key, "origin": m.Origin, "source": m.Source, "has_value": m.HasValue,
+				}
+				if m.Description != "" {
+					item["description"] = m.Description
+				}
+				labels = append(labels, item)
 			}
 			out["credentials"] = labels
 		}
@@ -2102,7 +2105,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets supports type-filtered, paginated inspection to decide on further testing.
 		t.listUntestedAssets(),
-		t.saveTaskCredential(), t.listTaskCredentials(),
+		t.saveTaskCredential(), t.listTaskCredentials(), t.getTaskCredential(),
 	}
 	// Foothold registry lets the planner choose an existing exit node instead of
 	// building new infrastructure; write tools stay gated by the setting.

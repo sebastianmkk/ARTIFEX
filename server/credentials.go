@@ -1,38 +1,29 @@
 package server
 
 import (
-	"encoding/json"
 	"errors"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/locale"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 )
 
 type credentialInputReq struct {
-	Domain   string `json:"domain"`
-	Username string `json:"username"`
-	AuthType string `json:"auth_type,omitempty"`
-	Password string `json:"password,omitempty"`
-	Token    string `json:"token,omitempty"`
-	Cookie   string `json:"cookie,omitempty"`
-	Secret   string `json:"secret,omitempty"`
-	Note     string `json:"note,omitempty"`
+	Key         string `json:"key"`
+	Value       string `json:"value,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 func (in credentialInputReq) taskInput() db.TaskCredentialInput {
 	return db.TaskCredentialInput{
-		Domain: in.Domain, Username: in.Username, AuthType: in.AuthType,
-		Password: in.Password, Token: in.Token, Cookie: in.Cookie, Secret: in.Secret, Note: in.Note,
+		Key: in.Key, Value: in.Value, Description: in.Description,
 	}
 }
 
 func (in credentialInputReq) commonInput() db.CommonCredentialInput {
 	return db.CommonCredentialInput{
-		Domain: in.Domain, Username: in.Username, AuthType: in.AuthType,
-		Password: in.Password, Token: in.Token, Cookie: in.Cookie, Secret: in.Secret, Note: in.Note,
+		Key: in.Key, Value: in.Value, Description: in.Description,
 	}
 }
 
@@ -97,7 +88,7 @@ func (s *Server) taskCredentialList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, locale.Text(responseLanguage(w), "Task not found"))
 		return
 	}
-	items, err := vault.ListTaskCredentialMetadata(r.Context(), numeric, r.URL.Query().Get("domain"))
+	items, err := vault.ListTaskCredentialMetadata(r.Context(), numeric)
 	if err != nil {
 		writeCredentialError(w, responseLanguage(w), err)
 		return
@@ -113,7 +104,7 @@ func (s *Server) listCommonCredentials(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page, _ := strconv.Atoi(q.Get("page"))
 	size, _ := strconv.Atoi(q.Get("size"))
-	result, err := vault.ListCommonCredentialMetadata(r.Context(), q.Get("domain"), q.Get("q"), page, size)
+	result, err := vault.ListCommonCredentialMetadata(r.Context(), q.Get("q"), page, size)
 	if err != nil {
 		writeCredentialError(w, responseLanguage(w), err)
 		return
@@ -168,26 +159,4 @@ func (s *Server) deleteCommonCredential(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
-}
-
-func (s *Server) importLegacyAssetCredentials(w http.ResponseWriter, r *http.Request) {
-	vault := s.credentialVault(w, r)
-	if vault == nil {
-		return
-	}
-	var req struct {
-		Replace bool `json:"replace"`
-	}
-	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Invalid import options"))
-			return
-		}
-	}
-	result, err := vault.ImportLegacyAssetAuth(r.Context(), req.Replace)
-	if err != nil {
-		writeCredentialError(w, responseLanguage(w), err)
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
 }

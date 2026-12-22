@@ -27,7 +27,7 @@ func TestTaskArchiveFinalDeleteFilesystemFailureAndRetry(t *testing.T) {
 	}
 	makeReadyArchive := func(name string) (int64, *pgdb.TaskArchive) {
 		task, err := s.m.CreateTaskWithOptions(name, "final purge fixture", pgdb.TaskCreateOptions{
-			Credentials: []pgdb.TaskCredentialInput{{Domain: "purge-" + name + ".example.test", Username: "u", Password: "purge-secret"}},
+			Credentials: []pgdb.TaskCredentialInput{{Key: "purge_" + name, Value: "purge-secret"}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -176,12 +176,12 @@ func TestManagerDisabledStartupSingleKeyFailsClosedAndPreservesRows(t *testing.T
 	}
 	ctx := context.Background()
 	if _, err := m1.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{
-		Domain: "disabled-startup.example.test", Username: "u", Password: "disabled-startup-secret",
+		Key: "disabled_startup_key", Value: "disabled-startup-secret",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var before string
-	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup.example.test'`).Scan(&before); err != nil {
+	if err := m1.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE key='disabled_startup_key'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	if err := m1.pg.SetBool(pgdb.SettingCredentialVaultEnabled, false); err != nil {
@@ -215,16 +215,16 @@ func TestManagerDisabledStartupSingleKeyFailsClosedAndPreservesRows(t *testing.T
 	}
 	defer m2.Close()
 	var after string
-	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE domain='disabled-startup.example.test'`).Scan(&after); err != nil {
+	if err := m2.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE key='disabled_startup_key'`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
 	if after != before {
 		t.Fatal("disabled startup rewrote a common credential row")
 	}
-	if _, err := m2.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "disabled-startup.example.test", "", 1, 20); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
+	if _, err := m2.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "disabled_startup_key", 1, 20); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
 		t.Fatalf("disabled read error = %v", err)
 	}
-	if _, err := m2.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "disabled-write.example.test", Username: "u", Password: "p"}); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
+	if _, err := m2.pg.CredentialVault().UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Key: "disabled_write_key", Value: "p"}); !errors.Is(err, pgdb.ErrCredentialVaultDisabled) {
 		t.Fatalf("disabled write error = %v", err)
 	}
 }
@@ -310,7 +310,7 @@ func TestCredentialVaultManagersWithOverlappingTaskIDsStayIsolated(t *testing.T)
 		t.Fatal(err)
 	}
 	task1, err := m1.CreateTaskWithOptions("manager one", "isolation", pgdb.TaskCreateOptions{
-		Credentials: []pgdb.TaskCredentialInput{{Domain: "shared-manager.example.test", Username: "same-user", Password: "manager-one-secret"}},
+		Credentials: []pgdb.TaskCredentialInput{{Key: "shared_manager_key", Value: "manager-one-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -325,7 +325,7 @@ func TestCredentialVaultManagersWithOverlappingTaskIDsStayIsolated(t *testing.T)
 		t.Fatal(err)
 	}
 	task2, err := m2.CreateTaskWithOptions("manager two", "isolation", pgdb.TaskCreateOptions{
-		Credentials: []pgdb.TaskCredentialInput{{Domain: "shared-manager.example.test", Username: "same-user", Password: "manager-two-secret"}},
+		Credentials: []pgdb.TaskCredentialInput{{Key: "shared_manager_key", Value: "manager-two-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -348,85 +348,33 @@ func TestCredentialVaultManagersWithOverlappingTaskIDsStayIsolated(t *testing.T)
 		t.Helper()
 		var tool actool.CoreTool
 		for _, candidate := range ts.WorkerTools() {
-			if candidate.Name() == "list_task_credentials" {
+			if candidate.Name() == "get_task_credential" {
 				tool = candidate
 				break
 			}
 		}
 		if tool == nil {
-			t.Fatal("list_task_credentials tool missing")
+			t.Fatal("get_task_credential tool missing")
 		}
-		raw, _ := json.Marshal(map[string]any{"domain": "shared-manager.example.test"})
+		raw, _ := json.Marshal(map[string]any{"key": "shared_manager_key"})
 		res, err := tool.Call(context.Background(), raw, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var out struct {
-			Credentials []struct {
-				Secret map[string]string `json:"secret"`
-			} `json:"credentials"`
+			Credential struct {
+				Value string `json:"value"`
+			} `json:"credential"`
 		}
-		if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil || len(out.Credentials) != 1 {
-			t.Fatalf("credential tool result invalid (count=%d err=%v)", len(out.Credentials), err)
+		if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+			t.Fatalf("credential tool result invalid: %v", err)
 		}
-		return out.Credentials[0].Secret["password"]
+		return out.Credential.Value
 	}
 	if got := read(ts1); got != "manager-one-secret" {
 		t.Fatal("manager one resolved the wrong vault secret")
 	}
 	if got := read(ts2); got != "manager-two-secret" {
 		t.Fatal("manager two resolved the wrong vault secret")
-	}
-}
-
-func TestLegacyCredentialImportAPIExplicitReplaceAndConflicts(t *testing.T) {
-	s, token := credentialAPIServer(t)
-	ctx := context.Background()
-	vault := s.m.pg.CredentialVault()
-	if _, err := vault.UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "api-legacy-conflict.example.test", Username: "existing", Password: "synthetic-current"}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.m.pg.Exec(`INSERT INTO assets(type, domain, auth) VALUES ('root_domain','api-legacy-conflict.example.test', ARRAY[
-		'{"type":"basic","username":"existing","password":"synthetic-legacy-replacement"}'::jsonb,
-		'{"type":"basic","username":"fresh","password":"synthetic-legacy-new"}'::jsonb
-	])`); err != nil {
-		t.Fatal(err)
-	}
-	h := s.Handler()
-	w := keyRequest(t, h, "POST", "/api/credentials/common/import-legacy", token, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("default import status=%d", w.Code)
-	}
-	var first pgdb.CredentialImportResult
-	decodeJSONBody(t, w.Body.Bytes(), &first)
-	if first.Imported != 1 || first.Conflicts != 1 || first.Skipped != 1 || first.Replaced != 0 {
-		t.Fatalf("default import result counts imported=%d conflicts=%d skipped=%d replaced=%d", first.Imported, first.Conflicts, first.Skipped, first.Replaced)
-	}
-	w = keyRequest(t, h, "POST", "/api/credentials/common/import-legacy", token, `{"replace":true}`)
-	if w.Code != http.StatusOK {
-		t.Fatalf("replace import status=%d", w.Code)
-	}
-	var replaced pgdb.CredentialImportResult
-	decodeJSONBody(t, w.Body.Bytes(), &replaced)
-	if replaced.Replaced != 2 || replaced.Imported != 2 || replaced.Conflicts != 2 {
-		t.Fatalf("replace import result counts replaced=%d imported=%d conflicts=%d", replaced.Replaced, replaced.Imported, replaced.Conflicts)
-	}
-	w = keyRequest(t, h, "POST", "/api/credentials/common/import-legacy", token, `{"replace":"yes"}`)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("malformed import options status=%d", w.Code)
-	}
-	task, err := s.m.CreateTaskWithOptions("legacy api readback", "read", pgdb.TaskCreateOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	taskID, _ := strconvParseInt(t, task.ID)
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, "api-legacy-conflict.example.test")
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("readback entries count=%d", len(entries))
-	}
-	for _, entry := range entries {
-		if entry.Username == "existing" && entry.Secret["password"] != "synthetic-legacy-replacement" {
-			t.Fatal("explicit replace did not update conflicting common credential")
-		}
 	}
 }

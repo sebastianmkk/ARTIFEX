@@ -33,10 +33,10 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 		t.Fatal(err)
 	}
 	vault := s.m.pg.CredentialVault()
-	if _, err := vault.UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Domain: "vault-ret-common.example.test", Username: "common-user", Password: "ret-common-secret"}); err != nil {
+	if _, err := vault.UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Key: "ret_common_key", Value: "ret-common-secret"}); err != nil {
 		t.Fatal(err)
 	}
-	commonRow, err := vault.ListCommonCredentialMetadata(ctx, "vault-ret-common.example.test", "", 1, 20)
+	commonRow, err := vault.ListCommonCredentialMetadata(ctx, "ret_common_key", 1, 20)
 	if err != nil || commonRow.Total != 1 {
 		t.Fatal("common lookup")
 	}
@@ -44,15 +44,15 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 	completed := time.Now().UTC().Add(-60 * 24 * time.Hour).Truncate(time.Microsecond)
 	makeCredentialTask := func(name string, extraTaskCred bool) (int64, string) {
 		opts := pgdb.TaskCreateOptions{Credentials: []pgdb.TaskCredentialInput{
-			{Domain: "vault-ret-init.example.test", Username: "init-user", Password: "ret-initial-secret"},
-			{Domain: "vault-ret-empty.example.test", Username: "create-me"},
+			{Key: "ret_init_key", Value: "ret-initial-secret", Description: "initial"},
+			{Key: "ret_empty_key", Description: "create me"},
 		}}
 		task, err := s.m.CreateTaskWithOptions(name, "retention credential fixture", opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		taskID, _ := strconv.ParseInt(task.ID, 10, 64)
-		if _, err := vault.SaveTaskCredential(ctx, taskID, pgdb.TaskCredentialInput{Domain: "vault-ret-agent.example.test", Username: "agent-user", Password: "ret-agent-secret"}); err != nil {
+		if _, err := vault.SaveTaskCredential(ctx, taskID, pgdb.TaskCredentialInput{Key: "ret_agent_key", Value: "ret-agent-secret"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=$2,status='done',completed_at=$3 WHERE id=$1`, taskID, completed.Add(-time.Hour), completed); err != nil {
@@ -121,8 +121,8 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 	if err := s.runOneTaskArchiveJob(); err != nil {
 		t.Fatal("restore task A")
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskA, "vault-ret-init.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "ret-initial-secret" {
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskA, "ret_init_key")
+	if err != nil || entry.Value != "ret-initial-secret" {
 		t.Fatal("restored worker credentials")
 	}
 	restoredTask, err := s.m.pg.GetTask(taskA)
@@ -227,7 +227,7 @@ func TestCredentialVaultArchiveFailurePreservesLiveRowsAndBlocksDeletion(t *test
 	}
 	vault := s.m.pg.CredentialVault()
 	task, err := s.m.CreateTaskWithOptions("vault archive fail", "fault injection", pgdb.TaskCreateOptions{
-		Credentials: []pgdb.TaskCredentialInput{{Domain: "vault-fail-arc.example.test", Username: "user", Password: "fail-arc-secret"}},
+		Credentials: []pgdb.TaskCredentialInput{{Key: "fail_arc_key", Value: "fail-arc-secret"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -243,7 +243,7 @@ func TestCredentialVaultArchiveFailurePreservesLiveRowsAndBlocksDeletion(t *test
 		t.Fatal(err)
 	}
 	if _, err := s.m.pg.Exec(`CREATE OR REPLACE FUNCTION vault_srv_fail_cred_delete() RETURNS trigger AS $$
-BEGIN IF NEW.username='user' OR OLD.username='user' THEN RAISE EXCEPTION 'injected credential archive delete failure'; END IF; RETURN COALESCE(NEW,OLD); END $$ LANGUAGE plpgsql`); err != nil {
+BEGIN IF NEW.key='fail_arc_key' OR OLD.key='fail_arc_key' THEN RAISE EXCEPTION 'injected credential archive delete failure'; END IF; RETURN COALESCE(NEW,OLD); END $$ LANGUAGE plpgsql`); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS vault_srv_fail_cred_delete ON task_credentials`)
@@ -268,8 +268,8 @@ BEGIN IF NEW.username='user' OR OLD.username='user' THEN RAISE EXCEPTION 'inject
 	if _, err := s.m.pg.QueueTaskArchiveDelete(job.ID); !errors.Is(err, pgdb.ErrTaskArchiveState) {
 		t.Fatal("failed archive delete queue err")
 	}
-	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, "vault-fail-arc.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "fail-arc-secret" {
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskID, "fail_arc_key")
+	if err != nil || entry.Value != "fail-arc-secret" {
 		t.Fatal("live credential unreadable after failed archive")
 	}
 	_, _ = s.m.pg.Exec(`DROP TRIGGER vault_srv_fail_cred_delete ON task_credentials`)

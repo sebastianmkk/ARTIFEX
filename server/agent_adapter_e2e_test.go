@@ -87,7 +87,7 @@ func TestAgentAdapterE2E(t *testing.T) {
 	if err := m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE name IN ('MCP invalid credential fixture','MCP duplicate credential fixture')`).Scan(&failedTasks); err != nil || failedTasks != 0 {
 		t.Fatalf("MCP rejected create_task left task rows=%d err=%v", failedTasks, err)
 	}
-	if err := m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE domain IN ('mcp-invalid.example.test','mcp-duplicate.example.test')`).Scan(&duplicateCreds); err != nil || duplicateCreds != 0 {
+	if err := m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE key IN ('mcp_invalid_key','mcp_duplicate_key')`).Scan(&duplicateCreds); err != nil || duplicateCreds != 0 {
 		t.Fatalf("MCP rejected create_task left credential rows=%d err=%v", duplicateCreds, err)
 	}
 }

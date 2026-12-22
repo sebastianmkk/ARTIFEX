@@ -754,7 +754,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/credentials/common", s.listCommonCredentials)
 	mux.HandleFunc("PUT /api/credentials/common", s.upsertCommonCredential)
 	mux.HandleFunc("DELETE /api/credentials/common/{credentialID}", s.deleteCommonCredential)
-	mux.HandleFunc("POST /api/credentials/common/import-legacy", s.importLegacyAssetCredentials)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// Task-specific asset interception/allow rules.
@@ -1663,7 +1662,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
 	if vault := s.m.pg.CredentialVault(); vault != nil && vault.Enabled() {
 		if numericID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
-			if meta, listErr := vault.ListTaskCredentialMetadata(r.Context(), numericID, ""); listErr == nil {
+			if meta, listErr := vault.ListTaskCredentialMetadata(r.Context(), numericID); listErr == nil {
 				dto.Credentials = meta
 			}
 		}

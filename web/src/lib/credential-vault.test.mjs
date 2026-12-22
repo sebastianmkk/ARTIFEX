@@ -9,11 +9,9 @@ import * as credentialVault from "./credential-vault.ts";
 import {
   CREDENTIAL_VAULT_NOTICE,
   buildCreateTaskCredentials,
-  credentialSecretField,
   emptyCredentialRow,
   isCredentialRowEmpty,
-  validCredentialDomain,
-  validCredentialUsername,
+  validCredentialKey,
   validateCredentialRow,
   validateCredentialRows,
 } from "./credential-vault.ts";
@@ -39,63 +37,57 @@ test("empty rows are ignored and invalid non-empty rows block submission", () =>
 
   const rows = [
     emptyCredentialRow(),
-    { ...emptyCredentialRow(), domain: "  App.Example.TEST ", username: " alice ", authType: "basic", secret: "synthetic-pw" },
-    { ...emptyCredentialRow(), domain: "", username: "missing-domain" },
+    { key: "  api_bearer_token ", value: "synthetic-token", description: "Staging API token" },
+    { key: "", value: "missing-key-secret", description: "" },
   ];
   const validation = validateCredentialRows(rows);
   assert.equal(validation.invalid, true);
-  assert.ok(validation.errors[2].domain);
+  assert.ok(validation.errors[2].key);
   const built = buildCreateTaskCredentials(rows);
   assert.equal(built.length, 1, "built credential row count");
-  assert.equal(built[0].domain, "app.example.test", "built credential domain");
-  assert.equal(built[0].username, "alice", "built credential username");
-  assert.equal(built[0].auth_type, "basic", "built credential auth type");
-  assert.equal(built[0].password === "synthetic-pw", true, "built credential payload mismatch");
+  assert.equal(built[0].key, "api_bearer_token", "built credential key");
+  assert.equal(built[0].value === "synthetic-token", true, "built credential value mismatch");
+  assert.equal(built[0].description, "Staging API token", "built credential description");
 });
 
-test("domain and username grammar align with the backend and report field errors", () => {
-  assert.equal(validCredentialDomain("app.example.test:8443"), true);
-  assert.equal(validCredentialDomain("app.example.test"), true);
-  assert.equal(validCredentialDomain("[::1]:8080"), true);
-  assert.equal(validCredentialDomain("2001:db8:0:0:0:0:0:1"), true);
-  assert.equal(validCredentialDomain("::ffff:192.0.2.1"), true);
-  for (const bad of ["https://app.example.test/login", "app.example.test/path", " app.example.test", "app.example.test?x=1", "a:b", "user@app.example.test", "app.example.test\t", "2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0", "1.2.3.4::", "1.2.3.4::1", "[1.2.3.4::]:8080", "2001:db8::1.2.3"]) {
-    assert.equal(validCredentialDomain(bad), false, bad);
-  }
-  assert.equal(validCredentialUsername("alice"), true);
-  for (const bad of ["bad:user", "bad user", "bad\tuser", "bad\nuser", "\u00a0", ""]) {
-    assert.equal(validCredentialUsername(bad), false, bad);
+test("key validation aligns with backend and reports field errors", () => {
+  assert.equal(validCredentialKey("admin_password"), true);
+  assert.equal(validCredentialKey("app.example.test:8443/token"), true);
+  assert.equal(validCredentialKey("AWS Secret Key"), true);
+  for (const bad of ["", " leading", "trailing ", "bad\nkey", "bad\tkey", "bad\u0000key", "a".repeat(257)]) {
+    assert.equal(validCredentialKey(bad), false, JSON.stringify(bad));
   }
   const cases = [
-    { ...emptyCredentialRow(), domain: "https://app.example.test/path", username: "alice" },
-    { ...emptyCredentialRow(), domain: "app.example.test", username: "bad:user" },
-    { ...emptyCredentialRow(), domain: "app.example.test", username: "bad user" },
-    { ...emptyCredentialRow(), domain: "app.example.test:bad", username: "alice" },
-    { ...emptyCredentialRow(), domain: "\t", username: "\t" },
+    { key: "bad\nkey", value: "v", description: "" },
+    { key: "a".repeat(257), value: "v", description: "" },
+    { key: "\t", value: "v", description: "" },
   ];
   cases.forEach((row, index) => {
     const errors = validateCredentialRow(row);
     assert.ok(Object.keys(errors).length > 0, `invalid credential case ${index} was accepted`);
-    assert.ok(errors.domain || errors.username);
+    assert.ok(errors.key);
   });
 });
 
-test("encoded secret payload bounds and duplicate normalized identities block submission", () => {
-  const escaped = "\"".repeat(16380);
+test("value bounds, description bounds, and duplicate normalized keys block submission", () => {
   const tooLarge = validateCredentialRow({
-    ...emptyCredentialRow(), domain: "app.example.test", username: "alice", authType: "basic", secret: escaped,
+    key: "large_secret", value: "x".repeat(32769), description: "",
   });
-  assert.equal(tooLarge.secret, "interface.m2955");
+  assert.equal(tooLarge.value, "interface.m2955");
+  const badDesc = validateCredentialRow({
+    key: "bad_desc", value: "ok", description: "d".repeat(2001),
+  });
+  assert.equal(badDesc.description, "interface.m2954");
   const atLimit = validateCredentialRows([
-    { ...emptyCredentialRow(), domain: "app.example.test", username: "alice", secret: "x".repeat(16) },
+    { key: "valid_key", value: "x".repeat(32768), description: "d".repeat(2000) },
   ]);
   assert.equal(atLimit.invalid, false);
   const duplicates = validateCredentialRows([
-    { ...emptyCredentialRow(), domain: "App.Example.TEST", username: " alice ", secret: "first" },
-    { ...emptyCredentialRow(), domain: " app.example.test ", username: "alice", secret: "second" },
+    { key: " shared_key ", value: "first", description: "" },
+    { key: "shared_key", value: "second", description: "" },
   ]);
   assert.equal(duplicates.invalid, true);
-  assert.equal(duplicates.errors[1].username, "interface.m2958");
+  assert.equal(duplicates.errors[1].key, "interface.m2958");
 });
 
 function jsx(type, props) {
@@ -235,21 +227,20 @@ function mountTsx(sourcePath, { props = {}, api = {}, exportName = "default" } =
   };
 }
 
-test("mounted credentials page performs CRUD, cancel clearing, storage-free secret handling and explicit import replacement", async () => {
-  const calls = { save: [], remove: [], imported: [] };
+test("mounted credentials page performs CRUD, cancel clearing, and storage-free value handling", async () => {
+  const calls = { save: [], remove: [] };
   let rows = [
-    { id: 41, domain: "existing.example.test", username: "alice", auth_type: "basic", has_secret: true, note: "existing", created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
+    { id: 41, key: "existing_api_key", description: "existing", has_value: true, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" },
   ];
   const api = {
     commonCredentials: async () => ({ items: rows, total: rows.length, page: 1, size: 20 }),
-    saveCommonCredential: async (payload) => { calls.save.push(payload); rows = [{ ...rows[0], domain: payload.domain, username: payload.username, auth_type: payload.auth_type, note: payload.note ?? "" }]; return rows[0]; },
+    saveCommonCredential: async (payload) => { calls.save.push(payload); rows = [{ ...rows[0], key: payload.key, description: payload.description ?? "" }]; return rows[0]; },
     deleteCommonCredential: async (id) => { calls.remove.push(id); rows = []; return { deleted: true }; },
-    importLegacyCredentials: async (replace) => { calls.imported.push(replace); return { imported: 1, skipped: 0, conflicts: 0, replaced: 0 }; },
   };
   const mounted = mountTsx("src/app/(main)/function/credentials/page.tsx", { api });
   await mounted.settle();
   let tree = mounted.tree;
-  assert.ok(findNode(tree, (n) => n.props.id === "credential-domain") === null, "dialog inputs stay hidden before opening");
+  assert.ok(findNode(tree, (n) => n.props.id === "credential-key") === null, "dialog inputs stay hidden before opening");
 
   // Add credential: field values stay in component state and save clears them.
   findNode(tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2896")).props.onClick();
@@ -260,51 +251,48 @@ test("mounted credentials page performs CRUD, cancel clearing, storage-free secr
     input.props.onChange({ target: { value } });
     tree = mounted.render();
   };
-  setInput("credential-domain", " New.Example.TEST ");
-  setInput("credential-username", "bob");
-  setInput("credential-secret", "synthetic-create-secret");
-  setInput("credential-note", "note");
+  setInput("credential-key", " new_api_token ");
+  setInput("credential-value", "synthetic-create-secret");
+  setInput("credential-description", "API bearer token");
   const saveButton = findNode(tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2904"));
   await saveButton.props.onClick();
   await mounted.settle();
   const saved = JSON.parse(JSON.stringify(calls.save[0]));
-  assert.equal(saved.domain, "new.example.test", "saved credential domain");
-  assert.equal(saved.username, "bob", "saved credential username");
-  assert.equal(saved.auth_type, "basic", "saved credential auth type");
-  assert.equal(saved.note, "note", "saved credential note");
-  assert.equal(saved.password === "synthetic-create-secret", true, "saved credential payload mismatch");
+  assert.equal(saved.key, "new_api_token", "saved credential key");
+  assert.equal(saved.description, "API bearer token", "saved credential description");
+  assert.equal(saved.value === "synthetic-create-secret", true, "saved credential value mismatch");
   findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2896")).props.onClick();
   mounted.render();
-  assert.equal(findNode(mounted.tree, (n) => n.props.id === "credential-secret").props.value, "");
+  assert.equal(findNode(mounted.tree, (n) => n.props.id === "credential-value").props.value, "");
   findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("common.cancel")).props.onClick();
   mounted.render();
 
-  // Edit with blank secret keeps existing secret field out of payload.
+  // Edit with blank value keeps existing value field out of payload.
   const edit = findNode(mounted.tree, (n) => n.props["aria-label"] === "interface.m2918");
   assert.ok(edit);
   edit.props.onClick();
   await mounted.settle();
-  const secretInput = findNode(mounted.tree, (n) => n.props.id === "credential-secret");
-  assert.equal(secretInput.props.value, "");
+  const valueInput = findNode(mounted.tree, (n) => n.props.id === "credential-value");
+  assert.equal(valueInput.props.value, "");
   const saveEdit = findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2904"));
   await saveEdit.props.onClick();
   await mounted.settle();
   assert.equal(calls.save.length, 2);
-  assert.equal(Object.hasOwn(calls.save[1], "password"), false);
+  assert.equal(Object.hasOwn(calls.save[1], "value"), false);
   assert.equal(calls.save[1].id, 41);
 
-  // Cancel after typing a secret clears it.
+  // Cancel after typing a value clears it.
   findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2896")).props.onClick();
   mounted.render();
-  const cancelSecret = findNode(mounted.tree, (n) => n.props.id === "credential-secret");
-  cancelSecret.props.onChange({ target: { value: "synthetic-cancelled-secret" } });
+  const cancelValue = findNode(mounted.tree, (n) => n.props.id === "credential-value");
+  cancelValue.props.onChange({ target: { value: "synthetic-cancelled-secret" } });
   mounted.render();
   const cancel = findAll(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("common.cancel"))[0];
   cancel.props.onClick();
   mounted.render();
   findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2896")).props.onClick();
   mounted.render();
-  assert.equal(findNode(mounted.tree, (n) => n.props.id === "credential-secret").props.value, "");
+  assert.equal(findNode(mounted.tree, (n) => n.props.id === "credential-value").props.value, "");
   const closeAgain = findAll(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("common.cancel"))[0];
   closeAgain.props.onClick();
   mounted.render();
@@ -317,55 +305,33 @@ test("mounted credentials page performs CRUD, cancel clearing, storage-free secr
   await confirmRemove.props.onClick();
   await mounted.settle();
   assert.deepEqual(calls.remove, [41]);
-
-  // Import requires a dialog choice; default is non-replacing, explicit toggle replaces.
-  findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952")).props.onClick();
-  mounted.render();
-  const importAction = findAll(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952")).at(-1);
-  await importAction.props.onClick();
-  await mounted.settle();
-  assert.deepEqual(calls.imported, [false]);
-  findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952")).props.onClick();
-  mounted.render();
-  const checkbox = findNode(mounted.tree, (n) => typeof n.props.onCheckedChange === "function");
-  assert.equal(checkbox.props.checked, false);
-  checkbox.props.onCheckedChange(true);
-  mounted.render();
-  const replaceImport = findAll(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952")).at(-1);
-  await replaceImport.props.onClick();
-  await mounted.settle();
-  assert.deepEqual(calls.imported, [false, true]);
   assert.ok(!fs.readFileSync(path.resolve("src/app/(main)/function/credentials/page.tsx"), "utf8").includes("localStorage"));
 });
 
 test("mounted credential rows editor emits field edits, removal and field-level errors", () => {
   const changes = [];
   const rows = [
-    { ...emptyCredentialRow(), domain: "app.example.test", username: "alice", secret: "synthetic" },
+    { key: "admin_token", value: "synthetic", description: "desc" },
     { ...emptyCredentialRow() },
   ];
   const mounted = mountTsx("src/components/task-credential-rows.tsx", {
     exportName: "TaskCredentialRowsEditor",
-    props: { rows, errors: { 0: { domain: "interface.m2956" } }, onChange: (next) => changes.push(next) },
+    props: { rows, errors: { 0: { key: "interface.m2956" } }, onChange: (next) => changes.push(next) },
   });
   let tree = mounted.tree;
-  const domainInput = findNode(tree, (n) => n.props.id === "cred-domain-0");
-  domainInput.props.onChange({ target: { value: "fixed.example.test" } });
-  assert.equal(changes.at(-1)[0].domain, "fixed.example.test");
+  const keyInput = findNode(tree, (n) => n.props.id === "cred-key-0");
+  keyInput.props.onChange({ target: { value: "fixed_token" } });
+  assert.equal(changes.at(-1)[0].key, "fixed_token");
   const removeButton = findNode(tree, (n) => n.props["aria-label"] === "interface.m2932");
   removeButton.props.onClick();
   assert.equal(changes.at(-1).length, 1);
-  assert.equal(changes.at(-1)[0].username, "");
-  assert.ok(findNode(tree, (n) => n.props.id === "cred-domain-0"));
+  assert.equal(changes.at(-1)[0].key, "");
+  assert.ok(findNode(tree, (n) => n.props.id === "cred-key-0"));
   const rendered = JSON.stringify(tree);
   assert.ok(rendered.includes("interface.m2956"));
 });
 
-test("auth types map to the right secret field and no persistence API is referenced", () => {
-  assert.equal(credentialSecretField("basic"), "password");
-  assert.equal(credentialSecretField("bearer"), "token");
-  assert.equal(credentialSecretField("cookie"), "cookie");
-  assert.equal(credentialSecretField("other"), "secret");
+test("no browser persistence API is referenced and value input is masked", () => {
   const source = fs.readFileSync(path.resolve("src/lib/credential-vault.ts"), "utf8");
   assert.ok(!source.includes("localStorage"));
   assert.ok(!source.includes("sessionStorage"));
@@ -377,39 +343,11 @@ test("auth types map to the right secret field and no persistence API is referen
 
 test("tool parameter sensitivity policy blocks secret defaults in the generic editor", async () => {
   const policy = await import("./tool-param-policy.ts");
-  assert.equal(policy.isSensitiveToolParam("save_task_credential", "password"), true);
-  assert.equal(policy.isSensitiveToolParam("save_task_credential", "domain"), true);
-  assert.equal(policy.isSensitiveToolParam("list_task_credentials", "domain"), true);
+  assert.equal(policy.isSensitiveToolParam("save_task_credential", "value"), true);
+  assert.equal(policy.isSensitiveToolParam("save_task_credential", "key"), true);
+  assert.equal(policy.isSensitiveToolParam("get_task_credential", "key"), true);
+  assert.equal(policy.isSensitiveToolParam("list_task_credentials", "any"), true);
   assert.equal(policy.isSensitiveToolParam("record_fact", "confidence"), false);
   assert.equal(policy.isSensitiveToolParam("custom_tool", "api_key"), true);
   assert.equal(policy.isSensitiveToolParam("custom_tool", "password"), true);
-});
-
-test("mounted import confirmation scopes replacement and reports kept versus replaced correctly", async () => {
-  const mountImport = async (result) => {
-    const api = {
-      commonCredentials: async () => ({ items: [], total: 0, page: 1, size: 20 }),
-      importLegacyCredentials: async () => ({ ...result }),
-    };
-    const mounted = mountTsx("src/app/(main)/function/credentials/page.tsx", { api });
-    await mounted.settle();
-    const open = findNode(mounted.tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952"));
-    assert.ok(open, "import button missing");
-    open.props.onClick();
-    const tree = mounted.render();
-    const allText = textOf(tree);
-    assert.ok(allText.includes("interface.m2963"), "import confirmation description missing");
-    const actions = findAll(tree, (n) => typeof n.props.onClick === "function" && textOf(n).includes("interface.m2952"));
-    const confirm = actions.at(-1);
-    assert.ok(confirm, "import confirmation action missing");
-    await confirm.props.onClick();
-    await mounted.settle();
-    return mounted.notifications;
-  };
-  const replaced = await mountImport({ imported: 2, skipped: 0, conflicts: 2, replaced: 2 });
-  assert.ok(replaced.success.some((m) => m.includes("interface.m2964") && m.includes("p2=2")), "replacement success message missing");
-  assert.equal(replaced.warning.length, 0, "replacement reported conflicts as kept");
-  const kept = await mountImport({ imported: 1, skipped: 1, conflicts: 1, replaced: 0 });
-  assert.ok(kept.success.some((m) => m.includes("interface.m2953") && m.includes("p0=1") && m.includes("p1=1")), "kept import success message missing");
-  assert.ok(kept.warning.some((m) => m.includes("interface.m2961") && m.includes("p0=1")), "kept conflict count missing");
 });

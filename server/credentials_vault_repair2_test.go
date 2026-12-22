@@ -103,9 +103,9 @@ func TestColdArchiveSameKeyRestoreAndNoMetadataRewrite(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("restore did not consume archive package: %v", err)
 	}
-	entries, err := s.m.pg.CredentialVault().ListTaskCredentialsForAgent(context.Background(), taskID, "amended-same-key-archive.example.test")
-	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "amended-synthetic-secret" {
-		t.Fatalf("restored same-key credential readback count=%d err=%v", len(entries), err)
+	entry, err := s.m.pg.CredentialVault().GetTaskCredentialForAgent(context.Background(), taskID, "amended_same-key-archive")
+	if err != nil || entry.Value != "amended-synthetic-secret" {
+		t.Fatalf("restored same-key credential readback err=%v", err)
 	}
 }
 
@@ -288,23 +288,28 @@ func mutateSchema(t *testing.T, base map[string]any, mutate func(map[string]any)
 func TestCredentialSchemaBypassesAndShapeEnforcement(t *testing.T) {
 	s, token := credentialAPIServer(t)
 	h := s.Handler()
-	for _, key := range []string{"save_task_credential", "list_task_credentials"} {
+	for _, key := range []string{"save_task_credential", "get_task_credential", "list_task_credentials"} {
 		base := seedToolFromCode(t, s, key)
-		field := "domain"
-		if key == "save_task_credential" {
-			field = "password"
-		}
 		badSchemas := map[string]any{
 			"array-root":   []any{map[string]any{"default": "secret-array-root-marker"}},
 			"nested-array": map[string]any{"type": "object", "x_nest": []any{[]any{map[string]any{"default": "secret-nested-array-marker"}}}},
-			"const-field": mutateSchema(t, base, func(m map[string]any) {
+			"arbitrary":    mutateSchema(t, base, func(m map[string]any) { m["properties"].(map[string]any)["extra"] = map[string]any{"type": "string"} }),
+			"non-object":   "not-an-object",
+		}
+		field := ""
+		switch key {
+		case "save_task_credential":
+			field = "value"
+		case "get_task_credential":
+			field = "key"
+		}
+		if field != "" {
+			badSchemas["const-field"] = mutateSchema(t, base, func(m map[string]any) {
 				m["properties"].(map[string]any)[field].(map[string]any)["const"] = "secret-const-marker"
-			}),
-			"examples": mutateSchema(t, base, func(m map[string]any) {
+			})
+			badSchemas["examples"] = mutateSchema(t, base, func(m map[string]any) {
 				m["properties"].(map[string]any)[field].(map[string]any)["examples"] = []any{"secret-examples-marker"}
-			}),
-			"arbitrary":  mutateSchema(t, base, func(m map[string]any) { m["properties"].(map[string]any)["extra"] = map[string]any{"type": "string"} }),
-			"non-object": "not-an-object",
+			})
 		}
 		for name, bad := range badSchemas {
 			body, _ := json.Marshal(map[string]any{"description": "fixture", "schema": bad, "agents": []string{"worker"}, "enabled": true})
@@ -320,23 +325,26 @@ func TestCredentialSchemaBypassesAndShapeEnforcement(t *testing.T) {
 				t.Fatalf("%s %s persisted marker: %s", key, name, stored.Schema)
 			}
 		}
-		edited := mutateSchema(t, base, func(m map[string]any) {
-			m["properties"].(map[string]any)[field].(map[string]any)["description"] = "operator edited description"
-		})
-		body, _ := json.Marshal(map[string]any{"description": "fixture", "schema": edited, "agents": []string{"worker"}, "enabled": true})
-		w := keyRequest(t, h, "PUT", "/api/tools/"+key, token, string(body))
-		if w.Code != http.StatusOK {
-			t.Fatalf("%s description edit status=%d body=%s", key, w.Code, w.Body.String())
-		}
-		stored, err := s.m.pg.GetTool(key)
-		if err != nil || stored == nil || !strings.Contains(string(stored.Schema), "operator edited description") {
-			t.Fatalf("%s description edit not stored: %v", key, err)
+		if field != "" {
+			edited := mutateSchema(t, base, func(m map[string]any) {
+				m["properties"].(map[string]any)[field].(map[string]any)["description"] = "operator edited description"
+			})
+			body, _ := json.Marshal(map[string]any{"description": "fixture", "schema": edited, "agents": []string{"worker"}, "enabled": true})
+			w := keyRequest(t, h, "PUT", "/api/tools/"+key, token, string(body))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s description edit status=%d body=%s", key, w.Code, w.Body.String())
+			}
+			stored, err := s.m.pg.GetTool(key)
+			if err != nil || stored == nil || !strings.Contains(string(stored.Schema), "operator edited description") {
+				t.Fatalf("%s description edit not stored: %v", key, err)
+			}
 		}
 	}
 	// Projection of polluted stored rows with array/nested-array schemas must
 	// return the canonical object shape without any markers.
 	for name, raw := range map[string]string{
 		"save_task_credential":  `[{"default":"secret-stored-array-marker"}]`,
+		"get_task_credential":   `{"type":"object","x_nest":[[{"default":"secret-stored-nested-marker"}]]}`,
 		"list_task_credentials": `{"type":"object","x_nest":[[{"default":"secret-stored-nested-marker"}]]}`,
 	} {
 		if _, err := s.m.pg.Exec(`UPDATE tools SET schema=$2::jsonb WHERE key=$1`, name, raw); err != nil {

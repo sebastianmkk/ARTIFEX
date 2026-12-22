@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -30,8 +31,7 @@ type coldCredentialArchive struct {
 
 type coldCredentialRow struct {
 	TaskID     int64
-	Domain     string
-	Username   string
+	Key        string
 	Origin     string
 	Source     string
 	Ciphertext string
@@ -221,29 +221,24 @@ func coldCredentialRowsFrom(rawRows []map[string]any, expectedTaskID int64, mani
 		if !ok || taskID <= 0 || taskID != expectedTaskID || taskID != manifestTaskID {
 			return nil, ErrCredentialVaultKey
 		}
-		domain, _ := row["domain"].(string)
-		username, _ := row["username"].(string)
+		key, _ := row["key"].(string)
 		origin, _ := row["origin"].(string)
 		source, _ := row["source"].(string)
 		ciphertext, _ := row["secret_ciphertext"].(string)
-		if err := validateColdIdentity(domain, username, origin, source, ciphertext); err != nil {
+		if err := validateColdIdentity(key, origin, source, ciphertext); err != nil {
 			return nil, err
 		}
 		out = append(out, coldCredentialRow{
-			TaskID: taskID, Domain: domain, Username: username,
+			TaskID: taskID, Key: key,
 			Origin: origin, Source: source, Ciphertext: ciphertext,
 		})
 	}
 	return out, nil
 }
 
-func validateColdIdentity(domain, username, origin, source, ciphertext string) error {
-	normDomain, err := normalizeCredentialDomain(domain)
-	if err != nil || normDomain != domain {
-		return ErrCredentialVaultKey
-	}
-	normUsername, err := normalizeCredentialUsername(username)
-	if err != nil || normUsername != username {
+func validateColdIdentity(key, origin, source, ciphertext string) error {
+	normKey, err := normalizeCredentialKey(key)
+	if err != nil || normKey != key {
 		return ErrCredentialVaultKey
 	}
 	if (origin != "task" && origin != "common") || (source != "user" && source != "agent") {
@@ -253,7 +248,7 @@ func validateColdIdentity(domain, username, origin, source, ciphertext string) e
 		return ErrCredentialVaultKey
 	}
 	if ciphertext == "" {
-		if origin == "common" {
+		if origin == "common" || (origin == "task" && source == "agent") {
 			return ErrCredentialVaultKey
 		}
 		return nil
@@ -468,8 +463,9 @@ func (v *CredentialVault) verifyColdPackages(ctx context.Context) error {
 			if row.Ciphertext == "" {
 				continue
 			}
-			aad := taskCredentialAAD(pkg.Archive.TaskID, row.Domain, row.Username)
-			if _, err := openSecret(v.keys.active, aad, row.Ciphertext); err != nil {
+			aad := taskCredentialAAD(pkg.Archive.TaskID, row.Key)
+			plaintext, err := openSecret(v.keys.active, aad, row.Ciphertext)
+			if err != nil || len(plaintext) == 0 || len(plaintext) > CredentialValueMax || !utf8.Valid(plaintext) {
 				return ErrCredentialKeyMismatch
 			}
 		}
