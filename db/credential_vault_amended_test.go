@@ -405,12 +405,22 @@ func TestCredentialIdentityGrammarAlignedAcrossGoAndSQL(t *testing.T) {
 			t.Fatalf("SQL rejected valid domain %q: %v", good, err)
 		}
 	}
-	for _, bad := range []string{"2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0"} {
+	badDomains := []string{"2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0",
+		"1.2.3.4::", "1.2.3.4::1", "[1.2.3.4::]:8080", "2001:db8::1.2.3"}
+	task, err := d.CreateTaskWithOptions("identity parity", "sql identity fixture", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := task.ID
+	for _, bad := range badDomains {
 		if _, err := normalizeCredentialDomain(bad); !errors.Is(err, ErrCredentialInvalid) {
 			t.Fatalf("Go accepted invalid domain %q: %v", bad, err)
 		}
 		if _, err := d.Exec(`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES($1,$2,$3)`, bad, "user", "enc:v1:AAAA"); err == nil {
-			t.Fatalf("SQL accepted invalid domain %q", bad)
+			t.Fatalf("SQL common_credentials accepted invalid domain %q", bad)
+		}
+		if _, err := d.Exec(`INSERT INTO task_credentials(task_id,domain,username,origin,source,secret_ciphertext) VALUES($1,$2,'user','task','user','enc:v1:AAAA')`, taskID, bad); err == nil {
+			t.Fatalf("SQL task_credentials accepted invalid domain %q", bad)
 		}
 	}
 	if _, err := d.Exec(`INSERT INTO common_credentials(domain,username,secret_ciphertext) VALUES('nbsp.example.test',$1,'enc:v1:AAAA')`, "\u00a0"); err == nil {

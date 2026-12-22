@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/tar"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -634,6 +635,29 @@ func recoverTaskArchiveStages(dataDir string, pg *pgdb.DB) error {
 	return errors.Join(errs...)
 }
 
+func ownedArchiveBaseName(base string) bool {
+	if !strings.HasPrefix(base, "task-") {
+		return false
+	}
+	if strings.HasSuffix(base, ".tar.zst") {
+		return true
+	}
+	idx := strings.LastIndex(base, ".deleting-")
+	if idx <= 0 || !strings.HasSuffix(base[:idx], ".tar.zst") {
+		return false
+	}
+	suffix := base[idx+len(".deleting-"):]
+	if suffix == "" {
+		return false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func isOwnedArchiveTempName(name string) bool {
 	if !strings.HasPrefix(name, ".") {
 		return false
@@ -644,18 +668,13 @@ func isOwnedArchiveTempName(name string) bool {
 		return false
 	}
 	base = base[:idx]
-	if !strings.HasSuffix(base, ".tar.zst") {
-		return false
-	}
-	if strings.HasPrefix(base, "task-") {
-		return true
-	}
-	return false
+	return ownedArchiveBaseName(base)
 }
 
 func purgeTaskArchiveOwnedRemnants(f *taskArchiveFS, archivePath string, archiveID int64) error {
 	dir := filepath.Dir(archivePath)
 	base := filepath.Base(archivePath)
+	stagedName := base + fmt.Sprintf(".deleting-%d", archiveID)
 	entries, err := f.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil
@@ -663,16 +682,24 @@ func purgeTaskArchiveOwnedRemnants(f *taskArchiveFS, archivePath string, archive
 	if err != nil {
 		return err
 	}
+	protected, err := pgdb.RotationJournalTempPaths(f.dir)
+	if err != nil {
+		return err
+	}
 	prefix := "." + base + ".rotating-"
+	stagedPrefix := "." + stagedName + ".rotating-"
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, prefix) {
+		if !strings.HasPrefix(name, prefix) && !strings.HasPrefix(name, stagedPrefix) {
 			continue
 		}
 		full := filepath.Join(dir, name)
+		if protected[filepath.Clean(full)] {
+			continue
+		}
 		if err := f.check(full); err != nil {
 			return err
 		}
@@ -705,16 +732,36 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 		return err
 	}
 	var errs []error
+	vaultEnabled := pg.GetBool(pgdb.SettingCredentialVaultEnabled, false)
+	var protectedTempPaths map[string]bool
+	if vaultEnabled {
+		protectedTempPaths, err = pgdb.RotationJournalTempPaths(f.dir)
+		if err != nil {
+			errs = append(errs, err)
+			protectedTempPaths = nil
+		}
+	}
+	pendingPurgeIDs, purgeErr := pg.PendingTaskArchivePurgeIDs(context.Background())
+	if purgeErr != nil {
+		errs = append(errs, purgeErr)
+	} else if pendingPurgeIDs == nil {
+		pendingPurgeIDs = map[int64]bool{}
+	}
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") && strings.Contains(name, ".rotating-") {
-			if isOwnedArchiveTempName(name) {
-				if err := removeTaskArchiveFile(f, filepath.Join(root, name)); err != nil && !os.IsNotExist(err) {
-					errs = append(errs, err)
-				}
+			if !vaultEnabled || protectedTempPaths == nil || !isOwnedArchiveTempName(name) {
+				continue
+			}
+			full := filepath.Join(root, name)
+			if protectedTempPaths[filepath.Clean(full)] {
+				continue
+			}
+			if err := removeTaskArchivePackageConfirmed(f, full); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
 			}
 			continue
 		}
@@ -738,6 +785,10 @@ func recoverTaskArchiveDeletePackages(dataDir string, pg *pgdb.DB) error {
 		archive, err := pg.GetTaskArchive(archiveID)
 		if err != nil {
 			errs = append(errs, err)
+			continue
+		}
+		if archive == nil && pendingPurgeIDs[archiveID] {
+			// A committed deletion's pending-purge row owns cleanup and retry.
 			continue
 		}
 		if isRecovery {

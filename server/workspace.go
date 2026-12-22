@@ -70,18 +70,14 @@ func (s *Server) isProtectedKeyPath(abs string) bool {
 			return true
 		}
 	}
-	for _, candidate := range []string{keyRoot, filepath.Join(keyRoot, "secret.key")} {
-		info, statErr := os.Stat(candidate)
-		if statErr != nil {
-			continue
-		}
-		if target, targetErr := os.Stat(abs); targetErr == nil && os.SameFile(info, target) {
+	keyInfos := credentialKeyObjectInfos(base)
+	targets := []string{abs}
+	if resolved != "" {
+		targets = append(targets, resolved)
+	}
+	for _, candidate := range targets {
+		if target, targetErr := os.Stat(candidate); targetErr == nil && isCredentialKeyAlias(target, keyInfos) {
 			return true
-		}
-		if resolved != "" {
-			if target, targetErr := os.Stat(resolved); targetErr == nil && os.SameFile(info, target) {
-				return true
-			}
 		}
 	}
 	return false

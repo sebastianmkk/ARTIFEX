@@ -86,14 +86,14 @@ function validIPv6(value: string): boolean {
   if (!/^[0-9a-f:.]+$/.test(value)) return false;
   const halves = value.split("::");
   if (halves.length > 2) return false;
-  const countGroups = (part: string): number | null => {
+  const countGroups = (part: string, allowIPv4Tail: boolean): number | null => {
     if (part === "") return 0;
     const groups = part.split(":");
     let count = 0;
     for (let i = 0; i < groups.length; i++) {
       const group = groups[i];
       if (i === groups.length - 1 && group.includes(".")) {
-        if (!validIPv4(group)) return null;
+        if (!allowIPv4Tail || !validIPv4(group)) return null;
         count += 2;
         continue;
       }
@@ -102,8 +102,8 @@ function validIPv6(value: string): boolean {
     }
     return count;
   };
-  const left = countGroups(halves[0]);
-  const right = halves.length === 2 ? countGroups(halves[1]) : 0;
+  const left = countGroups(halves[0], halves.length === 1);
+  const right = halves.length === 2 ? countGroups(halves[1], true) : 0;
   if (left === null || right === null) return false;
   const total = left + right;
   return halves.length === 2 ? total < 8 : total === 8;

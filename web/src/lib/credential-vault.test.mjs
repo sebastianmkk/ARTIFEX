@@ -59,7 +59,7 @@ test("domain and username grammar align with the backend and report field errors
   assert.equal(validCredentialDomain("[::1]:8080"), true);
   assert.equal(validCredentialDomain("2001:db8:0:0:0:0:0:1"), true);
   assert.equal(validCredentialDomain("::ffff:192.0.2.1"), true);
-  for (const bad of ["https://app.example.test/login", "app.example.test/path", " app.example.test", "app.example.test?x=1", "a:b", "user@app.example.test", "app.example.test\t", "2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0"]) {
+  for (const bad of ["https://app.example.test/login", "app.example.test/path", " app.example.test", "app.example.test?x=1", "a:b", "user@app.example.test", "app.example.test\t", "2001:db8::1::2", "bad_host!:8443", "app.example.test:08443", "app.example.test:0", "1.2.3.4::", "1.2.3.4::1", "[1.2.3.4::]:8080", "2001:db8::1.2.3"]) {
     assert.equal(validCredentialDomain(bad), false, bad);
   }
   assert.equal(validCredentialUsername("alice"), true);

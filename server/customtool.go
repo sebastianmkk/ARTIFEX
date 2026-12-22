@@ -21,9 +21,10 @@ import (
 
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/sebastian93921/artifex/agent"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/sandbox"
-	"github.com/sebastian93921/artifex/agent"
+	"github.com/sebastian93921/artifex/toolpolicy"
 )
 
 // Custom tool executors. Rows with system=false are dispatched by kind:
@@ -77,6 +78,10 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		Key: req.Key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
 	}); err != nil {
+		if errors.Is(err, toolpolicy.ErrSecretDefault) {
+			writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Secret parameters cannot have default values"))
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
@@ -115,6 +120,10 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
 	}); err != nil {
+		if errors.Is(err, toolpolicy.ErrSecretDefault) {
+			writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Secret parameters cannot have default values"))
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}

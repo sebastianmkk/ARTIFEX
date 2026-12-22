@@ -240,10 +240,17 @@ func TestCredentialWorkspaceKeyAliasesProtected(t *testing.T) {
 	if err := os.Link(filepath.Join(keysDir, "secret.key"), filepath.Join(base, "hard-key")); err != nil {
 		t.Fatal(err)
 	}
+	rotationJournal := filepath.Join(keysDir, "rotation-999.json")
+	if err := os.WriteFile(rotationJournal, []byte(`{"fixture":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(rotationJournal, filepath.Join(base, "hard-rotation")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(base, "ordinary.txt"), []byte("ordinary workspace file"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{"alias-key", "alias-keys", "alias-keys/secret.key", "hard-key", "keys", "keys/secret.key"} {
+	for _, rel := range []string{"alias-key", "alias-keys", "alias-keys/secret.key", "hard-key", "hard-rotation", "keys", "keys/secret.key", "keys/rotation-999.json"} {
 		if _, ok := s.wsResolve(rel); ok {
 			t.Fatalf("workspace resolved protected key alias %q", rel)
 		}
@@ -276,7 +283,7 @@ func TestCredentialWorkspaceKeyAliasesProtected(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("workspace list status=%d", listRec.Code)
 	}
-	for _, hidden := range []string{"alias-key", "alias-keys", "hard-key", "keys"} {
+	for _, hidden := range []string{"alias-key", "alias-keys", "hard-key", "hard-rotation", "keys"} {
 		if strings.Contains(listRec.Body.String(), `"name":"`+hidden+`"`) {
 			t.Fatalf("workspace list exposed protected key alias %q", hidden)
 		}

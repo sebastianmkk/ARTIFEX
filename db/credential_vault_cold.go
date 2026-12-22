@@ -65,6 +65,7 @@ type coldPackageRecord struct {
 	EncryptedRows  int
 	PendingJournal *coldRotationJournal
 	Restored       bool
+	PurgeOnly      bool
 }
 
 func (v *CredentialVault) openColdFS() (*vaultFS, error) {
@@ -124,24 +125,39 @@ func resolveColdPackagePathFS(f *vaultFS, a coldCredentialArchive) (string, bool
 	if !pathUnderDir(archiveRoot, a.ArchivePath) {
 		return "", false, ErrCredentialVaultKey
 	}
-	var found string
-	for _, candidate := range []string{a.ArchivePath, fmt.Sprintf("%s.deleting-%d", a.ArchivePath, a.ID)} {
-		info, err := f.Lstat(candidate)
-		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-				return "", false, ErrCredentialVaultKey
-			}
-			if found != "" {
-				return "", false, ErrCredentialVaultKey
-			}
-			found = candidate
+	staged := fmt.Sprintf("%s.deleting-%d", a.ArchivePath, a.ID)
+	recovery := staged + ".recovery"
+	type candidate struct {
+		path string
+		info os.FileInfo
+	}
+	var found []candidate
+	for _, path := range []string{a.ArchivePath, staged, recovery} {
+		info, err := f.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
 			return "", false, err
 		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", false, ErrCredentialVaultKey
+		}
+		found = append(found, candidate{path: path, info: info})
 	}
-	return found, found != "", nil
+	switch len(found) {
+	case 0:
+		return "", false, nil
+	case 1:
+		return found[0].path, true, nil
+	case 2:
+		// Only a package and its recovery hard link may coexist, and only when
+		// both names still reference the same file.
+		if found[1].path == recovery && os.SameFile(found[0].info, found[1].info) {
+			return found[0].path, true, nil
+		}
+	}
+	return "", false, ErrCredentialVaultKey
 }
 
 func pathUnderDir(base, target string) bool {
@@ -350,9 +366,36 @@ func (v *CredentialVault) inventoryColdPackages(ctx context.Context) ([]coldPack
 	if err != nil {
 		return nil, err
 	}
-	out := make([]coldPackageRecord, 0, len(archives))
+	purges, err := v.pendingPurges(ctx)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]coldPackageRecord, 0, len(archives)+len(purges))
+	seenArchives := make(map[int64]bool, len(archives))
 	for _, archive := range archives {
-		rec := coldPackageRecord{Archive: archive}
+		seenArchives[archive.ID] = true
+		items = append(items, coldPackageRecord{Archive: archive})
+	}
+	for _, purge := range purges {
+		if seenArchives[purge.ArchiveID] {
+			continue
+		}
+		items = append(items, coldPackageRecord{
+			Archive: coldCredentialArchive{
+				ID:             purge.ArchiveID,
+				TaskID:         purge.TaskID,
+				State:          DeleteQueued,
+				ArchivePath:    purge.ArchivePath,
+				SHA256:         purge.SHA256,
+				CompressedSize: purge.CompressedSize,
+				DataCounts:     purge.DataCounts,
+			},
+			PurgeOnly: true,
+		})
+	}
+	out := make([]coldPackageRecord, 0, len(items))
+	for _, rec := range items {
+		archive := rec.Archive
 		if coldArchiveRestoring(archive.State) {
 			restored, err := v.taskRestored(ctx, archive.ID, archive.TaskID)
 			if err != nil {
@@ -388,8 +431,20 @@ func (v *CredentialVault) inventoryColdPackages(ctx context.Context) ([]coldPack
 		if err != nil {
 			return nil, err
 		}
-		if archive.CompressedSize > 0 && info.Size() != archive.CompressedSize {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil, ErrCredentialVaultKey
+		}
+		journal, hasJournal, err := v.readColdJournal(f, archive.ID)
+		if err != nil {
+			return nil, err
+		}
+		if hasJournal {
+			journalPath := filepath.Clean(journal.Path)
+			stagedPath := filepath.Clean(fmt.Sprintf("%s.deleting-%d", archive.ArchivePath, archive.ID))
+			if journalPath != filepath.Clean(archive.ArchivePath) && journalPath != stagedPath {
+				return nil, ErrCredentialVaultKey
+			}
+			rec.PendingJournal = journal
 		}
 		manifestRaw, rawRows, snapshot, err := readColdManifestFS(f, path)
 		if err != nil {
@@ -425,16 +480,6 @@ func (v *CredentialVault) inventoryColdPackages(ctx context.Context) ([]coldPack
 				rec.EncryptedRows++
 			}
 		}
-		journal, hasJournal, err := v.readColdJournal(f, archive.ID)
-		if err != nil {
-			return nil, err
-		}
-		if hasJournal {
-			if journal.Path != path {
-				return nil, ErrCredentialVaultKey
-			}
-			rec.PendingJournal = journal
-		}
 		actualSHA, err := fileSHA256FS(f, path)
 		if err != nil {
 			return nil, err
@@ -444,19 +489,19 @@ func (v *CredentialVault) inventoryColdPackages(ctx context.Context) ([]coldPack
 			return nil, ErrCredentialVaultKey
 		}
 		if hasJournal {
-			if shaMatches(actualSHA, journal.OldSHA) && info.Size() == journal.OldCompressed {
-				if journal.OldSHA != "" && !shaMatches(allowedSHA, journal.OldSHA) && !shaMatches(allowedSHA, journal.NewSHA) {
-					return nil, ErrCredentialVaultKey
-				}
-			} else if shaMatches(actualSHA, journal.NewSHA) && info.Size() == journal.NewCompressed {
-				if !shaMatches(allowedSHA, journal.OldSHA) && !shaMatches(allowedSHA, journal.NewSHA) {
-					return nil, ErrCredentialVaultKey
-				}
-			} else {
+			oldMatch := shaMatches(actualSHA, journal.OldSHA) && info.Size() == journal.OldCompressed
+			newMatch := shaMatches(actualSHA, journal.NewSHA) && info.Size() == journal.NewCompressed
+			if (!oldMatch && !newMatch) ||
+				(!shaMatches(allowedSHA, journal.OldSHA) && !shaMatches(allowedSHA, journal.NewSHA)) {
 				return nil, ErrCredentialVaultKey
 			}
-		} else if !shaMatches(actualSHA, allowedSHA) {
-			return nil, ErrCredentialVaultKey
+		} else {
+			if archive.CompressedSize > 0 && info.Size() != archive.CompressedSize {
+				return nil, ErrCredentialVaultKey
+			}
+			if !shaMatches(actualSHA, allowedSHA) {
+				return nil, ErrCredentialVaultKey
+			}
 		}
 		rec.ActualSHA = actualSHA
 		out = append(out, rec)
@@ -528,7 +573,7 @@ func (v *CredentialVault) rotateColdPackages(ctx context.Context, stats *Credent
 		return err
 	}
 	for _, pkg := range packages {
-		if !pkg.Exists || pkg.Restored {
+		if !pkg.Exists || pkg.Restored || pkg.PurgeOnly {
 			continue
 		}
 		if err := v.rotateColdPackage(ctx, pkg, stats); err != nil {
@@ -621,20 +666,42 @@ func (v *CredentialVault) replaceColdPackage(ctx context.Context, pkg coldPackag
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return ErrCredentialVaultKey
 	}
-	if archive.CompressedSize > 0 && info.Size() != archive.CompressedSize {
-		return ErrCredentialVaultKey
+	pendingJournal := pkg.PendingJournal
+	if pendingJournal == nil {
+		readJournal, hasJournal, err := v.readColdJournal(f, archive.ID)
+		if err != nil {
+			return err
+		}
+		if hasJournal {
+			pendingJournal = readJournal
+		}
+	}
+	if pendingJournal != nil {
+		journalPath := filepath.Clean(pendingJournal.Path)
+		stagedPath := filepath.Clean(fmt.Sprintf("%s.deleting-%d", archive.ArchivePath, archive.ID))
+		if journalPath != filepath.Clean(archive.ArchivePath) && journalPath != stagedPath {
+			return ErrCredentialVaultKey
+		}
 	}
 	actualSHA, err := fileSHA256FS(f, path)
 	if err != nil {
 		return err
 	}
 	allowedSHA := strings.ToLower(strings.TrimSpace(archive.SHA256))
-	if pkg.PendingJournal != nil {
-		if !shaMatches(actualSHA, pkg.PendingJournal.OldSHA) && !shaMatches(actualSHA, pkg.PendingJournal.NewSHA) {
+	if pendingJournal != nil {
+		oldMatch := shaMatches(actualSHA, pendingJournal.OldSHA) && info.Size() == pendingJournal.OldCompressed
+		newMatch := shaMatches(actualSHA, pendingJournal.NewSHA) && info.Size() == pendingJournal.NewCompressed
+		if (!oldMatch && !newMatch) ||
+			(allowedSHA != "" && !shaMatches(allowedSHA, pendingJournal.OldSHA) && !shaMatches(allowedSHA, pendingJournal.NewSHA)) {
 			return ErrCredentialVaultKey
 		}
-	} else if !shaMatches(actualSHA, allowedSHA) {
-		return ErrCredentialVaultKey
+	} else {
+		if archive.CompressedSize > 0 && info.Size() != archive.CompressedSize {
+			return ErrCredentialVaultKey
+		}
+		if !shaMatches(actualSHA, allowedSHA) {
+			return ErrCredentialVaultKey
+		}
 	}
 	dir := filepath.Dir(path)
 	base := filepath.Base(path)
@@ -771,8 +838,12 @@ func (v *CredentialVault) replaceColdPackage(ctx context.Context, pkg coldPackag
 		return err
 	}
 	cleanup = false
+	dbSHA := allowedSHA
+	if dbSHA == "" {
+		dbSHA = actualSHA
+	}
 	res, err := v.db.ExecContext(ctx, `UPDATE task_archives SET sha256=$2, original_size=$3, compressed_size=$4
-WHERE id=$1 AND archive_path=$5 AND sha256=$6`, archive.ID, newSHAExpected, newOriginal, newInfo.Size(), archive.ArchivePath, actualSHA)
+WHERE id=$1 AND archive_path=$5 AND sha256=$6`, archive.ID, newSHAExpected, newOriginal, newInfo.Size(), archive.ArchivePath, dbSHA)
 	if err != nil {
 		return err
 	}
@@ -965,15 +1036,43 @@ WHERE id=$1 AND archive_path=$5 AND (sha256=$6 OR sha256=$2)`, archiveID, journa
 	return v.reconcileColdTempFiles(ctx, f)
 }
 
+func ownedColdTempBase(base string) bool {
+	if !strings.HasPrefix(base, "task-") {
+		return false
+	}
+	if strings.HasSuffix(base, ".tar.zst") {
+		return true
+	}
+	idx := strings.LastIndex(base, ".deleting-")
+	if idx <= 0 || !strings.HasSuffix(base[:idx], ".tar.zst") {
+		return false
+	}
+	suffix := base[idx+len(".deleting-"):]
+	if suffix == "" {
+		return false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // reconcileColdTempFiles removes owned rotation temp files left before a
 // journal was written. Only exact `.<archive-base>.rotating-*` names under the
-// managed archive directory are touched.
+// managed archive directory are touched, and temps still referenced by an
+// existing rotation journal are preserved.
 func (v *CredentialVault) reconcileColdTempFiles(ctx context.Context, f *vaultFS) error {
 	root := filepath.Join(f.dir, "archives", "tasks")
 	entries, err := f.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	protected, err := v.rotationJournalTemps(f)
 	if err != nil {
 		return err
 	}
@@ -992,9 +1091,6 @@ func (v *CredentialVault) reconcileColdTempFiles(ctx context.Context, f *vaultFS
 			continue
 		}
 		base = base[:idx]
-		if !strings.HasSuffix(base, ".tar.zst") {
-			continue
-		}
 		owned := false
 		for _, archive := range archives {
 			archiveBase := filepath.Base(archive.ArchivePath)
@@ -1005,12 +1101,15 @@ func (v *CredentialVault) reconcileColdTempFiles(ctx context.Context, f *vaultFS
 		}
 		if !owned {
 			// Named like an owned task archive package even when its row is gone.
-			owned = strings.HasPrefix(base, "task-") && strings.HasSuffix(base, ".tar.zst")
+			owned = ownedColdTempBase(base)
 		}
 		if !owned {
 			continue
 		}
 		full := filepath.Join(root, name)
+		if protected[filepath.Clean(full)] {
+			continue
+		}
 		info, err := f.Lstat(full)
 		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			continue
@@ -1040,23 +1139,28 @@ func (v *CredentialVault) purgeColdRemnantsForArchive(ctx context.Context, archi
 		return err
 	}
 	base := filepath.Base(archivePath)
+	stagedName := base + fmt.Sprintf(".deleting-%d", archiveID)
 	prefix := "." + base + ".rotating-"
+	stagedPrefix := "." + stagedName + ".rotating-"
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		stagedName := base + fmt.Sprintf(".deleting-%d", archiveID)
-		if strings.HasPrefix(entry.Name(), prefix) || entry.Name() == stagedName || entry.Name() == stagedName+".recovery" {
-			info, err := f.Lstat(filepath.Join(filepath.Dir(archivePath), entry.Name()))
-			if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			if err := f.Remove(filepath.Join(filepath.Dir(archivePath), entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) && !strings.HasPrefix(name, stagedPrefix) &&
+			name != stagedName && name != stagedName+".recovery" {
+			continue
+		}
+		full := filepath.Join(filepath.Dir(archivePath), name)
+		info, err := f.Lstat(full)
+		if err != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := f.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
-	return nil
+	return v.clearRotationJournalFS(f, archiveID)
 }
 
 // PurgeColdRemnants removes owned rotation/delete remnants for one archive.

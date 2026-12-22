@@ -1633,10 +1633,14 @@ CREATE TABLE IF NOT EXISTS common_credentials (
             OR (domain ~ '^\[[0-9a-f:.]+\]:[1-9][0-9]{0,4}$'
                 AND substring(domain from '([0-9]+)$')::int BETWEEN 1 AND 65535
                 AND substring(domain from '^\[([^]]+)\]') ~ ':'
-                AND try_inet(substring(domain from '^\[([^]]+)\]')) IS NOT NULL)
+                AND try_inet(substring(domain from '^\[([^]]+)\]')) IS NOT NULL
+                AND (position('.' in substring(domain from '^\[([^]]+)\]')) = 0
+                    OR substring(domain from '^\[([^]]+)\]') ~ '(:|^)(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'))
             OR (domain ~ '^[a-z0-9][a-z0-9._-]*:[1-9][0-9]{0,4}$'
                 AND substring(domain from '([0-9]+)$')::int BETWEEN 1 AND 65535)
-            OR (domain ~ '^[0-9a-f:.]+$' AND position(':' in domain) > 0 AND try_inet(domain) IS NOT NULL)
+            OR (domain ~ '^[0-9a-f:.]+$' AND position(':' in domain) > 0 AND try_inet(domain) IS NOT NULL
+                AND (position('.' in domain) = 0
+                    OR domain ~ '(:|^)(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'))
         )
     ),
     CONSTRAINT common_credentials_username_bounds CHECK (
@@ -1686,10 +1690,14 @@ CREATE TABLE IF NOT EXISTS task_credentials (
             OR (domain ~ '^\[[0-9a-f:.]+\]:[1-9][0-9]{0,4}$'
                 AND substring(domain from '([0-9]+)$')::int BETWEEN 1 AND 65535
                 AND substring(domain from '^\[([^]]+)\]') ~ ':'
-                AND try_inet(substring(domain from '^\[([^]]+)\]')) IS NOT NULL)
+                AND try_inet(substring(domain from '^\[([^]]+)\]')) IS NOT NULL
+                AND (position('.' in substring(domain from '^\[([^]]+)\]')) = 0
+                    OR substring(domain from '^\[([^]]+)\]') ~ '(:|^)(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'))
             OR (domain ~ '^[a-z0-9][a-z0-9._-]*:[1-9][0-9]{0,4}$'
                 AND substring(domain from '([0-9]+)$')::int BETWEEN 1 AND 65535)
-            OR (domain ~ '^[0-9a-f:.]+$' AND position(':' in domain) > 0 AND try_inet(domain) IS NOT NULL)
+            OR (domain ~ '^[0-9a-f:.]+$' AND position(':' in domain) > 0 AND try_inet(domain) IS NOT NULL
+                AND (position('.' in domain) = 0
+                    OR domain ~ '(:|^)(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$'))
         )
     ),
     CONSTRAINT task_credentials_username_bounds CHECK (
@@ -1723,3 +1731,16 @@ CREATE INDEX IF NOT EXISTS idx_task_credentials_task_domain ON task_credentials(
 DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
 CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Pending final-delete purge outbox: inserted in the same transaction that
+-- removes tasks/task_archives so unconfirmed payload removal is retried until
+-- every owned archive artifact is confirmed gone.
+CREATE TABLE IF NOT EXISTS task_archive_purges (
+    archive_id      BIGINT PRIMARY KEY,
+    task_id         BIGINT NOT NULL,
+    archive_path    TEXT NOT NULL,
+    sha256          TEXT NOT NULL DEFAULT '',
+    compressed_size BIGINT NOT NULL DEFAULT 0,
+    data_counts     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);

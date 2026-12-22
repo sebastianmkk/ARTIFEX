@@ -53,8 +53,14 @@ func (s *Server) startTaskArchiveWorker() {
 		if err := s.m.pg.RecoverTaskArchiveJobs(); err != nil {
 			return err
 		}
-		return errors.Join(recoverTaskArchiveStages(s.m.dir, s.m.pg),
-			recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg), recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg))
+		if err := errors.Join(recoverTaskArchiveStages(s.m.dir, s.m.pg),
+			recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg), recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg)); err != nil {
+			return err
+		}
+		if purgeErr := s.drainTaskArchivePurgesLocked(); purgeErr != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] pending purge retry deferred: %v"), purgeErr)
+		}
+		return nil
 	})
 	if err != nil || !locked {
 		log.Printf("[task-archive] worker and retention disabled: startup recovery incomplete or another process owns archive worker (lock=%v): %v", locked, err)
@@ -94,7 +100,11 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	_, err := s.m.pg.WithTaskArchiveWorkerLock(s.ctx, s.runClaimedTaskArchiveJob)
+	_, err := s.m.pg.WithTaskArchiveWorkerLock(s.ctx, func() error {
+		purgeErr := s.drainTaskArchivePurgesLocked()
+		jobErr := s.runClaimedTaskArchiveJob()
+		return errors.Join(purgeErr, jobErr)
+	})
 	return err
 }
 
@@ -582,7 +592,8 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 		}
 		return purgeTaskArchiveOwnedRemnants(f, job.ArchivePath, job.ID)
 	}
-	if err := s.m.pg.DeleteTaskArchiveStubWithCleanup(job.ID, cleanup); err != nil {
+	purge, err := s.m.pg.DeleteTaskArchiveStubWithPurge(job.ID, cleanup)
+	if err != nil {
 		if moved {
 			restoreErr := error(nil)
 			if _, statErr := f.Lstat(staged); statErr == nil {
@@ -601,17 +612,12 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	committed = true
-	if moved {
-		if err := removeTaskArchivePackageConfirmed(f, recovery); err != nil {
-			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] archive %d leftover recovery copy: %v"), job.ID, err)
-		}
-	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
-	return nil
+	return s.confirmTaskArchivePurge(purge)
 }
 
 func validateArchivePath(dataDir, candidate string) error {

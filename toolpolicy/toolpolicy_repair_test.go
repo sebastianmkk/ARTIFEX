@@ -88,3 +88,106 @@ func TestComposedAndRootObjectDefaultsRejectedForCredentialSchemas(t *testing.T)
 		t.Fatal("legitimate non-secret default was removed")
 	}
 }
+
+func TestRawNonObjectNestedArraysAndLiteralKeywordsRejected(t *testing.T) {
+	rawCases := []struct {
+		key  string
+		raw  string
+		gone string
+	}{
+		{"custom_tool", `[{"default":"secret-arr-root-marker"}]`, "secret-arr-root-marker"},
+		{"custom_tool", `[[{"default":"secret-arr-root-marker"}]]`, "secret-arr-root-marker"},
+		{"save_task_credential", `[{"default":"secret-arr-root-marker"}]`, "secret-arr-root-marker"},
+		{"save_task_credential", `[[{"default":"secret-nested-array-marker"}]]`, "secret-nested-array-marker"},
+		{"save_task_credential", `{"type":"object","x_nest":[[{"default":"secret-nested-array-marker"}]]}`, "secret-nested-array-marker"},
+		{"custom_tool", `{"type":"object","x_nest":[[{"properties":{"password":{"type":"string","default":"secret-nested-array-marker"}}}]]}`, "secret-nested-array-marker"},
+		{"save_task_credential", `{"type":"object","properties":{"password":{"type":"string","const":"secret-const-marker"}}}`, "secret-const-marker"},
+		{"save_task_credential", `{"type":"object","properties":{"password":{"type":"string","examples":["secret-examples-marker"]}}}`, "secret-examples-marker"},
+		{"custom_tool", `{"type":"object","properties":{"password":{"type":"string","const":"secret-const-marker"}}}`, "secret-const-marker"},
+		{"custom_tool", `{"type":"object","properties":{"password":{"type":"string","examples":["secret-examples-marker"]}}}`, "secret-examples-marker"},
+	}
+	for i, tc := range rawCases {
+		raw := json.RawMessage(tc.raw)
+		if err := RejectSecretDefaultsRaw(tc.key, raw); !errors.Is(err, ErrSecretDefault) {
+			t.Fatalf("case %d (%s) accepted raw schema: %v", i, tc.key, err)
+		}
+		out := string(SanitizeSchemaRaw(tc.key, raw))
+		if strings.Contains(out, tc.gone) {
+			t.Fatalf("case %d (%s) sanitize kept marker: %s", i, tc.key, out)
+		}
+		var value any
+		if err := json.Unmarshal([]byte(out), &value); err != nil {
+			t.Fatalf("case %d sanitize invalid JSON: %v", i, err)
+		}
+		if _, ok := value.(map[string]any); !ok {
+			t.Fatalf("case %d sanitize output is not an object: %s", i, out)
+		}
+	}
+}
+
+func TestCredentialSchemaShapeAllowsOnlyDescriptionEdits(t *testing.T) {
+	base := map[string]any{
+		"type":     "object",
+		"required": []any{"domain", "username", "password"},
+		"properties": map[string]any{
+			"domain":    map[string]any{"type": "string", "description": "domain"},
+			"username":  map[string]any{"type": "string", "description": "username"},
+			"password":  map[string]any{"type": "string", "description": "password"},
+			"auth_type": map[string]any{"type": "string", "description": "auth"},
+			"note":      map[string]any{"type": "string", "description": "note"},
+		},
+	}
+	if err := RejectSecretDefaults("save_task_credential", base); err != nil {
+		t.Fatalf("canonical credential schema rejected: %v", err)
+	}
+	edited, _ := json.Marshal(base)
+	var withDescription map[string]any
+	_ = json.Unmarshal(edited, &withDescription)
+	withDescription["properties"].(map[string]any)["password"].(map[string]any)["description"] = "edited"
+	if err := RejectSecretDefaults("save_task_credential", withDescription); err != nil {
+		t.Fatalf("description edit rejected: %v", err)
+	}
+	variants := []func(map[string]any){
+		func(m map[string]any) { m["default"] = map[string]any{"password": "root-marker"} },
+		func(m map[string]any) {
+			m["properties"].(map[string]any)["password"].(map[string]any)["default"] = "field-marker"
+		},
+		func(m map[string]any) {
+			m["properties"].(map[string]any)["password"].(map[string]any)["const"] = "const-marker"
+		},
+		func(m map[string]any) {
+			m["properties"].(map[string]any)["password"].(map[string]any)["examples"] = []any{"examples-marker"}
+		},
+		func(m map[string]any) { m["required"] = []any{"domain"} },
+		func(m map[string]any) { m["properties"].(map[string]any)["extra"] = map[string]any{"type": "string"} },
+		func(m map[string]any) {
+			m["properties"].(map[string]any)["domain"].(map[string]any)["type"] = "object"
+		},
+	}
+	for i, mutate := range variants {
+		raw, _ := json.Marshal(base)
+		var variant map[string]any
+		_ = json.Unmarshal(raw, &variant)
+		mutate(variant)
+		if err := RejectSecretDefaults("save_task_credential", variant); !errors.Is(err, ErrSecretDefault) {
+			t.Fatalf("credential shape variant %d accepted: %v", i, err)
+		}
+		clean := SanitizeSchema("save_task_credential", variant)
+		if err := RejectSecretDefaults("save_task_credential", clean); err != nil {
+			t.Fatalf("sanitized credential variant %d rejected: %v", i, err)
+		}
+		rawClean, _ := json.Marshal(clean)
+		if strings.Contains(string(rawClean), "marker") {
+			t.Fatalf("sanitized credential variant %d retained marker: %s", i, rawClean)
+		}
+	}
+	nonSecret := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"confidence": map[string]any{"type": "number", "default": 0.5},
+		},
+	}
+	if err := RejectSecretDefaults("custom_tool", nonSecret); err != nil {
+		t.Fatalf("non-secret default rejected: %v", err)
+	}
+}

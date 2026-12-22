@@ -26,6 +26,10 @@ func init() {
 		{"restore archive package after failed final delete: %w", "最終刪除失敗後還原封存套件：%w"},
 		{"%w: task credentials are unreadable", "%w: 無法讀取任務憑證"},
 		{"restore staged archive package after failed final delete: %w", "最終刪除失敗後還原暫存封存套件：%w"},
+		{"Secret parameters cannot have default values", "密碼參數不能有預設值"},
+		{"archive purge path is not a regular file", "封存清除路徑不是一般檔案"},
+		{"archive package is still present after removal", "移除後封存套件仍然存在"},
+		{"[task-archive] pending purge retry deferred: %v", "[task-archive] 待處理清除重試已延後：%v"},
 	} {
 		Register(item[0], item[0])
 		RegisterZH(item[0], item[1])
