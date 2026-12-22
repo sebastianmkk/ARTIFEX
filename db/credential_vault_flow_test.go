@@ -47,7 +47,7 @@ func TestTaskCredentialCreationSnapshotPrecedenceAndIsolation(t *testing.T) {
 
 	var total int
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&total); err != nil || total != 3 {
-		t.Fatalf("task credential rows = %d, want 3 (err=%v)", total, err)
+		t.Fatal("task credential rows")
 	}
 	var origin, source, domain, username, cipher string
 	var commonID *int64
@@ -56,20 +56,20 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 		t.Fatal(err)
 	}
 	if domain != "vault-flow.example.test" || username != "shared" || origin != "task" || source != "user" || !strings.HasPrefix(cipher, "enc:v1:") || commonID != nil {
-		t.Fatalf("initial precedence row = %s/%s %s/%s cipher=%q common=%v", domain, username, origin, source, cipher, commonID)
+		t.Fatal("initial precedence row")
 	}
 	var emptyCipher *string
 	if err := d.QueryRow(`SELECT secret_ciphertext, origin, source FROM task_credentials WHERE task_id=$1 AND username='new-user'`, task.ID).Scan(&emptyCipher, &origin, &source); err != nil {
 		t.Fatal(err)
 	}
 	if (emptyCipher != nil && *emptyCipher != "") || origin != "task" || source != "user" {
-		t.Fatalf("empty initial row changed: cipher=%v %s/%s", emptyCipher, origin, source)
+		t.Fatal("empty initial row changed: cipher")
 	}
 	if err := d.QueryRow(`SELECT origin, source, common_credential_id FROM task_credentials WHERE task_id=$1 AND username='common-user'`, task.ID).Scan(&origin, &source, &commonID); err != nil {
 		t.Fatal(err)
 	}
 	if origin != "common" || source != "user" || commonID == nil || *commonID != commonSecond.ID {
-		t.Fatalf("common snapshot row = %s/%s common=%v, want common/user/%d", origin, source, commonID, commonSecond.ID)
+		t.Fatal("common snapshot row")
 	}
 	// Snapshot ciphertext must differ from the common source and decrypt only under task AAD.
 	var commonCipher, snapshotCipher string
@@ -86,7 +86,7 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 		t.Fatal("snapshot ciphertext decrypts under common AAD")
 	}
 	if _, err := openSecret(vault.keys.active, taskCredentialAAD(task.ID, "vault-flow2.example.test", "common-user"), snapshotCipher); err != nil {
-		t.Fatalf("snapshot ciphertext does not decrypt under task AAD: %v", err)
+		t.Fatal("snapshot ciphertext does not decrypt under task AAD")
 	}
 
 	// DB text never contains plaintext secrets.
@@ -100,7 +100,7 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 	}
 	for _, secret := range []string{"initial-pw", "common-pw", "common-shared-pw", "common-token"} {
 		if strings.Contains(dump, secret) || strings.Contains(commonDump, secret) {
-			t.Fatalf("plaintext secret %q stored in database text", secret)
+			t.Fatal("plaintext secret")
 		}
 	}
 
@@ -109,37 +109,37 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 		t.Fatal(err)
 	}
 	if len(meta) != 3 {
-		t.Fatalf("metadata count=%d, want 3", len(meta))
+		t.Fatal("metadata count")
 	}
 	// task origin entries precede common origin, then username ordering.
 	if meta[0].Origin != "task" || meta[1].Origin != "task" || meta[2].Origin != "common" {
-		t.Fatalf("metadata origin order = %s,%s,%s", meta[0].Origin, meta[1].Origin, meta[2].Origin)
+		t.Fatal("metadata origin order")
 	}
 	if meta[0].Username > meta[1].Username {
-		t.Fatalf("task metadata not ordered by username: %s > %s", meta[0].Username, meta[1].Username)
+		t.Fatal("task metadata not ordered by username")
 	}
 	metaJSON, _ := json.Marshal(meta)
 	for _, forbidden := range []string{"enc:v1:", "initial-pw", "common-pw", "common-shared-pw"} {
 		if strings.Contains(string(metaJSON), forbidden) {
-			t.Fatalf("metadata response leaked %q: %s", forbidden, metaJSON)
+			t.Fatal("metadata response leaked")
 		}
 	}
 
 	// Agent path returns exact domain only, decrypted secrets, and creation instruction.
 	forAgent, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, " VAULT-FLOW.EXAMPLE.TEST ")
 	if err != nil || len(forAgent) != 1 || forAgent[0].Username != "shared" || forAgent[0].Secret["password"] != "initial-pw" || forAgent[0].CreateAccount {
-		t.Fatalf("agent exact domain list = %+v err=%v", forAgent, err)
+		t.Fatal("agent exact domain list")
 	}
 	emptyEntries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-empty.example.test")
 	if err != nil || len(emptyEntries) != 1 || emptyEntries[0].HasSecret || !emptyEntries[0].CreateAccount || emptyEntries[0].Instruction == "" || len(emptyEntries[0].Secret) != 0 {
-		t.Fatalf("empty initial agent entry = %+v err=%v", emptyEntries, err)
+		t.Fatal("empty initial agent entry")
 	}
 	commonEntries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-flow2.example.test")
 	if err != nil || len(commonEntries) != 1 || commonEntries[0].Origin != "common" || commonEntries[0].Secret["token"] != "common-token" {
-		t.Fatalf("common snapshot agent entry = %+v err=%v", commonEntries, err)
+		t.Fatal("common snapshot agent entry")
 	}
 	if unrelated, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-unrelated.example.test"); err != nil || len(unrelated) != 0 {
-		t.Fatalf("unrelated domain returned %+v err=%v", unrelated, err)
+		t.Fatal("unrelated domain returned")
 	}
 
 	// Agent save overrides common snapshot and allocates new agent-created accounts.
@@ -149,17 +149,17 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 		t.Fatal(err)
 	}
 	if saved.Origin != "task" || saved.Source != "agent" || saved.CommonCredentialID != nil || !saved.HasSecret {
-		t.Fatalf("agent override metadata = %+v", saved)
+		t.Fatal("agent override metadata")
 	}
 	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Domain: "vault-agent.example.test", Username: "bob", Password: "agent-created-pw"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, commonSecond.ID).Scan(&commonCipher); err != nil || commonCipher != oldCommonCipher {
-		t.Fatalf("agent save mutated common source row: %v", err)
+		t.Fatal("agent save mutated common source row")
 	}
 	overridden, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-flow2.example.test")
 	if err != nil || len(overridden) != 1 || overridden[0].Origin != "task" || overridden[0].Source != "agent" || overridden[0].Secret["password"] != "agent-pw" {
-		t.Fatalf("overridden agent entry = %+v err=%v", overridden, err)
+		t.Fatal("overridden agent entry")
 	}
 
 	// Common updates affect only future tasks; existing snapshots stay unchanged.
@@ -167,7 +167,7 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 	cleanupTaskOnDB(t, d, beforeTask2.ID)
 	beforeUpdate, err := vault.ListTaskCredentialsForAgent(ctx, beforeTask2.ID, "vault-flow2.example.test")
 	if err != nil || len(beforeUpdate) != 1 || beforeUpdate[0].Secret["token"] != "common-token" {
-		t.Fatalf("pre-update snapshot = %+v err=%v", beforeUpdate, err)
+		t.Fatal("pre-update snapshot")
 	}
 	if _, err := vault.UpdateCommonCredential(ctx, commonSecond.ID, CommonCredentialInput{
 		Domain: "vault-flow2.example.test", Username: "common-user", Password: "rotated-common-pw",
@@ -181,16 +181,16 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 	cleanupTaskOnDB(t, d, afterTask.ID)
 	afterUpdate, err := vault.ListTaskCredentialsForAgent(ctx, afterTask.ID, "vault-flow2.example.test")
 	if err != nil || len(afterUpdate) != 1 || afterUpdate[0].Secret["password"] != "rotated-common-pw" {
-		t.Fatalf("new task snapshot = %+v err=%v", afterUpdate, err)
+		t.Fatal("new task snapshot")
 	}
 	stillOld, err := vault.ListTaskCredentialsForAgent(ctx, beforeTask2.ID, "vault-flow2.example.test")
 	if err != nil || len(stillOld) != 1 || stillOld[0].Secret["token"] != "common-token" {
-		t.Fatalf("existing task changed after common update: %+v err=%v", stillOld, err)
+		t.Fatal("existing task changed after common update")
 	}
 	// T1 override stays agent-pw.
 	overridden, err = vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-flow2.example.test")
 	if err != nil || len(overridden) != 1 || overridden[0].Secret["password"] != "agent-pw" {
-		t.Fatalf("existing task override changed after common update: %+v err=%v", overridden, err)
+		t.Fatal("existing task override changed after common update")
 	}
 
 	// New common entry is not added to existing tasks.
@@ -198,7 +198,7 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 		t.Fatal(err)
 	}
 	if n, _ := vault.ListTaskCredentialMetadata(ctx, task.ID, "vault-added.example.test"); len(n) != 0 {
-		t.Fatalf("existing task received later common entry: %+v", n)
+		t.Fatal("existing task received later common entry")
 	}
 	task3, err := d.CreateTaskWithOptions("vault snapshot t3", "late common", TaskCreateOptions{})
 	if err != nil {
@@ -207,38 +207,38 @@ FROM task_credentials WHERE task_id=$1 AND username='shared'`, task.ID).Scan(&do
 	cleanupTaskOnDB(t, d, task3.ID)
 	lateEntries, err := vault.ListTaskCredentialsForAgent(ctx, task3.ID, "vault-added.example.test")
 	if err != nil || len(lateEntries) != 1 || lateEntries[0].Secret["password"] != "late-pw" {
-		t.Fatalf("new task did not receive added common entry: %+v err=%v", lateEntries, err)
+		t.Fatal("new task did not receive added common entry")
 	}
 
 	// Deleting a common entry nulls snapshot source IDs without deleting snapshots.
 	var beforeDeleteCommonID *int64
 	if err := d.QueryRow(`SELECT common_credential_id FROM task_credentials WHERE task_id=$1 AND username='common-user'`, beforeTask2.ID).Scan(&beforeDeleteCommonID); err != nil || beforeDeleteCommonID == nil || *beforeDeleteCommonID != commonSecond.ID {
-		t.Fatalf("pre-delete snapshot common id = %v err=%v", beforeDeleteCommonID, err)
+		t.Fatal("pre-delete snapshot common id")
 	}
 	if err := vault.DeleteCommonCredential(ctx, commonSecond.ID); err != nil {
 		t.Fatal(err)
 	}
 	if entries, err := vault.ListTaskCredentialsForAgent(ctx, beforeTask2.ID, "vault-flow2.example.test"); err != nil || len(entries) != 1 || entries[0].Origin != "common" || entries[0].Secret["token"] != "common-token" {
-		t.Fatalf("snapshot deleted or changed with common row: %+v err=%v", entries, err)
+		t.Fatal("snapshot deleted or changed with common row")
 	}
 	if entries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-flow2.example.test"); err != nil || len(entries) != 1 {
-		t.Fatalf("agent override snapshot deleted with common row: %+v err=%v", entries, err)
+		t.Fatal("agent override snapshot deleted with common row")
 	}
 	var nullCommon *int64
 	if err := d.QueryRow(`SELECT common_credential_id FROM task_credentials WHERE task_id=$1 AND username='common-user'`, beforeTask2.ID).Scan(&nullCommon); err != nil || nullCommon != nil {
-		t.Fatalf("common_credential_id not nulled on delete: %v err=%v", nullCommon, err)
+		t.Fatal("common_credential_id not nulled on delete")
 	}
 	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Domain: "vault-only-t1.example.test", Username: "t1-user", Password: "t1-pw"}); err != nil {
 		t.Fatal(err)
 	}
 	if t2List, _ := vault.ListTaskCredentialsForAgent(ctx, beforeTask2.ID, "vault-only-t1.example.test"); len(t2List) != 0 {
-		t.Fatalf("task isolation failed: %+v", t2List)
+		t.Fatal("task isolation failed")
 	}
 	if _, err := vault.SaveTaskCredential(ctx, beforeTask2.ID, TaskCredentialInput{Domain: "vault-flow2.example.test", Username: "common-user", Password: "t2-save"}); err != nil {
 		t.Fatal(err)
 	}
 	if t1Only, _ := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-flow2.example.test"); len(t1Only) != 1 || t1Only[0].Secret["password"] != "agent-pw" {
-		t.Fatalf("cross-task overwrite: %+v", t1Only)
+		t.Fatal("cross-task overwrite")
 	}
 	_ = commonShared
 }
@@ -266,19 +266,19 @@ func TestCredentialInputNormalizationAndValidation(t *testing.T) {
 	}
 	for _, tc := range invalidTasks {
 		if _, err := d.CreateTaskWithOptions("invalid vault task", "should fail", TaskCreateOptions{Credentials: tc.in}); !errors.Is(err, ErrCredentialInvalid) {
-			t.Fatalf("%s: err=%v, want ErrCredentialInvalid", tc.name, err)
+			t.Fatal("credential test failure")
 		}
 	}
 	var tasksAfter int
 	_ = d.QueryRow(`SELECT count(*) FROM tasks`).Scan(&tasksAfter)
 	if tasksAfter != tasksBefore {
-		t.Fatalf("invalid credential task creation leaked task rows: %d -> %d", tasksBefore, tasksAfter)
+		t.Fatal("invalid credential task creation leaked task rows")
 	}
 	if _, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "vault-nosecret.example.test", Username: "u"}); !errors.Is(err, ErrCredentialInvalid) {
-		t.Fatalf("empty common secret err=%v", err)
+		t.Fatal("empty common secret err")
 	}
 	if _, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "", Username: "u", Password: "p"}); !errors.Is(err, ErrCredentialInvalid) {
-		t.Fatalf("empty common domain err=%v", err)
+		t.Fatal("empty common domain err")
 	}
 	normalized, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: " VAULT-NORM.example.test ", Username: " User ", AuthType: " Basic ", Password: "pw", Note: strings.Repeat("n", 2000)})
 	if err != nil {
@@ -286,12 +286,12 @@ func TestCredentialInputNormalizationAndValidation(t *testing.T) {
 	}
 	defer d.Exec(`DELETE FROM common_credentials WHERE id=$1`, normalized.ID)
 	if normalized.Domain != "vault-norm.example.test" || normalized.Username != "User" || normalized.AuthType != "Basic" {
-		t.Fatalf("normalization = %+v", normalized)
+		t.Fatal("normalization")
 	}
 	// Update keeps existing secret when blank secret fields are supplied.
 	updated, err := vault.UpdateCommonCredential(ctx, normalized.ID, CommonCredentialInput{Domain: "vault-norm.example.test", Username: "User", AuthType: "bearer", Note: "updated"})
 	if err != nil || updated.AuthType != "bearer" || !updated.HasSecret || updated.Note != "updated" {
-		t.Fatalf("blank-secret update = %+v err=%v", updated, err)
+		t.Fatal("blank-secret update")
 	}
 	var cipherBefore, cipherAfter string
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, normalized.ID).Scan(&cipherBefore); err != nil {
@@ -309,7 +309,7 @@ func TestCredentialInputNormalizationAndValidation(t *testing.T) {
 	}
 	entries, err := vault.ListCommonCredentialMetadata(ctx, "vault-norm2.example.test", "", 1, 20)
 	if err != nil || entries.Total != 1 || entries.Items[0].Domain != "vault-norm2.example.test" {
-		t.Fatalf("renamed common list = %+v err=%v", entries, err)
+		t.Fatal("renamed common list")
 	}
 	other, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{Domain: "vault-norm3.example.test", Username: "Other", Password: "other-pw"})
 	if err != nil {
@@ -317,7 +317,7 @@ func TestCredentialInputNormalizationAndValidation(t *testing.T) {
 	}
 	defer d.Exec(`DELETE FROM common_credentials WHERE id=$1`, other.ID)
 	if _, err := vault.UpdateCommonCredential(ctx, normalized.ID, CommonCredentialInput{Domain: "vault-norm3.example.test", Username: "Other"}); !errors.Is(err, ErrCredentialConflict) {
-		t.Fatalf("identity conflict err=%v", err)
+		t.Fatal("identity conflict err")
 	}
 }
 
@@ -332,12 +332,12 @@ func TestCredentialVaultFeatureFlagAndCreateAtomicity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := vault.ListTaskCredentialMetadata(ctx, 1, ""); !errors.Is(err, ErrCredentialVaultDisabled) {
-		t.Fatalf("disabled read err=%v", err)
+		t.Fatal("disabled read err")
 	}
 	var tasksBefore int
 	_ = d.QueryRow(`SELECT count(*) FROM tasks`).Scan(&tasksBefore)
 	if _, err := d.CreateTaskWithOptions("disabled creds", "must not write", TaskCreateOptions{Credentials: []TaskCredentialInput{{Domain: "vault-flag.example.test", Username: "x", Password: "p"}}}); !errors.Is(err, ErrCredentialVaultDisabled) {
-		t.Fatalf("disabled task with credentials err=%v", err)
+		t.Fatal("disabled task with credentials err")
 	}
 	legacyTask, err := d.CreateTaskWithOptions("disabled vault", "legacy path", TaskCreateOptions{})
 	if err != nil {
@@ -347,12 +347,12 @@ func TestCredentialVaultFeatureFlagAndCreateAtomicity(t *testing.T) {
 	var taskRows int
 	_ = d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, legacyTask.ID).Scan(&taskRows)
 	if taskRows != 0 {
-		t.Fatalf("disabled creation wrote %d task credential rows", taskRows)
+		t.Fatal("disabled creation wrote")
 	}
 	var tasksAfter int
 	_ = d.QueryRow(`SELECT count(*) FROM tasks`).Scan(&tasksAfter)
 	if tasksAfter != tasksBefore+1 {
-		t.Fatalf("disabled creation task count %d -> %d", tasksBefore, tasksAfter)
+		t.Fatal("disabled creation task count")
 	}
 	// Rollback/disable preserves tables and encrypted rows; re-enabling restores reads.
 	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
@@ -360,7 +360,7 @@ func TestCredentialVaultFeatureFlagAndCreateAtomicity(t *testing.T) {
 	}
 	page, err := vault.ListCommonCredentialMetadata(ctx, "vault-flag.example.test", "", 1, 20)
 	if err != nil || page.Total != 1 || !page.Items[0].HasSecret {
-		t.Fatalf("re-enabled list = %+v err=%v", page, err)
+		t.Fatal("re-enabled list")
 	}
 
 	// Encryption failure before commit aborts task creation.
@@ -374,7 +374,7 @@ func TestCredentialVaultFeatureFlagAndCreateAtomicity(t *testing.T) {
 	var afterEncryptFail int
 	_ = d.QueryRow(`SELECT count(*) FROM tasks`).Scan(&afterEncryptFail)
 	if afterEncryptFail != tasksAfter {
-		t.Fatalf("encryption failure leaked task: %d vs %d", afterEncryptFail, tasksAfter)
+		t.Fatal("encryption failure leaked task")
 	}
 
 	// Trigger-injected initial-insert failure and common-snapshot failure leave no task/rows.
@@ -416,7 +416,7 @@ END $$ LANGUAGE plpgsql`); err != nil {
 	var credentialRows int
 	_ = d.QueryRow(`SELECT count(*) FROM task_credentials WHERE domain IN ('vault-initial.example.test','vault-snap.example.test')`).Scan(&credentialRows)
 	if afterFail != beforeFail || credentialRows != 0 {
-		t.Fatalf("fault injection left partial task/credentials: tasks %d->%d rows=%d", beforeFail, afterFail, credentialRows)
+		t.Fatal("fault injection left partial task/credentials: tasks")
 	}
 	_, _ = d.Exec(`DROP TRIGGER vault_test_fail_insert ON task_credentials`)
 }
@@ -442,12 +442,12 @@ func TestCredentialVaultConcurrency(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent common upsert: %v", err)
+			t.Fatal("concurrent common upsert")
 		}
 	}
 	var commonCount int
 	if err := d.QueryRow(`SELECT count(*) FROM common_credentials WHERE domain='vault-conc.example.test' AND username='same-user'`).Scan(&commonCount); err != nil || commonCount != 1 {
-		t.Fatalf("concurrent common rows = %d err=%v", commonCount, err)
+		t.Fatal("concurrent common rows")
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM common_credentials WHERE domain='vault-conc.example.test'`) })
 
@@ -471,12 +471,12 @@ func TestCredentialVaultConcurrency(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent task save: %v", err)
+			t.Fatal("concurrent task save")
 		}
 	}
 	var taskCount int
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1 AND domain='vault-conc-task.example.test' AND username='same-user'`, task.ID).Scan(&taskCount); err != nil || taskCount != 1 {
-		t.Fatalf("concurrent task rows = %d err=%v", taskCount, err)
+		t.Fatal("concurrent task rows")
 	}
 
 	// 20 concurrent creations with shared common state each get a complete snapshot.
@@ -510,7 +510,7 @@ func TestCredentialVaultConcurrency(t *testing.T) {
 	close(createdIDs)
 	for err := range errs {
 		if err != nil {
-			t.Fatalf("concurrent create: %v", err)
+			t.Fatal("concurrent create")
 		}
 	}
 	for id := range createdIDs {
@@ -520,7 +520,7 @@ func TestCredentialVaultConcurrency(t *testing.T) {
 		_ = d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1 AND origin='common'`, id).Scan(&snapshot)
 		_ = d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1 AND username='u1' AND origin='task'`, id).Scan(&initial)
 		if rows != 2 || snapshot != 1 || initial != 1 {
-			t.Fatalf("partial concurrent snapshot task %d: rows=%d snapshot=%d initial=%d", id, rows, snapshot, initial)
+			t.Fatal("partial concurrent snapshot task")
 		}
 	}
 }
@@ -543,15 +543,15 @@ func TestLegacyAssetAuthImportIsExplicitOperatorAction(t *testing.T) {
 	}
 	cleanupTaskOnDB(t, d, before.ID)
 	if entries, err := vault.ListTaskCredentialsForAgent(ctx, before.ID, "vault-legacy-import.example.test"); err != nil || len(entries) != 0 {
-		t.Fatalf("legacy auth auto-backfilled before import: %+v err=%v", entries, err)
+		t.Fatal("legacy auth auto-backfilled before import")
 	}
 	result, err := vault.ImportLegacyAssetAuth(ctx)
 	if err != nil || result.Imported < 1 || result.Skipped < 1 {
-		t.Fatalf("legacy import result=%+v err=%v", result, err)
+		t.Fatal("legacy import result")
 	}
 	page, err := vault.ListCommonCredentialMetadata(ctx, "vault-legacy-import.example.test", "", 1, 20)
 	if err != nil || page.Total != 1 || page.Items[0].Username != "legacy-user" || !page.Items[0].HasSecret {
-		t.Fatalf("imported common credential = %+v err=%v", page, err)
+		t.Fatal("imported common credential")
 	}
 	after, err := d.CreateTaskWithOptions("after legacy import", "new task snapshot", TaskCreateOptions{})
 	if err != nil {
@@ -560,9 +560,9 @@ func TestLegacyAssetAuthImportIsExplicitOperatorAction(t *testing.T) {
 	cleanupTaskOnDB(t, d, after.ID)
 	entries, err := vault.ListTaskCredentialsForAgent(ctx, after.ID, "vault-legacy-import.example.test")
 	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "legacy-import-secret" || entries[0].Origin != "common" {
-		t.Fatalf("imported legacy snapshot = %+v err=%v", entries, err)
+		t.Fatal("imported legacy snapshot")
 	}
 	if entries, err := vault.ListTaskCredentialsForAgent(ctx, before.ID, "vault-legacy-import.example.test"); err != nil || len(entries) != 0 {
-		t.Fatalf("legacy import modified existing task: %+v err=%v", entries, err)
+		t.Fatal("legacy import modified existing task")
 	}
 }

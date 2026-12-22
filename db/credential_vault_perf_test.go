@@ -24,10 +24,10 @@ func TestCredentialVaultPerformanceBudgets(t *testing.T) {
 	d := openVaultTestDB(t)
 	ctx := context.Background()
 	vault := d.CredentialVault()
-	t.Cleanup(func() {
-		_, _ = d.Exec(`DELETE FROM task_credentials WHERE domain LIKE 'perf-%'`)
-		_, _ = d.Exec(`DELETE FROM common_credentials WHERE domain LIKE 'perf-%'`)
-	})
+	expectedDomains := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		expectedDomains[fmt.Sprintf("perf-common-%03d.example.test", i)] = true
+	}
 	for i := 0; i < 100; i++ {
 		if _, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{
 			Domain: fmt.Sprintf("perf-common-%03d.example.test", i), Username: "perf-user", Password: fmt.Sprintf("perf-password-%03d", i),
@@ -44,11 +44,11 @@ func TestCredentialVaultPerformanceBudgets(t *testing.T) {
 	cleanupTaskOnDB(t, d, task.ID)
 	var snapshots int
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1 AND origin='common'`, task.ID).Scan(&snapshots); err != nil || snapshots != 100 {
-		t.Fatalf("snapshot count=%d err=%v", snapshots, err)
+		t.Fatal("snapshot count")
 	}
 	t.Logf("create task with 100 common credentials: %v", createElapsed)
 	if createElapsed > 2*time.Second {
-		t.Fatalf("create task with 100 common credentials took %v, budget 2s", createElapsed)
+		t.Fatal("create task with 100 common credentials took")
 	}
 
 	// Common metadata pagination with concurrent updates: p95 <= 200ms over 100 requests.
@@ -87,23 +87,56 @@ func TestCredentialVaultPerformanceBudgets(t *testing.T) {
 			updateWG.Wait()
 			t.Fatal(err)
 		}
-		if page.Size != 20 || len(page.Items) > 20 {
+		if page.Size != 20 || len(page.Items) > 20 || page.Total != 100 {
 			close(stopUpdates)
 			updateWG.Wait()
-			t.Fatalf("pagination bounds violated: %+v", page)
+			t.Fatal("pagination bounds/stable membership violated: size")
+		}
+		seenInPage := map[string]bool{}
+		for _, item := range page.Items {
+			if !expectedDomains[item.Domain] {
+				close(stopUpdates)
+				updateWG.Wait()
+				t.Fatal("pagination returned unexpected domain member")
+			}
+			if seenInPage[item.Domain] {
+				close(stopUpdates)
+				updateWG.Wait()
+				t.Fatal("pagination returned duplicate domain in one page")
+			}
+			seenInPage[item.Domain] = true
 		}
 	}
 	close(stopUpdates)
 	updateWG.Wait()
 	select {
-	case err := <-updateErrors:
-		t.Fatalf("concurrent update failed: %v", err)
+	case <-updateErrors:
+		t.Fatal("concurrent update failed")
 	default:
 	}
 	paginationP95 := percentile95(paginationDurations)
 	t.Logf("common metadata pagination p95: %v", paginationP95)
 	if paginationP95 > 200*time.Millisecond {
-		t.Fatalf("common pagination p95 %v exceeds 200ms", paginationP95)
+		t.Fatal("common pagination p95")
+	}
+	allMembers := map[string]bool{}
+	for p := 1; p <= 5; p++ {
+		page, err := vault.ListCommonCredentialMetadata(ctx, "", "", p, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 100 || len(page.Items) != 20 {
+			t.Fatal("final pagination page")
+		}
+		for _, item := range page.Items {
+			if allMembers[item.Domain] || !expectedDomains[item.Domain] {
+				t.Fatal("final pagination membership unstable or duplicated")
+			}
+			allMembers[item.Domain] = true
+		}
+	}
+	if len(allMembers) != 100 {
+		t.Fatal("final pagination membership count")
 	}
 
 	// 1,000 task rows, exact-domain list: p95 <= 100ms over 100 calls.
@@ -152,18 +185,18 @@ VALUES($1,$2,$3,'basic',$4,'task','agent')`)
 			t.Fatal(err)
 		}
 		if len(entries) != 10 {
-			t.Fatalf("exact domain list returned %d entries, want 10", len(entries))
+			t.Fatal("exact domain list returned")
 		}
 		for _, entry := range entries {
 			if entry.Domain != "perf-target.example.test" {
-				t.Fatalf("unrelated domain returned: %s", entry.Domain)
+				t.Fatal("unrelated domain returned")
 			}
 		}
 	}
 	listP95 := percentile95(listDurations)
 	t.Logf("list_task_credentials exact-domain p95: %v", listP95)
 	if listP95 > 100*time.Millisecond {
-		t.Fatalf("list_task_credentials p95 %v exceeds 100ms", listP95)
+		t.Fatal("list_task_credentials p95")
 	}
 	explainTx, err := d.Begin()
 	if err != nil {
@@ -173,7 +206,8 @@ VALUES($1,$2,$3,'basic',$4,'task','agent')`)
 	if _, err := explainTx.Exec(`SET LOCAL enable_seqscan=off`); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := explainTx.Query(`EXPLAIN (FORMAT TEXT) SELECT `+taskCredentialMetaCols+`
+	rows, err := explainTx.Query(`EXPLAIN (FORMAT TEXT) SELECT id, task_id, domain, username, auth_type, origin, source,
+COALESCE(secret_ciphertext,''), COALESCE(note,''), created_at, updated_at
 FROM task_credentials WHERE task_id=$1 AND domain=$2
 ORDER BY CASE origin WHEN 'task' THEN 0 ELSE 1 END, username, id`, listTask.ID, "perf-target.example.test")
 	if err != nil {
@@ -189,8 +223,14 @@ ORDER BY CASE origin WHEN 'task' THEN 0 ELSE 1 END, username, id`, listTask.ID, 
 		plan.WriteString(line)
 		plan.WriteByte('\n')
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(plan.String(), "idx_task_credentials_task_domain") {
-		t.Fatalf("exact-domain query did not use supporting index:\n%s", plan.String())
+		t.Fatal("exact-domain query did not use supporting index:\\n")
 	}
 }

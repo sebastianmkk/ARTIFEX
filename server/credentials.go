@@ -1,9 +1,11 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/locale"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -173,7 +175,16 @@ func (s *Server) importLegacyAssetCredentials(w http.ResponseWriter, r *http.Req
 	if vault == nil {
 		return
 	}
-	result, err := vault.ImportLegacyAssetAuth(r.Context())
+	var req struct {
+		Replace bool `json:"replace"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Invalid import options"))
+			return
+		}
+	}
+	result, err := vault.ImportLegacyAssetAuth(r.Context(), req.Replace)
 	if err != nil {
 		writeCredentialError(w, responseLanguage(w), err)
 		return

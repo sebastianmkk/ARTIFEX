@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/sebastian93921/artifex/secretredact"
 )
 
 type Parent struct {
@@ -109,6 +110,7 @@ func (c *Capture) save(req llm.CompletionRequest, model Model) {
 	if err != nil {
 		return
 	} // Observability must not break the main run.
+	copy = secretredact.ScrubCompletionRequest(copy)
 	c.mu.Lock()
 	c.version++
 	s := Snapshot{Parent: c.parent, RunID: c.runID, Version: c.version, CapturedAt: time.Now().UTC(), Model: model, Request: copy}

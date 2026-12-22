@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
@@ -58,6 +59,8 @@ export default function CredentialsPage() {
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState<CredentialMetadata | null>(null);
   const [importing, setImporting] = React.useState(false);
+  const [importOpen, setImportOpen] = React.useState(false);
+  const [importReplace, setImportReplace] = React.useState(false);
 
   const load = React.useCallback(() => {
     setLoading(true);
@@ -164,15 +167,20 @@ export default function CredentialsPage() {
   }
 
   async function importLegacy() {
+    setImportOpen(false);
     setImporting(true);
     try {
-      const result = await api.importLegacyCredentials();
+      const result = await api.importLegacyCredentials(importReplace);
       toast.success(swt("interface.m2953", { p0: result.imported, p1: result.skipped }));
+      if (result.conflicts > 0) {
+        toast.warning(swt("interface.m2961", { p0: result.conflicts }));
+      }
       load();
     } catch (err) {
       toast.error(swt("common.operationFailed") + (err as Error).message);
     } finally {
       setImporting(false);
+      setImportReplace(false);
     }
   }
 
@@ -188,7 +196,7 @@ export default function CredentialsPage() {
           <p className="text-muted-foreground mt-1 text-sm">{swt("interface.m2897")}</p>
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="outline" onClick={() => void importLegacy()} disabled={importing}>
+          <Button size="sm" variant="outline" onClick={() => setImportOpen(true)} disabled={importing}>
             {importing ? <Spinner /> : <ImportIcon />} {swt("interface.m2952")}
           </Button>
           <Button size="sm" onClick={openCreate}>
@@ -380,6 +388,29 @@ export default function CredentialsPage() {
           <AlertDialogFooter>
             <AlertDialogCancel>{swt("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={() => void confirmDelete()}>{swt("interface.m2917")}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={importOpen}
+        onOpenChange={(next) => {
+          setImportOpen(next);
+          if (!next) setImportReplace(false);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{swt("interface.m2952")}</AlertDialogTitle>
+            <AlertDialogDescription>{swt("interface.m2907")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={importReplace} onCheckedChange={(checked) => setImportReplace(checked === true)} />
+            {swt("interface.m2960")}
+          </label>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{swt("common.cancel")}</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void importLegacy()}>{swt("interface.m2952")}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

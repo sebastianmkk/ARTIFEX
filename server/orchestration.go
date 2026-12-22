@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sebastian93921/artifex/agent"
-	"github.com/sebastian93921/artifex/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/sebastian93921/artifex/agent"
+	"github.com/sebastian93921/artifex/db"
 )
 
 // jsonResult marshals v to a JSON tool result.
@@ -166,6 +166,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator", locale.FromContext(ctx))
+	tsx.SetCredentialVault(s.m.pg.CredentialVault())
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}

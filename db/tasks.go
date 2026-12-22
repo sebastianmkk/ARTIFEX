@@ -325,6 +325,17 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		if err := snapshotCommonCredentialsTx(tx, vault, t.ID); err != nil {
 			return nil, err
 		}
+		var credentialCount int
+		if err := tx.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, t.ID).Scan(&credentialCount); err != nil {
+			return nil, err
+		}
+		if credentialCount > 0 {
+			if err := recordCredentialAuditTx(tx, "task_create_credentials", map[string]any{
+				"task_id": t.ID, "total": credentialCount, "initial_inputs": len(preparedCredentials),
+			}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

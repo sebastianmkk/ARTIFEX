@@ -16,8 +16,11 @@ async function connect(t, overrides = {}) {
     env: { ...process.env, ARTIFEX_URL: url, ARTIFEX_TOKEN: "", ARTIFEX_PASSWORD: password,
       ARTIFEX_ALLOW_WRITES: "true", ...overrides }, stderr: "pipe",
   });
+  const stderrChunks = [];
+  transport.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
   const client = new Client({ name: "artifex-e2e", version: "1.0.0" });
   await client.connect(transport);
+  client.stderrText = () => Buffer.concat(stderrChunks).toString("utf8");
   t.after(() => client.close());
   return client;
 }
@@ -94,6 +97,28 @@ test("MCP create_task has the credential notice and returns metadata only for in
   assert.ok(!JSON.stringify(bad).includes(badSecret));
   const listed = await call(client, "list_tasks", { limit: 100 });
   assert.ok(!listed.tasks.some((task) => task.name === "MCP invalid credential fixture"));
+  // Valid adapter schema, backend-rejected duplicate identities: zero task/credential writes and clean logs.
+  const duplicateSecret = "mcp-duplicate-synthetic-secret-1";
+  const duplicateSecond = "mcp-duplicate-synthetic-secret-2";
+  const duplicate = await client.callTool({ name: "artifex_create_task", arguments: {
+    name: "MCP duplicate credential fixture", description: "Synthetic duplicate credential fixture.",
+    goal: "Verify backend atomic rejection.", credentials: [
+      { domain: "mcp-duplicate.example.test", username: "dup", password: duplicateSecret },
+      { domain: " MCP-DUPLICATE.example.test ", username: "dup", password: duplicateSecond },
+    ],
+  } });
+  assert.equal(duplicate.isError, true);
+  const duplicateText = JSON.stringify(duplicate);
+  assert.ok(!duplicateText.includes(duplicateSecret));
+  assert.ok(!duplicateText.includes(duplicateSecond));
+  assert.ok(!duplicateText.includes("enc:v1:"));
+  const afterDuplicate = await call(client, "list_tasks", { limit: 100 });
+  assert.ok(!afterDuplicate.tasks.some((task) => task.name === "MCP duplicate credential fixture"));
+  const stderr = client.stderrText();
+  for (const leaked of [secret, badSecret, duplicateSecret, duplicateSecond]) {
+    assert.ok(!stderr.includes(leaked), "MCP stderr leaked a synthetic secret");
+  }
+  assert.ok(!JSON.stringify(created).includes(secret));
 });
 
 test("MCP surfaces authentication, missing tasks and invalid input as errors; read-only mode hides writes", async (t) => {

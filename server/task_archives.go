@@ -560,18 +560,21 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 		return err
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
-	if err := s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
+	cleanup := func() error {
+		if !moved {
+			return nil
+		}
+		return removeTaskArchivePackageConfirmed(f, staged)
+	}
+	if err := s.m.pg.DeleteTaskArchiveStubWithCleanup(job.ID, cleanup); err != nil {
 		if moved {
-			_ = f.Rename(staged, job.ArchivePath)
+			if rollbackErr := f.Rename(staged, job.ArchivePath); rollbackErr != nil && !os.IsNotExist(rollbackErr) {
+				return errors.Join(err, locale.Errorf("restore staged archive package after failed final delete: %w", rollbackErr))
+			}
 		}
 		return err
 	}
 	committed = true
-	if moved {
-		if err := f.Remove(staged); err != nil && !os.IsNotExist(err) {
-			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] archived task %d metadata deleted; stale package cleanup failed: %v"), job.TaskID, err)
-		}
-	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)

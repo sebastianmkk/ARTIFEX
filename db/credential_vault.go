@@ -11,7 +11,30 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/sebastian93921/artifex/locale"
+	"github.com/sebastian93921/artifex/secretredact"
 )
+
+func recordCredentialAuditTx(tx *sql.Tx, action string, meta map[string]any) error {
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	meta["action"] = action
+	meta["at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO server_logs(level, tag, text) VALUES('info','credential-vault',$1)`, string(raw))
+	return err
+}
+
+func registerSecretMap(secret map[string]string) {
+	for _, value := range secret {
+		if value != "" {
+			secretredact.Register(value)
+		}
+	}
+}
 
 type TaskCredentialInput struct {
 	Domain   string
@@ -165,24 +188,37 @@ VALUES ($1,$2,$3,$4,$5,'task','user',NULL,NULLIF($6,''))`,
 	return nil
 }
 
-func snapshotCommonCredentialsTx(tx *sql.Tx, v *CredentialVault, taskID int64) error {
-	type commonRow struct {
-		id, domain, username, authType, ciphertext, note string
+type commonSnapshotRow struct {
+	id, domain, username, authType, ciphertext, note string
+}
+
+func readCommonSnapshotRows(rows credentialRows) ([]commonSnapshotRow, error) {
+	var common []commonSnapshotRow
+	for rows.Next() {
+		var r commonSnapshotRow
+		if err := rows.Scan(&r.id, &r.domain, &r.username, &r.authType, &r.ciphertext, &r.note); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		common = append(common, r)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return common, nil
+}
+
+func snapshotCommonCredentialsTx(tx *sql.Tx, v *CredentialVault, taskID int64) error {
 	rows, err := tx.Query(`SELECT id::text, domain, username, auth_type, secret_ciphertext, COALESCE(note,'') FROM common_credentials ORDER BY id`)
 	if err != nil {
 		return err
 	}
-	var common []commonRow
-	for rows.Next() {
-		var r commonRow
-		if err := rows.Scan(&r.id, &r.domain, &r.username, &r.authType, &r.ciphertext, &r.note); err != nil {
-			rows.Close()
-			return err
-		}
-		common = append(common, r)
-	}
-	if err := rows.Close(); err != nil {
+	common, err := readCommonSnapshotRows(rows)
+	if err != nil {
 		return err
 	}
 	if len(common) == 0 {
@@ -195,6 +231,10 @@ func snapshotCommonCredentialsTx(tx *sql.Tx, v *CredentialVault, taskID int64) e
 		plaintext, err := v.keys.open(commonCredentialAAD(r.domain, r.username), r.ciphertext)
 		if err != nil {
 			return err
+		}
+		var secret map[string]string
+		if json.Unmarshal(plaintext, &secret) == nil {
+			registerSecretMap(secret)
 		}
 		sealed, err := v.keys.seal(taskCredentialAAD(taskID, r.domain, r.username), plaintext)
 		if err != nil {
@@ -311,6 +351,7 @@ ORDER BY CASE origin WHEN 'task' THEN 0 ELSE 1 END, username, id`, taskID, norma
 			if err := json.Unmarshal(plaintext, &entry.Secret); err != nil {
 				return nil, ErrCredentialKeyMismatch
 			}
+			registerSecretMap(entry.Secret)
 		} else if origin == "task" && source == "user" {
 			entry.CreateAccount = true
 			entry.Instruction = emptyInitialCredentialInstruction
@@ -343,26 +384,41 @@ func (v *CredentialVault) ListCommonCredentialMetadata(ctx context.Context, doma
 	}
 	q = strings.TrimSpace(q)
 	out := CommonCredentialPage{Items: []CredentialMetadata{}, Page: page, Size: size}
-	if err := v.db.QueryRowContext(ctx, `SELECT count(*) FROM common_credentials
+	tx, err := v.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM common_credentials
 WHERE ($1='' OR domain=$1) AND ($2='' OR domain ILIKE '%'||$2||'%' OR username ILIKE '%'||$2||'%')`, domainFilter, q).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := v.db.QueryContext(ctx, `SELECT `+commonCredentialMetaCols+` FROM common_credentials
+	rows, err := tx.QueryContext(ctx, `SELECT `+commonCredentialMetaCols+` FROM common_credentials
 WHERE ($1='' OR domain=$1) AND ($2='' OR domain ILIKE '%'||$2||'%' OR username ILIKE '%'||$2||'%')
 ORDER BY domain, username, id LIMIT $3 OFFSET $4`, domainFilter, q, size, (page-1)*size)
 	if err != nil {
 		return out, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		m, err := scanCredentialMetadata(rows, false)
 		if err != nil {
+			rows.Close()
 			return out, err
 		}
 		m.Origin = "common"
 		out.Items = append(out.Items, *m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out, err
+	}
+	if err := rows.Close(); err != nil {
+		return out, err
+	}
+	if err := tx.Commit(); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func (v *CredentialVault) UpsertCommonCredential(ctx context.Context, in CommonCredentialInput) (*CredentialMetadata, error) {
@@ -384,7 +440,12 @@ func (v *CredentialVault) UpsertCommonCredential(ctx context.Context, in CommonC
 	if err != nil {
 		return nil, err
 	}
-	m, err := scanCredentialMetadata(v.db.QueryRowContext(ctx, `
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	m, err := scanCredentialMetadata(tx.QueryRowContext(ctx, `
 INSERT INTO common_credentials(domain, username, auth_type, secret_ciphertext, note)
 VALUES ($1,$2,$3,$4,NULLIF($5,''))
 ON CONFLICT (domain, username) DO UPDATE
@@ -394,6 +455,14 @@ RETURNING `+commonCredentialMetaCols, fields.Domain, fields.Username, fields.Aut
 		return nil, err
 	}
 	m.Origin = "common"
+	if err := recordCredentialAuditTx(tx, "common_upsert", map[string]any{
+		"credential_id": m.ID, "domain": m.Domain, "username": m.Username, "auth_type": m.AuthType, "has_secret": m.HasSecret,
+	}); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -451,10 +520,15 @@ WHERE id=$1 RETURNING `+commonCredentialMetaCols, id, fields.Domain, fields.User
 		}
 		return nil, err
 	}
+	m.Origin = "common"
+	if err := recordCredentialAuditTx(tx, "common_update", map[string]any{
+		"credential_id": m.ID, "domain": m.Domain, "username": m.Username, "auth_type": m.AuthType, "has_secret": m.HasSecret,
+	}); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	m.Origin = "common"
 	return m, nil
 }
 
@@ -462,14 +536,25 @@ func (v *CredentialVault) DeleteCommonCredential(ctx context.Context, id int64) 
 	if err := v.requireEnabled(); err != nil {
 		return err
 	}
-	res, err := v.db.ExecContext(ctx, `DELETE FROM common_credentials WHERE id=$1`, id)
+	tx, err := v.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	defer tx.Rollback()
+	var domain, username string
+	err = tx.QueryRowContext(ctx, `DELETE FROM common_credentials WHERE id=$1 RETURNING domain, username`, id).Scan(&domain, &username)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrCredentialNotFound
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if err := recordCredentialAuditTx(tx, "common_delete", map[string]any{
+		"credential_id": id, "domain": domain, "username": username,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (v *CredentialVault) SaveTaskCredential(ctx context.Context, taskID int64, in TaskCredentialInput) (*CredentialMetadata, error) {
@@ -499,15 +584,23 @@ func (v *CredentialVault) SaveTaskCredential(ctx context.Context, taskID int64, 
 		return nil, err
 	}
 	defer tx.Rollback()
-	var available bool
-	err = tx.QueryRowContext(ctx, `SELECT archived_at IS NULL AND deleted_at IS NULL
-AND NOT EXISTS (SELECT 1 FROM task_archives WHERE task_id=$1 AND state IN ('archive_queued','archiving','ready','delete_queued','deleting'))
-FROM tasks WHERE id=$1 FOR SHARE`, taskID).Scan(&available)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !available) {
+	var archivedAt, deletedAt *time.Time
+	err = tx.QueryRowContext(ctx, `SELECT archived_at, deleted_at FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&archivedAt, &deletedAt)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCredentialTaskMissing
 	}
 	if err != nil {
 		return nil, err
+	}
+	if archivedAt != nil || deletedAt != nil {
+		return nil, ErrCredentialTaskMissing
+	}
+	var blocked bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_archives WHERE task_id=$1 AND state IN ('archive_queued','archiving','ready','restore_queued','restoring','restore_failed','delete_queued','deleting','delete_failed'))`, taskID).Scan(&blocked); err != nil {
+		return nil, err
+	}
+	if blocked {
+		return nil, ErrCredentialTaskMissing
 	}
 	m, err := scanCredentialMetadata(tx.QueryRowContext(ctx, `
 INSERT INTO task_credentials(task_id, domain, username, auth_type, secret_ciphertext, origin, source, common_credential_id, note)
@@ -517,6 +610,11 @@ SET auth_type=EXCLUDED.auth_type, secret_ciphertext=EXCLUDED.secret_ciphertext,
     origin='task', source='agent', common_credential_id=NULL, note=EXCLUDED.note
 RETURNING `+taskCredentialMetaCols, taskID, fields.Domain, fields.Username, fields.AuthType, sealed, fields.Note), true)
 	if err != nil {
+		return nil, err
+	}
+	if err := recordCredentialAuditTx(tx, "task_agent_save", map[string]any{
+		"task_id": taskID, "credential_id": m.ID, "domain": m.Domain, "username": m.Username, "auth_type": m.AuthType, "has_secret": m.HasSecret,
+	}); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -545,10 +643,14 @@ func restoreTaskCredentialsTx(tx *sql.Tx, vault *CredentialVault, targetTaskID i
 		source, _ := row["source"].(string)
 		note, _ := row["note"].(string)
 		ciphertext, _ := row["secret_ciphertext"].(string)
-		if authType == "" {
-			authType = "basic"
+		norm, err := normalizeCredentialFields(domain, username, authType, note)
+		if err != nil || norm.Domain != domain || norm.Username != username || norm.AuthType != authType || norm.Note != note {
+			return locale.NewError("archived task credential metadata is invalid")
 		}
-		if domain == "" || username == "" || (origin != "task" && origin != "common") || (source != "user" && source != "agent") {
+		if (origin != "task" && origin != "common") || (source != "user" && source != "agent") {
+			return locale.NewError("archived task credential metadata is invalid")
+		}
+		if origin == "common" && source != "user" {
 			return locale.NewError("archived task credential metadata is invalid")
 		}
 		var stored any
@@ -560,6 +662,11 @@ func restoreTaskCredentialsTx(tx *sql.Tx, vault *CredentialVault, targetTaskID i
 			if err != nil {
 				return err
 			}
+			var secret map[string]string
+			if json.Unmarshal(plaintext, &secret) != nil {
+				return ErrCredentialKeyMismatch
+			}
+			registerSecretMap(secret)
 			sealed, err := vault.keys.seal(taskCredentialAAD(targetTaskID, domain, username), plaintext)
 			if err != nil {
 				return err
@@ -592,32 +699,54 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),COALESCE($10::timestamptz,now()),C
 }
 
 type CredentialImportResult struct {
-	Imported int `json:"imported"`
-	Skipped  int `json:"skipped"`
+	Imported  int `json:"imported"`
+	Skipped   int `json:"skipped"`
+	Conflicts int `json:"conflicts"`
+	Replaced  int `json:"replaced"`
+}
+
+type legacyAssetAuthRow struct{ domain, auth string }
+
+func readLegacyAssetRows(rows credentialRows) ([]legacyAssetAuthRow, error) {
+	var out []legacyAssetAuthRow
+	for rows.Next() {
+		var row legacyAssetAuthRow
+		if err := rows.Scan(&row.domain, &row.auth); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ImportLegacyAssetAuth is the explicit operator migration path from legacy
 // assets.auth entries into the common vault. Nothing calls it automatically.
-func (v *CredentialVault) ImportLegacyAssetAuth(ctx context.Context) (CredentialImportResult, error) {
+// Existing common accounts are skipped unless replace is explicitly true.
+func (v *CredentialVault) ImportLegacyAssetAuth(ctx context.Context, replace ...bool) (CredentialImportResult, error) {
 	var result CredentialImportResult
 	if err := v.requireEnabled(); err != nil {
 		return result, err
 	}
-	rows, err := v.db.QueryContext(ctx, `SELECT COALESCE(domain,''), array_to_json(auth)::text FROM assets WHERE array_length(auth,1) IS NOT NULL`)
+	doReplace := len(replace) > 0 && replace[0]
+	tx, err := v.db.BeginTx(ctx, nil)
 	if err != nil {
 		return result, err
 	}
-	type legacyRow struct{ domain, auth string }
-	var assets []legacyRow
-	for rows.Next() {
-		var row legacyRow
-		if err := rows.Scan(&row.domain, &row.auth); err != nil {
-			rows.Close()
-			return result, err
-		}
-		assets = append(assets, row)
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(domain,''), array_to_json(auth)::text FROM assets WHERE array_length(auth,1) IS NOT NULL ORDER BY id`)
+	if err != nil {
+		return result, err
 	}
-	if err := rows.Close(); err != nil {
+	assets, err := readLegacyAssetRows(rows)
+	if err != nil {
 		return result, err
 	}
 	for _, asset := range assets {
@@ -639,18 +768,58 @@ func (v *CredentialVault) ImportLegacyAssetAuth(ctx context.Context) (Credential
 				result.Skipped++
 				continue
 			}
-			if _, err := v.UpsertCommonCredential(ctx, CommonCredentialInput{
-				Domain: domain, Username: username, AuthType: authType,
-				Password: password, Token: token, Cookie: cookie, Secret: secret,
-			}); err != nil {
-				if errors.Is(err, ErrCredentialInvalid) {
+			fields, err := normalizeCredentialFields(domain, username, authType, "")
+			if err != nil {
+				result.Skipped++
+				continue
+			}
+			payload, err := buildCredentialSecretPayload(password, token, cookie, secret)
+			if err != nil || len(payload) == 0 {
+				result.Skipped++
+				continue
+			}
+			sealed, err := v.keys.seal(commonCredentialAAD(fields.Domain, fields.Username), payload)
+			if err != nil {
+				return result, err
+			}
+			var existingID int64
+			err = tx.QueryRowContext(ctx, `SELECT id FROM common_credentials WHERE domain=$1 AND username=$2 FOR UPDATE`, fields.Domain, fields.Username).Scan(&existingID)
+			switch {
+			case err == nil:
+				result.Conflicts++
+				if !doReplace {
 					result.Skipped++
 					continue
 				}
+				if _, err := tx.ExecContext(ctx, `UPDATE common_credentials SET auth_type=$2, secret_ciphertext=$3 WHERE id=$1`, existingID, fields.AuthType, sealed); err != nil {
+					return result, err
+				}
+				if err := recordCredentialAuditTx(tx, "legacy_import_replace", map[string]any{
+					"credential_id": existingID, "domain": fields.Domain, "username": fields.Username, "auth_type": fields.AuthType,
+				}); err != nil {
+					return result, err
+				}
+				result.Replaced++
+				result.Imported++
+			case errors.Is(err, sql.ErrNoRows):
+				var id int64
+				if err := tx.QueryRowContext(ctx, `INSERT INTO common_credentials(domain, username, auth_type, secret_ciphertext)
+VALUES ($1,$2,$3,$4) RETURNING id`, fields.Domain, fields.Username, fields.AuthType, sealed).Scan(&id); err != nil {
+					return result, err
+				}
+				if err := recordCredentialAuditTx(tx, "legacy_import_create", map[string]any{
+					"credential_id": id, "domain": fields.Domain, "username": fields.Username, "auth_type": fields.AuthType,
+				}); err != nil {
+					return result, err
+				}
+				result.Imported++
+			default:
 				return result, err
 			}
-			result.Imported++
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return result, err
 	}
 	return result, nil
 }

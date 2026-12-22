@@ -833,8 +833,8 @@ export const api = {
     return get<CredentialPage>(`/credentials/common?${query.toString()}`).then((r) => ({ ...r, items: arr(r.items) }));
   },
   saveCommonCredential: (input: CredentialUpdateInput) => put<CredentialMetadata>("/credentials/common", input),
-  importLegacyCredentials: () =>
-    post<{ imported: number; skipped: number }>("/credentials/common/import-legacy"),
+  importLegacyCredentials: (replace = false) =>
+    post<{ imported: number; skipped: number; conflicts: number; replaced: number }>("/credentials/common/import-legacy", { replace }),
   deleteCommonCredential: (id: number) => del<{ deleted: boolean }>(`/credentials/common/${id}`),
   taskCredentials: (taskId: string) =>
     get<{ items: CredentialMetadata[]; total: number }>(`/tasks/${taskId}/credentials`).then((r) => ({

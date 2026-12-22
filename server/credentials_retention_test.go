@@ -38,7 +38,7 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 	}
 	commonRow, err := vault.ListCommonCredentialMetadata(ctx, "vault-ret-common.example.test", "", 1, 20)
 	if err != nil || commonRow.Total != 1 {
-		t.Fatalf("common lookup = %+v err=%v", commonRow, err)
+		t.Fatal("common lookup")
 	}
 
 	completed := time.Now().UTC().Add(-60 * 24 * time.Hour).Truncate(time.Microsecond)
@@ -70,18 +70,18 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 		t.Fatal(err)
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("archive task A: %v", err)
+		t.Fatal("archive task A")
 	}
 	jobA, err = s.m.pg.GetTaskArchive(jobA.ID)
 	if err != nil || jobA == nil || jobA.State != pgdb.ArchiveReady {
-		t.Fatalf("archive A = %+v err=%v", jobA, err)
+		t.Fatal("archive A")
 	}
 	var live int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskA).Scan(&live); err != nil || live != 0 {
-		t.Fatalf("live credentials after archive A = %d err=%v", live, err)
+		t.Fatal("live credentials after archive A")
 	}
 	if _, err := os.Stat(jobA.ArchivePath); err != nil {
-		t.Fatalf("archive package missing: %v", err)
+		t.Fatal("archive package missing")
 	}
 	extracted := filepath.Join(s.m.dir, "test-extract-a")
 	if err := extractTaskArchivePackage(s.m.dir, jobA.ArchivePath, jobA.SHA256, extracted); err != nil {
@@ -96,7 +96,7 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 		t.Fatal(err)
 	}
 	if manifest.DataCounts["task_credentials"] != 4 {
-		t.Fatalf("archived credential count=%d want 4", manifest.DataCounts["task_credentials"])
+		t.Fatal("archived credential count")
 	}
 	err = filepath.Walk(extracted, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil || info.IsDir() {
@@ -107,7 +107,7 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 			return readErr
 		}
 		if strings.Contains(string(raw), "ret-initial-secret") || strings.Contains(string(raw), "ret-common-secret") || strings.Contains(string(raw), "ret-agent-secret") {
-			t.Fatalf("archive file %s leaked plaintext credential", path)
+			t.Fatal("archive file")
 		}
 		return nil
 	})
@@ -119,15 +119,15 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 		t.Fatal(err)
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("restore task A: %v", err)
+		t.Fatal("restore task A")
 	}
 	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskA, "vault-ret-init.example.test")
 	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "ret-initial-secret" {
-		t.Fatalf("restored worker credentials = %+v err=%v", entries, err)
+		t.Fatal("restored worker credentials")
 	}
 	restoredTask, err := s.m.pg.GetTask(taskA)
 	if err != nil || restoredTask == nil || restoredTask.Status != "done" {
-		t.Fatalf("restored task = %+v err=%v", restoredTask, err)
+		t.Fatal("restored task")
 	}
 	_ = taskAStr
 	if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=now(),completed_at=now() WHERE id=$1`, taskA); err != nil {
@@ -140,21 +140,21 @@ func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T
 	now := time.Now().UTC()
 	first, err := s.runTaskRetentionCycle(ctx, cfg, now)
 	if err != nil || first.ArchiveQueued < 1 {
-		t.Fatalf("retention archive queue = %+v err=%v", first, err)
+		t.Fatal("retention archive queue")
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("retention archive job: %v", err)
+		t.Fatal("retention archive job")
 	}
 	jobB, err := s.m.pg.GetTaskArchiveByTask(taskB)
 	if err != nil || jobB == nil || jobB.State != pgdb.ArchiveReady || jobB.ArchiveCleanupAt == nil {
-		t.Fatalf("retention archive B = %+v err=%v", jobB, err)
+		t.Fatal("retention archive B")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskB).Scan(&live); err != nil || live != 0 {
-		t.Fatalf("live credentials after retention archive B = %d err=%v", live, err)
+		t.Fatal("live credentials after retention archive B")
 	}
 	packagePath := jobB.ArchivePath
 	if _, err := os.Stat(packagePath); err != nil {
-		t.Fatalf("retention package missing: %v", err)
+		t.Fatal("retention package missing")
 	}
 	// Age the confirmed archive as the retention clock would.
 	archived := now.Add(-31 * 24 * time.Hour).Truncate(time.Microsecond)
@@ -180,41 +180,41 @@ BEGIN IF OLD.id = ` + strconv.FormatInt(taskB, 10) + ` THEN RAISE EXCEPTION 'inj
 	})
 	second, err := s.runTaskRetentionCycle(ctx, cfg, time.Now().UTC())
 	if err != nil || second.DeleteQueued < 1 {
-		t.Fatalf("retention delete queue = %+v err=%v", second, err)
+		t.Fatal("retention delete queue")
 	}
 	if err := s.runOneTaskArchiveJob(); err == nil {
 		t.Fatal("final retention deletion unexpectedly succeeded despite injected failure")
 	}
 	jobB, err = s.m.pg.GetTaskArchive(jobB.ID)
 	if err != nil || jobB == nil || jobB.State != pgdb.DeleteFailed {
-		t.Fatalf("failed final delete archive state = %+v err=%v", jobB, err)
+		t.Fatal("failed final delete archive state")
 	}
 	if _, err := os.Stat(packagePath); err != nil {
-		t.Fatalf("failed final delete did not restore recoverable package: %v", err)
+		t.Fatal("failed final delete did not restore recoverable package")
 	}
 	_, _ = s.m.pg.Exec(`DROP TRIGGER vault_srv_fail_task_delete ON tasks`)
 	third, err := s.runTaskRetentionCycle(ctx, cfg, time.Now().UTC())
 	if err != nil || third.DeleteQueued < 1 {
-		t.Fatalf("retention delete retry queue = %+v err=%v", third, err)
+		t.Fatal("retention delete retry queue")
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("final retention deletion retry: %v", err)
+		t.Fatal("final retention deletion retry")
 	}
 	if job, err := s.m.pg.GetTaskArchiveByTask(taskB); err != nil || job != nil {
-		t.Fatalf("archive metadata remained after final delete: %+v err=%v", job, err)
+		t.Fatal("archive metadata remained after final delete")
 	}
 	if _, err := os.Stat(packagePath); !os.IsNotExist(err) {
-		t.Fatalf("archive package remained after final delete: %v", err)
+		t.Fatal("archive package remained after final delete")
 	}
 	var remaining int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskB).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("task credential rows after final delete = %d err=%v", remaining, err)
+		t.Fatal("task credential rows after final delete")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id=$1`, taskB).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("task row after final delete = %d err=%v", remaining, err)
+		t.Fatal("task row after final delete")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials WHERE id=$1`, commonRow.Items[0].ID).Scan(&remaining); err != nil || remaining != 1 {
-		t.Fatalf("common credential affected by task deletion = %d err=%v", remaining, err)
+		t.Fatal("common credential affected by task deletion")
 	}
 	_ = taskBStr
 }
@@ -259,18 +259,18 @@ BEGIN IF NEW.username='user' OR OLD.username='user' THEN RAISE EXCEPTION 'inject
 	}
 	failed, err := s.m.pg.GetTaskArchive(job.ID)
 	if err != nil || failed == nil || failed.State != pgdb.ArchiveFailed {
-		t.Fatalf("failed archive state = %+v err=%v", failed, err)
+		t.Fatal("failed archive state")
 	}
 	var live int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&live); err != nil || live != 1 {
-		t.Fatalf("failed archive removed live credentials: %d err=%v", live, err)
+		t.Fatal("failed archive removed live credentials")
 	}
 	if _, err := s.m.pg.QueueTaskArchiveDelete(job.ID); !errors.Is(err, pgdb.ErrTaskArchiveState) {
-		t.Fatalf("failed archive delete queue err=%v", err)
+		t.Fatal("failed archive delete queue err")
 	}
 	entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, "vault-fail-arc.example.test")
 	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "fail-arc-secret" {
-		t.Fatalf("live credential unreadable after failed archive: %+v err=%v", entries, err)
+		t.Fatal("live credential unreadable after failed archive")
 	}
 	_, _ = s.m.pg.Exec(`DROP TRIGGER vault_srv_fail_cred_delete ON task_credentials`)
 	retried, err := s.m.pg.QueueTaskArchive(taskID)
@@ -278,13 +278,13 @@ BEGIN IF NEW.username='user' OR OLD.username='user' THEN RAISE EXCEPTION 'inject
 		t.Fatal(err)
 	}
 	if err := s.runOneTaskArchiveJob(); err != nil {
-		t.Fatalf("archive retry job: %v", err)
+		t.Fatal("archive retry job")
 	}
 	doneJob, err := s.m.pg.GetTaskArchive(retried.ID)
 	if err != nil || doneJob == nil || doneJob.State != pgdb.ArchiveReady {
-		t.Fatalf("retried archive = %+v err=%v", doneJob, err)
+		t.Fatal("retried archive")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&live); err != nil || live != 0 {
-		t.Fatalf("successful retry archive left %d credential rows", live)
+		t.Fatal("successful retry archive left")
 	}
 }

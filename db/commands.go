@@ -208,6 +208,11 @@ func (d *DB) EnsureLLMRecordsTable() error {
 
 // InsertLLMRecord stores one LLM call record.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
+	r.Error = scrubText(r.Error)
+	r.RequestBody = scrubText(r.RequestBody)
+	r.ResponseBody = scrubText(r.ResponseBody)
+	r.RawRequest = scrubText(r.RawRequest)
+	r.RawResponse = scrubText(r.RawResponse)
 	_, err := d.Exec(`
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,

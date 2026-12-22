@@ -15,11 +15,11 @@ func archiveAndCompleteTask(t *testing.T, d *DB, taskID int64) (*TaskArchive, *T
 		t.Fatal(err)
 	}
 	if _, err := d.vault.SaveTaskCredential(context.Background(), taskID, TaskCredentialInput{Domain: "vault-arc-queued.example.test", Username: "queued", Password: "queued-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
-		t.Fatalf("save while archive queued err=%v, want ErrCredentialTaskMissing", err)
+		t.Fatal("save while archive queued err")
 	}
 	claimed, err := d.ClaimTaskArchiveJob(context.Background())
 	if err != nil || claimed == nil || claimed.ID != archive.ID || claimed.State != Archiving {
-		t.Fatalf("claim = %+v err=%v", claimed, err)
+		t.Fatal("claim")
 	}
 	snapshot, err := d.SnapshotTaskArchive(taskID)
 	if err != nil {
@@ -30,7 +30,7 @@ func archiveAndCompleteTask(t *testing.T, d *DB, taskID int64) (*TaskArchive, *T
 	}
 	updated, err := d.GetTaskArchive(archive.ID)
 	if err != nil || updated == nil {
-		t.Fatalf("updated archive = %+v err=%v", updated, err)
+		t.Fatal("updated archive")
 	}
 	return updated, snapshot
 }
@@ -69,7 +69,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	archive, snapshot := archiveAndCompleteTask(t, d, task.ID)
 	if snapshot.DataCounts["task_credentials"] != 4 {
-		t.Fatalf("archived credential count = %d, want 4", snapshot.DataCounts["task_credentials"])
+		t.Fatal("archived credential count")
 	}
 	rawCreds := string(snapshot.Tables["task_credentials"])
 	if !strings.Contains(rawCreds, "enc:v1:") || strings.Contains(rawCreds, "arc-common-pw") || strings.Contains(rawCreds, "arc-initial-pw") || strings.Contains(rawCreds, "arc-agent-pw") {
@@ -77,16 +77,16 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	var liveRows int
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("live credential rows after archive = %d err=%v", liveRows, err)
+		t.Fatal("live credential rows after archive")
 	}
 	if archive.State != ArchiveReady {
-		t.Fatalf("archive state = %s", archive.State)
+		t.Fatal("archive state")
 	}
 	if _, err := vault.SaveTaskCredential(ctx, task.ID, TaskCredentialInput{Domain: "vault-arc-late.example.test", Username: "late", Password: "late-pw"}); !errors.Is(err, ErrCredentialTaskMissing) {
-		t.Fatalf("save on archived task err=%v, want ErrCredentialTaskMissing", err)
+		t.Fatal("save on archived task err")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("orphan credential after archived save: %d err=%v", liveRows, err)
+		t.Fatal("orphan credential after archived save")
 	}
 
 	// Restore recovers all encrypted rows and re-encrypts them in the transaction.
@@ -95,7 +95,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	claimed, err := d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Restoring {
-		t.Fatalf("restore claim = %+v err=%v", claimed, err)
+		t.Fatal("restore claim")
 	}
 	if _, err := d.RestoreTaskArchive(archive.ID, snapshot, 0); err != nil {
 		t.Fatal(err)
@@ -104,15 +104,15 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 4 {
-		t.Fatalf("restored credential rows = %d err=%v", liveRows, err)
+		t.Fatal("restored credential rows")
 	}
 	entries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-arc-init.example.test")
 	if err != nil || len(entries) != 1 || entries[0].Secret["password"] != "arc-initial-pw" {
-		t.Fatalf("restored initial secret = %+v err=%v", entries, err)
+		t.Fatal("restored initial secret")
 	}
 	commonEntries, err := vault.ListTaskCredentialsForAgent(ctx, task.ID, "vault-arc.example.test")
 	if err != nil || len(commonEntries) != 1 || commonEntries[0].Secret["password"] != "arc-common-pw" || commonEntries[0].Origin != "common" {
-		t.Fatalf("restored common snapshot = %+v err=%v", commonEntries, err)
+		t.Fatal("restored common snapshot")
 	}
 	restoredCipher := ""
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND username='init-user'`, task.ID).Scan(&restoredCipher); err != nil {
@@ -144,7 +144,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	targetEntries, err := vault.ListTaskCredentialsForAgent(ctx, target.ID, "vault-arc-init.example.test")
 	if err != nil || len(targetEntries) != 1 || targetEntries[0].Secret["password"] != "arc-initial-pw" {
-		t.Fatalf("new-task-id restore = %+v err=%v", targetEntries, err)
+		t.Fatal("new-task-id restore")
 	}
 	var targetCipher string
 	if err := d.QueryRow(`SELECT secret_ciphertext FROM task_credentials WHERE task_id=$1 AND username='init-user'`, target.ID).Scan(&targetCipher); err != nil {
@@ -154,7 +154,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 		t.Fatal("changed task id restore reused ciphertext")
 	}
 	if _, err := openSecret(vault.keys.active, taskCredentialAAD(target.ID, "vault-arc-init.example.test", "init-user"), targetCipher); err != nil {
-		t.Fatalf("changed task id ciphertext does not decrypt under new AAD: %v", err)
+		t.Fatal("changed task id ciphertext does not decrypt under new AAD")
 	}
 	if _, err := openSecret(vault.keys.active, taskCredentialAAD(task.ID, "vault-arc-init.example.test", "init-user"), targetCipher); err == nil {
 		t.Fatal("changed task id ciphertext decrypts under old task AAD")
@@ -181,13 +181,13 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Restoring {
-		t.Fatalf("restore2 claim = %+v err=%v", claimed, err)
+		t.Fatal("restore2 claim")
 	}
 	if _, err := d.RestoreTaskArchive(archive2.ID, snapshot2, 0); err == nil {
 		t.Fatal("corrupted archived credential restored")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("failed restore left partial credential rows: %d err=%v", liveRows, err)
+		t.Fatal("failed restore left partial credential rows")
 	}
 	if err := d.FailTaskArchiveJob(archive2.ID, Restoring, errors.New("fixture restore failure")); err != nil {
 		t.Fatal(err)
@@ -198,19 +198,19 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Restoring {
-		t.Fatalf("restore2 retry claim = %+v err=%v", claimed, err)
+		t.Fatal("restore2 retry claim")
 	}
 	rows[0]["secret_ciphertext"] = origRows[0]["secret_ciphertext"]
 	fixed, _ := json.Marshal(rows)
 	snapshot2.Tables["task_credentials"] = fixed
 	if _, err := d.RestoreTaskArchive(archive2.ID, snapshot2, 0); err != nil {
-		t.Fatalf("retry restore after repair: %v", err)
+		t.Fatal("retry restore after repair")
 	}
 	if err := d.CompleteTaskArchiveRestore(archive2.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 4 {
-		t.Fatalf("retry restore rows = %d err=%v", liveRows, err)
+		t.Fatal("retry restore rows")
 	}
 
 	// Archive failure before live credential deletion preserves rows and blocks deletion.
@@ -223,7 +223,7 @@ func TestTaskCredentialsArchiveRestoreDeleteAndFaultInjection(t *testing.T) {
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Archiving {
-		t.Fatalf("archive3 claim = %+v err=%v", claimed, err)
+		t.Fatal("archive3 claim")
 	}
 	snapshot3, err := d.SnapshotTaskArchive(task.ID)
 	if err != nil {
@@ -245,28 +245,28 @@ BEGIN RAISE EXCEPTION 'injected archive delete failure'; END $$ LANGUAGE plpgsql
 		t.Fatal("archive completed despite injected credential cleanup failure")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 4 {
-		t.Fatalf("failed archive deleted live credentials: %d err=%v", liveRows, err)
+		t.Fatal("failed archive deleted live credentials")
 	}
 	if err := d.FailTaskArchiveJob(archive3.ID, Archiving, errors.New("injected archive failure")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.QueueTaskArchiveDelete(archive3.ID); !errors.Is(err, ErrTaskArchiveState) {
-		t.Fatalf("failed archive delete err=%v, want ErrTaskArchiveState", err)
+		t.Fatal("failed archive delete err")
 	}
 	_, _ = d.Exec(`DROP TRIGGER vault_archive_fail ON task_credentials`)
 	retried, err := d.QueueTaskArchive(task.ID)
 	if err != nil {
-		t.Fatalf("requeue archive: %v", err)
+		t.Fatal("requeue archive")
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.ID != retried.ID || claimed.State != Archiving {
-		t.Fatalf("archive retry claim = %+v err=%v", claimed, err)
+		t.Fatal("archive retry claim")
 	}
 	if err := d.CompleteTaskArchive(archive3.ID, snapshot3, "/tmp/vault-cred-test3.tar.zst", "fixture-checksum", 10, 5); err != nil {
-		t.Fatalf("archive retry: %v", err)
+		t.Fatal("archive retry")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("successful archive left %d live credential rows", liveRows)
+		t.Fatal("successful archive left")
 	}
 
 	// Final deletion failure leaves the archive recoverable and a retry removes all rows.
@@ -275,7 +275,7 @@ BEGIN RAISE EXCEPTION 'injected archive delete failure'; END $$ LANGUAGE plpgsql
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Deleting {
-		t.Fatalf("delete claim = %+v err=%v", claimed, err)
+		t.Fatal("delete claim")
 	}
 	if _, err := d.Exec(`CREATE OR REPLACE FUNCTION vault_task_fail_delete() RETURNS trigger AS $$
 BEGIN RAISE EXCEPTION 'injected final delete failure'; END $$ LANGUAGE plpgsql`); err != nil {
@@ -294,31 +294,31 @@ BEGIN RAISE EXCEPTION 'injected final delete failure'; END $$ LANGUAGE plpgsql`)
 	}
 	var archiveStillExists bool
 	if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_archives WHERE id=$1)`, archive3.ID).Scan(&archiveStillExists); err != nil || !archiveStillExists {
-		t.Fatalf("archive lost after final delete failure: %v err=%v", archiveStillExists, err)
+		t.Fatal("archive lost after final delete failure")
 	}
 	if err := d.FailTaskArchiveJob(archive3.ID, Deleting, errors.New("injected delete failure")); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = d.Exec(`DROP TRIGGER vault_task_fail_delete ON tasks`)
 	if _, err := d.QueueTaskArchiveDelete(archive3.ID); err != nil {
-		t.Fatalf("retry queue delete: %v", err)
+		t.Fatal("retry queue delete")
 	}
 	claimed, err = d.ClaimTaskArchiveJob(ctx)
 	if err != nil || claimed == nil || claimed.State != Deleting {
-		t.Fatalf("delete retry claim = %+v err=%v", claimed, err)
+		t.Fatal("delete retry claim")
 	}
 	if err := d.DeleteTaskArchiveStub(archive3.ID); err != nil {
-		t.Fatalf("final delete retry: %v", err)
+		t.Fatal("final delete retry")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("final delete left %d task credential rows", liveRows)
+		t.Fatal("final delete left")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_archives WHERE id=$1`, archive3.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("final delete left archive metadata: %d err=%v", liveRows, err)
+		t.Fatal("final delete left archive metadata")
 	}
 	var commonSurvives int
 	if err := d.QueryRow(`SELECT count(*) FROM common_credentials WHERE id=$1`, commonRow.ID).Scan(&commonSurvives); err != nil || commonSurvives != 1 {
-		t.Fatalf("common credential deleted with task: %d err=%v", commonSurvives, err)
+		t.Fatal("common credential deleted with task")
 	}
 
 	// Direct permanent task deletion cascades all task credential rows.
@@ -335,9 +335,9 @@ BEGIN RAISE EXCEPTION 'injected final delete failure'; END $$ LANGUAGE plpgsql`)
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, direct.ID).Scan(&liveRows); err != nil || liveRows != 0 {
-		t.Fatalf("direct deletion left %d credential rows", liveRows)
+		t.Fatal("direct deletion left")
 	}
 	if err := d.QueryRow(`SELECT count(*) FROM common_credentials WHERE id=$1`, commonRow.ID).Scan(&commonSurvives); err != nil || commonSurvives != 1 {
-		t.Fatalf("direct deletion removed common credential: %d err=%v", commonSurvives, err)
+		t.Fatal("direct deletion removed common credential")
 	}
 }

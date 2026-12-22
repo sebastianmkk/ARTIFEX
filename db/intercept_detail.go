@@ -74,6 +74,7 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 // ResolveIntercept atomically settles a pending request. A timeout cannot
 // overwrite a human decision and repeat decisions cannot rewrite history.
 func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, error) {
+	reason = scrubText(reason)
 	execution := "not_executed"
 	if action == "allow" {
 		execution = "awaiting_result"
@@ -99,6 +100,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 // CompleteIntercept only updates the exact recorded call after it was allowed.
 // A blocked tool_result must never be presented as a failed execution.
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
+	output = scrubText(output)
 	patch, err := json.Marshal(map[string]any{
 		"execution_status": status, "output": output, "output_truncated": truncated,
 		"execution_ended_at": time.Now().UTC(),

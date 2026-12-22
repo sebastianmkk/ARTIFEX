@@ -17,6 +17,7 @@ type DBLog struct {
 // InsertLog appends one log line and returns its auto-assigned id.
 func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	var id int64
+	text = scrubText(text)
 	err := d.QueryRowContext(context.Background(),
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
 		level, tag, text,

@@ -783,6 +783,13 @@ WHERE archive.id=$1 AND archive.task_id=task.id AND task.deleted_at IS NULL AND 
 // DeleteTaskArchiveStub permanently removes the cold task after its package has
 // been staged for deletion. Dependency protection is rechecked transactionally.
 func (d *DB) DeleteTaskArchiveStub(archiveID int64) error {
+	return d.DeleteTaskArchiveStubWithCleanup(archiveID, nil)
+}
+
+// DeleteTaskArchiveStubWithCleanup runs cleanup inside the deletion transaction.
+// A cleanup error rolls every metadata deletion back so the package stays
+// recoverable; success is reported only after cleanup positively succeeds.
+func (d *DB) DeleteTaskArchiveStubWithCleanup(archiveID int64, cleanup func() error) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -833,6 +840,11 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
 		return err
+	}
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -40,18 +41,18 @@ func credentialAPIServer(t *testing.T) (*Server, string) {
 func decodeJSONBody(t *testing.T, body []byte, out any) {
 	t.Helper()
 	if err := json.Unmarshal(body, out); err != nil {
-		t.Fatalf("decode JSON: %v body=%s", err, body)
+		t.Fatal("decode JSON")
 	}
 }
 
 func assertNoSecretMaterial(t *testing.T, label, body string, secrets ...string) {
 	t.Helper()
 	if strings.Contains(body, "enc:v1:") {
-		t.Fatalf("%s leaked ciphertext: %s", label, body)
+		t.Fatal("credential test failure")
 	}
 	for _, secret := range secrets {
 		if strings.Contains(body, secret) {
-			t.Fatalf("%s leaked secret %q: %s", label, secret, body)
+			t.Fatal("credential test failure")
 		}
 	}
 }
@@ -64,12 +65,12 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	// API-03: unauthenticated writes fail and write nothing.
 	w := keyRequest(t, h, "PUT", "/api/credentials/common", "", `{"domain":"api-vault.example.test","username":"u","password":"p"}`)
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("unauth put status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("unauth put status")
 	}
 	// API keys are not operator sessions for the vault API.
 	keyResp := keyRequest(t, h, "POST", "/api/api-keys", token, `{"name":"vault-test","scopes":["tasks:read","tasks:write"]}`)
 	if keyResp.Code != http.StatusCreated {
-		t.Fatalf("api key create status=%d body=%s", keyResp.Code, keyResp.Body.String())
+		t.Fatal("api key create status")
 	}
 	var apiKey struct {
 		Key string `json:"key"`
@@ -80,36 +81,36 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	apiKeyRec := httptest.NewRecorder()
 	h.ServeHTTP(apiKeyRec, apiKeyReq)
 	if apiKeyRec.Code != http.StatusForbidden && apiKeyRec.Code != http.StatusBadRequest && apiKeyRec.Code != http.StatusUnauthorized {
-		t.Fatalf("api key vault write status=%d body=%s", apiKeyRec.Code, apiKeyRec.Body.String())
+		t.Fatal("api key vault write status")
 	}
 	var rows int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&rows); err != nil || rows != 0 {
-		t.Fatalf("unauthenticated/api-key write created rows=%d err=%v", rows, err)
+		t.Fatal("unauthenticated/api-key write created rows")
 	}
 
 	// Create common credential: metadata response only, no plaintext/ciphertext.
 	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"domain":" API-Vault.Example.TEST ","username":" api-user ","auth_type":"bearer","token":%q,"note":"first note"}`, tokenSecret))
 	if w.Code != http.StatusOK {
-		t.Fatalf("create common status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("create common status")
 	}
 	assertNoSecretMaterial(t, "create common", w.Body.String(), tokenSecret, "api-synthetic-token")
 	var created pgdb.CredentialMetadata
 	decodeJSONBody(t, w.Body.Bytes(), &created)
 	if created.ID <= 0 || created.Domain != "api-vault.example.test" || created.Username != "api-user" || created.AuthType != "bearer" || !created.HasSecret {
-		t.Fatalf("created metadata = %+v", created)
+		t.Fatal("created metadata")
 	}
 	var storedCipher string
 	if err := s.m.pg.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, created.ID).Scan(&storedCipher); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(storedCipher, "enc:v1:") || strings.Contains(storedCipher, tokenSecret) {
-		t.Fatalf("stored common ciphertext envelope invalid: %q", storedCipher)
+		t.Fatal("stored common ciphertext envelope invalid")
 	}
 
 	// Blank secret on edit preserves the existing ciphertext.
 	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"id":%d,"domain":"api-vault.example.test","username":"api-user","auth_type":"basic","note":"edited"}`, created.ID))
 	if w.Code != http.StatusOK {
-		t.Fatalf("edit common status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("edit common status")
 	}
 	assertNoSecretMaterial(t, "edit common", w.Body.String(), tokenSecret, storedCipher)
 	var afterCipher string
@@ -130,52 +131,52 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	} {
 		w = keyRequest(t, h, "PUT", "/api/credentials/common", token, body)
 		if w.Code != http.StatusBadRequest && w.Code != http.StatusConflict {
-			t.Fatalf("invalid common body status=%d body=%s input=%.80s", w.Code, w.Body.String(), body)
+			t.Fatal("invalid common body status")
 		}
 		assertNoSecretMaterial(t, "invalid common", w.Body.String(), "password")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&rows); err != nil || rows != 1 {
-		t.Fatalf("invalid common writes changed row count=%d err=%v", rows, err)
+		t.Fatal("invalid common writes changed row count")
 	}
 
 	// Add more common rows to exercise bounded metadata pagination, search and filter.
 	for i := 0; i < 5; i++ {
 		w = keyRequest(t, h, "PUT", "/api/credentials/common", token, fmt.Sprintf(`{"domain":"api-page-%d.example.test","username":"page-user-%d","password":"page-secret-%d"}`, i, i, i))
 		if w.Code != http.StatusOK {
-			t.Fatalf("page common create status=%d body=%s", w.Code, w.Body.String())
+			t.Fatal("page common create status")
 		}
 		assertNoSecretMaterial(t, "page common", w.Body.String(), fmt.Sprintf("page-secret-%d", i))
 	}
 	w = keyRequest(t, h, "GET", "/api/credentials/common?page=1&size=1000", token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("list common status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("list common status")
 	}
 	assertNoSecretMaterial(t, "list common", w.Body.String(), tokenSecret, "page-secret")
 	var page pgdb.CommonCredentialPage
 	decodeJSONBody(t, w.Body.Bytes(), &page)
 	if page.Total != 6 || page.Size != 100 || page.Page != 1 || len(page.Items) != 6 {
-		t.Fatalf("bounded page = total:%d size:%d page:%d items:%d", page.Total, page.Size, page.Page, len(page.Items))
+		t.Fatal("bounded page = total")
 	}
 	w = keyRequest(t, h, "GET", "/api/credentials/common?page=2&size=2", token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("list common page2 status=%d", w.Code)
+		t.Fatal("list common page2 status")
 	}
 	decodeJSONBody(t, w.Body.Bytes(), &page)
 	if page.Page != 2 || page.Size != 2 || len(page.Items) != 2 || page.Total != 6 {
-		t.Fatalf("page2 = %+v", page)
+		t.Fatal("page2")
 	}
 	w = keyRequest(t, h, "GET", "/api/credentials/common?q=page-user-3", token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("search common status=%d", w.Code)
+		t.Fatal("search common status")
 	}
 	decodeJSONBody(t, w.Body.Bytes(), &page)
 	if page.Total != 1 || page.Items[0].Username != "page-user-3" {
-		t.Fatalf("search page = %+v", page)
+		t.Fatal("search page")
 	}
 	w = keyRequest(t, h, "GET", "/api/credentials/common?domain=API-VAULT.example.test", token, "")
 	decodeJSONBody(t, w.Body.Bytes(), &page)
 	if page.Total != 1 || page.Items[0].ID != created.ID {
-		t.Fatalf("domain filter page = %+v", page)
+		t.Fatal("domain filter page")
 	}
 
 	if _, err := s.m.pg.Exec(`DELETE FROM common_credentials WHERE domain LIKE 'api-page-%'`); err != nil {
@@ -190,11 +191,11 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	]}`)
 	w = keyRequest(t, h, "POST", "/api/tasks", token, createBody)
 	if w.Code != http.StatusCreated {
-		t.Fatalf("create task with credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("create task with credentials status")
 	}
 	assertNoSecretMaterial(t, "create task", w.Body.String(), "task-initial-secret", tokenSecret)
 	if strings.Contains(w.Body.String(), "page-secret") {
-		t.Fatalf("create task response leaked snapshot secret: %s", w.Body.String())
+		t.Fatal("create task response leaked snapshot secret")
 	}
 	var createdTask struct {
 		ID          string                    `json:"id"`
@@ -202,38 +203,38 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	}
 	decodeJSONBody(t, w.Body.Bytes(), &createdTask)
 	if createdTask.ID == "" || len(createdTask.Credentials) != 3 {
-		t.Fatalf("create task response credentials=%+v body=%s", createdTask.Credentials, w.Body.String())
+		t.Fatal("create task response credentials")
 	}
 	origins := map[string]int{}
 	for _, meta := range createdTask.Credentials {
 		origins[meta.Origin]++
 		if !meta.HasSecret && meta.Username != "create-me" {
-			t.Fatalf("unexpected missing secret metadata: %+v", meta)
+			t.Fatal("unexpected missing secret metadata")
 		}
 	}
 	if origins["task"] != 2 || origins["common"] != 1 {
-		t.Fatalf("create task response metadata origins=%v", origins)
+		t.Fatal("create task response metadata origins")
 	}
 	// Invalid credential input fails atomically: no task created.
 	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"bad creds","goal":"should fail","credentials":[{"domain":"","username":"u","password":"p"}]}`)
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("invalid initial credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("invalid initial credentials status")
 	}
 	var tasksAfter int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM tasks`).Scan(&tasksAfter)
 	if tasksAfter != tasksBefore+1 {
-		t.Fatalf("invalid credential task creation changed tasks %d -> %d", tasksBefore, tasksAfter)
+		t.Fatal("invalid credential task creation changed tasks")
 	}
 	// Task creation without credentials succeeds.
 	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"no creds task","goal":"optional credentials"}`)
 	if w.Code != http.StatusCreated {
-		t.Fatalf("create task without credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("create task without credentials status")
 	}
 
 	// GET task credentials: metadata only, optional domain filter, task isolation.
 	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials", token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("task credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("task credentials status")
 	}
 	assertNoSecretMaterial(t, "task credentials", w.Body.String(), "task-initial-secret", tokenSecret, "page-secret")
 	var taskCreds struct {
@@ -242,98 +243,148 @@ func TestCredentialVaultAPIMetadataAuthPaginationAndNoMutation(t *testing.T) {
 	}
 	decodeJSONBody(t, w.Body.Bytes(), &taskCreds)
 	if taskCreds.Total != 3 || len(taskCreds.Items) != 3 {
-		t.Fatalf("task credential metadata = %+v", taskCreds)
+		t.Fatal("task credential metadata")
 	}
 	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials?domain=API-EMPTY.example.test", token, "")
 	decodeJSONBody(t, w.Body.Bytes(), &taskCreds)
 	if taskCreds.Total != 1 || taskCreds.Items[0].Username != "create-me" || taskCreds.Items[0].HasSecret {
-		t.Fatalf("filtered task credentials = %+v", taskCreds)
+		t.Fatal("filtered task credentials")
 	}
 	w = keyRequest(t, h, "GET", "/api/tasks/999999999/credentials", token, "")
 	if w.Code != http.StatusNotFound {
-		t.Fatalf("missing task credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("missing task credentials status")
 	}
 	w = keyRequest(t, h, "GET", "/api/tasks/not-a-task/credentials", token, "")
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("invalid task id credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("invalid task id credentials status")
 	}
 
 	// CRT-06: no post-creation operator task credential mutation routes exist.
 	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
 		w = keyRequest(t, h, method, "/api/tasks/"+createdTask.ID+"/credentials", token, `{"domain":"mutate.example.test","username":"u","password":"p"}`)
 		if w.Code != http.StatusMethodNotAllowed && w.Code != http.StatusNotFound {
-			t.Fatalf("%s task credentials status=%d body=%s, want method not allowed", method, w.Code, w.Body.String())
+			t.Fatal("credential test failure")
 		}
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, createdTask.ID).Scan(&rows); err != nil || rows != 3 {
-		t.Fatalf("mutation attempt changed task credential rows=%d err=%v", rows, err)
+		t.Fatal("mutation attempt changed task credential rows")
 	}
 
 	// Delete common entry leaves task snapshot in place; delete missing -> 404.
 	w = keyRequest(t, h, "DELETE", "/api/credentials/common/"+strconv.FormatInt(created.ID, 10), token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("delete common status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("delete common status")
 	}
 	assertNoSecretMaterial(t, "delete common", w.Body.String(), tokenSecret)
 	w = keyRequest(t, h, "DELETE", "/api/credentials/common/"+strconv.FormatInt(created.ID, 10), token, "")
 	if w.Code != http.StatusNotFound {
-		t.Fatalf("delete missing status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("delete missing status")
 	}
 	w = keyRequest(t, h, "DELETE", "/api/credentials/common/not-a-number", token, "")
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("delete invalid id status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("delete invalid id status")
 	}
 	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials", token, "")
 	decodeJSONBody(t, w.Body.Bytes(), &taskCreds)
 	if taskCreds.Total != 3 {
-		t.Fatalf("common delete removed task snapshot: %+v", taskCreds)
+		t.Fatal("common delete removed task snapshot")
 	}
 
-	// FLG: disabling the vault rejects writes/reads without removing data.
+	// FLG: disabling the vault rejects writes/reads without removing data or mutating tasks.
+	var tasksBeforeDisable string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(string_agg(row_to_json(t)::text, '|' ORDER BY t.id), '') FROM (
+SELECT id,name,description,goal,status,paused,queued,archived_at,deleted_at,completed_at,updated_at FROM tasks
+) t`).Scan(&tasksBeforeDisable); err != nil {
+		t.Fatal(err)
+	}
+	var commonBeforeDisable int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&commonBeforeDisable); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(s.m.dir, "keys", "secret.key")); err != nil {
+		t.Fatal("disable removed key file")
+	}
+	var tasksAfterDisable string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(string_agg(row_to_json(t)::text, '|' ORDER BY t.id), '') FROM (
+SELECT id,name,description,goal,status,paused,queued,archived_at,deleted_at,completed_at,updated_at FROM tasks
+) t`).Scan(&tasksAfterDisable); err != nil {
+		t.Fatal(err)
+	}
+	if tasksAfterDisable != tasksBeforeDisable {
+		t.Fatal("disabling vault mutated tasks")
+	}
+	var commonAfterDisable int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&commonAfterDisable); err != nil || commonAfterDisable != commonBeforeDisable {
+		t.Fatal("disabling vault removed common rows")
+	}
 	w = keyRequest(t, h, "GET", "/api/tasks/"+createdTask.ID+"/credentials", token, "")
 	if w.Code != http.StatusForbidden {
-		t.Fatalf("disabled task credentials status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("disabled task credentials status")
 	}
 	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"api-disabled.example.test","username":"u","password":"p"}`)
 	if w.Code != http.StatusForbidden {
-		t.Fatalf("disabled common put status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("disabled common put status")
 	}
 	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"disabled creds","goal":"rejected","credentials":[{"domain":"api-disabled.example.test","username":"u","password":"p"}]}`)
 	if w.Code != http.StatusForbidden && w.Code != http.StatusBadRequest {
-		t.Fatalf("disabled task create status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("disabled task create status")
 	}
 	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"disabled no creds","goal":"legacy path"}`)
 	if w.Code != http.StatusCreated {
-		t.Fatalf("disabled task create no creds status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("disabled task create no creds status")
 	}
 	var disabledCreds int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=(SELECT max(id) FROM tasks)`).Scan(&disabledCreds)
 	if disabledCreds != 0 {
-		t.Fatalf("disabled task creation wrote %d credential rows", disabledCreds)
+		t.Fatal("disabled task creation wrote")
 	}
 	var vaultRows int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, createdTask.ID).Scan(&vaultRows)
 	if vaultRows != 3 {
-		t.Fatalf("disable rollback lost task credential rows: %d", vaultRows)
+		t.Fatal("disable rollback lost task credential rows")
 	}
 	var totalBeforeEnable int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials`).Scan(&totalBeforeEnable)
+	var tasksBeforeEnable, activityBeforeEnable string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(string_agg(row_to_json(t)::text, '|' ORDER BY t.id), '') FROM (
+SELECT id,name,description,goal,status,paused,queued,archived_at,deleted_at,completed_at,updated_at FROM tasks
+) t`).Scan(&tasksBeforeEnable); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*)::text FROM activity`).Scan(&activityBeforeEnable); err != nil {
+		t.Fatal(err)
+	}
 	w = keyRequest(t, h, "PUT", "/api/settings", token, `{"credential_vault_enabled":true}`)
 	if w.Code != http.StatusOK {
-		t.Fatalf("re-enable settings status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("re-enable settings status")
 	}
 	// FLG-02: enabling does not create credentials, mutate tasks, or start tasks.
 	var rowsAfterEnable int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials`).Scan(&rowsAfterEnable)
 	if rowsAfterEnable != totalBeforeEnable {
-		t.Fatalf("enabling vault mutated credentials: %d -> %d", totalBeforeEnable, rowsAfterEnable)
+		t.Fatal("enabling vault mutated credentials")
+	}
+	var tasksAfterEnable, activityAfterEnable string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(string_agg(row_to_json(t)::text, '|' ORDER BY t.id), '') FROM (
+SELECT id,name,description,goal,status,paused,queued,archived_at,deleted_at,completed_at,updated_at FROM tasks
+) t`).Scan(&tasksAfterEnable); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*)::text FROM activity`).Scan(&activityAfterEnable); err != nil {
+		t.Fatal(err)
+	}
+	if tasksAfterEnable != tasksBeforeEnable {
+		t.Fatal("enabling vault mutated existing task rows")
+	}
+	if activityAfterEnable != activityBeforeEnable {
+		t.Fatal("enabling vault started task activity")
 	}
 	w = keyRequest(t, h, "GET", "/api/credentials/common", token, "")
 	if w.Code != http.StatusOK {
-		t.Fatalf("re-enabled common list status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("re-enabled common list status")
 	}
 }
 
@@ -345,7 +396,7 @@ func TestCredentialVaultSettingsDisabledDefault(t *testing.T) {
 	// Default setting payload exposes the flag without touching DB.
 	payload := s.settingsPayload()
 	if enabled, ok := payload["credential_vault_enabled"].(bool); !ok || enabled {
-		t.Fatalf("settings payload credential_vault_enabled = %v", payload["credential_vault_enabled"])
+		t.Fatal("settings payload credential_vault_enabled")
 	}
 }
 
@@ -360,10 +411,10 @@ func TestCredentialVaultLogRedactionAndRollbackPreservesKeyMaterial(t *testing.T
 	keyPath := filepath.Join(s.m.dir, "keys", "secret.key")
 	info, err := os.Stat(keyPath)
 	if err != nil {
-		t.Fatalf("key file missing: %v", err)
+		t.Fatal("key file missing")
 	}
 	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("key file mode = %o", info.Mode().Perm())
+		t.Fatal("key file mode")
 	}
 	var logBuf strings.Builder
 	previousWriter := log.Writer()
@@ -376,50 +427,57 @@ func TestCredentialVaultLogRedactionAndRollbackPreservesKeyMaterial(t *testing.T
 	const taskSecret = "log-synthetic-secret-2"
 	w := keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"log-vault.example.test","username":"log-user","password":"`+firstSecret+`"}`)
 	if w.Code != http.StatusOK {
-		t.Fatalf("log test put status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("log test put status")
 	}
 	w = keyRequest(t, h, "POST", "/api/tasks", token, `{"description":"log task","goal":"log check","credentials":[{"domain":"log-task.example.test","username":"log-user","password":"`+taskSecret+`"}]}`)
 	if w.Code != http.StatusCreated {
-		t.Fatalf("log test task status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("log test task status")
 	}
 	w = keyRequest(t, h, "PUT", "/api/credentials/common", token, `{"domain":"","username":"log-user","password":"`+firstSecret+`"}`)
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("log test invalid status=%d body=%s", w.Code, w.Body.String())
+		t.Fatal("log test invalid status")
 	}
 	if strings.Contains(logBuf.String(), firstSecret) || strings.Contains(logBuf.String(), taskSecret) || strings.Contains(logBuf.String(), "enc:v1:") {
-		t.Fatalf("logs leaked credential data: %s", logBuf.String())
+		t.Fatal("logs leaked credential data")
 	}
 	// Rollback keeps key material and tables intact.
 	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(keyPath); err != nil {
-		t.Fatalf("disable removed key file: %v", err)
+		t.Fatal("disable removed key file")
 	}
 	var rows int
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&rows); err != nil || rows != 1 {
-		t.Fatalf("disable removed common rows: %d err=%v", rows, err)
+		t.Fatal("disable removed common rows")
 	}
 	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials`).Scan(&rows); err != nil || rows < 1 {
-		t.Fatalf("disable removed task rows: %d err=%v", rows, err)
+		t.Fatal("disable removed task rows")
 	}
 }
 
 func freshCredentialTestDSN(t *testing.T) string {
 	t.Helper()
-	base := os.Getenv("ARTIFEX_PG_DSN")
+	base := strings.TrimSpace(os.Getenv("ARTIFEX_PG_DSN"))
+	if base == "" {
+		t.Skip("ARTIFEX_PG_DSN required for isolated integration tests")
+	}
 	u, err := url.Parse(base)
 	if err != nil || u.Hostname() == "" {
-		t.Skip("ARTIFEX_PG_DSN required for isolated integration tests")
+		t.Fatal("ARTIFEX_PG_DSN must be a valid disposable loopback PostgreSQL URL")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		t.Fatal("credential fixtures require explicit loopback PostgreSQL")
 	}
 	admin, err := sql.Open("pgx", base)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("open loopback PostgreSQL admin connection")
 	}
 	name := fmt.Sprintf("artifex_cred_rot_%d", time.Now().UnixNano())
 	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
 		admin.Close()
-		t.Fatal(err)
+		t.Fatal("create disposable credential fixture database")
 	}
 	t.Cleanup(func() {
 		_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
@@ -463,10 +521,10 @@ func TestCredentialVaultStartupRotationUsesActiveKeyAfterOldKey(t *testing.T) {
 	t.Setenv("ARTIFEX_SECRET_KEY_OLD", oldKey)
 	m2, err := NewManager(dir, "")
 	if err != nil {
-		t.Fatalf("startup rotation: %v", err)
+		t.Fatal("startup rotation")
 	}
 	if err := m2.pg.CredentialVault().VerifyActiveKey(ctx); err != nil {
-		t.Fatalf("startup rotation did not leave all rows on active key: %v", err)
+		t.Fatal("startup rotation did not leave all rows on active key")
 	}
 	if err := m2.Close(); err != nil {
 		t.Fatal(err)
@@ -475,11 +533,11 @@ func TestCredentialVaultStartupRotationUsesActiveKeyAfterOldKey(t *testing.T) {
 	t.Setenv("ARTIFEX_SECRET_KEY_OLD", "")
 	m3, err := NewManager(dir, "")
 	if err != nil {
-		t.Fatalf("startup after old key retired: %v", err)
+		t.Fatal("startup after old key retired")
 	}
 	defer m3.Close()
 	page, err := m3.pg.CredentialVault().ListCommonCredentialMetadata(ctx, "rot-start.example.test", "", 1, 20)
 	if err != nil || page.Total != 1 || !page.Items[0].HasSecret {
-		t.Fatalf("rotated row lookup = %+v err=%v", page, err)
+		t.Fatal("rotated row lookup")
 	}
 }

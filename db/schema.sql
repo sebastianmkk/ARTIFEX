@@ -1624,13 +1624,24 @@ CREATE TABLE IF NOT EXISTS common_credentials (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_common_credentials_domain_username UNIQUE (domain, username),
     CONSTRAINT common_credentials_domain_bounds CHECK (
-        domain <> '' AND domain = lower(btrim(domain)) AND char_length(domain) <= 253
+        domain <> '' AND domain = lower(domain) AND domain = btrim(domain)
+        AND domain !~ '[[:space:]]' AND domain !~ '[[:cntrl:]]' AND domain !~ '[/?#@]' AND strpos(domain, chr(92)) = 0
+        AND char_length(domain) <= 253
+        AND (
+            domain !~ ':'
+            OR (domain ~ '^(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9._-]*):[0-9]{1,5}$'
+                AND substring(domain from ':([0-9]+)$')::int BETWEEN 1 AND 65535)
+            OR try_inet(domain) IS NOT NULL
+        )
     ),
     CONSTRAINT common_credentials_username_bounds CHECK (
-        username <> '' AND username = btrim(username) AND char_length(username) <= 320
+        username <> '' AND username = btrim(username) AND username !~ '[[:space:]]'
+        AND username !~ '[[:cntrl:]]' AND position(':' in username) = 0
+        AND char_length(username) <= 320
     ),
     CONSTRAINT common_credentials_auth_type_bounds CHECK (
-        auth_type <> '' AND auth_type = btrim(auth_type) AND char_length(auth_type) <= 64
+        auth_type <> '' AND auth_type = btrim(auth_type) AND auth_type !~ '[[:space:]]'
+        AND auth_type !~ '[[:cntrl:]]' AND char_length(auth_type) <= 64
     ),
     CONSTRAINT common_credentials_note_bounds CHECK (
         note IS NULL OR char_length(note) <= 2000
@@ -1659,13 +1670,24 @@ CREATE TABLE IF NOT EXISTS task_credentials (
     updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT uq_task_credentials_task_domain_username UNIQUE (task_id, domain, username),
     CONSTRAINT task_credentials_domain_bounds CHECK (
-        domain <> '' AND domain = lower(btrim(domain)) AND char_length(domain) <= 253
+        domain <> '' AND domain = lower(domain) AND domain = btrim(domain)
+        AND domain !~ '[[:space:]]' AND domain !~ '[[:cntrl:]]' AND domain !~ '[/?#@]' AND strpos(domain, chr(92)) = 0
+        AND char_length(domain) <= 253
+        AND (
+            domain !~ ':'
+            OR (domain ~ '^(\[[0-9a-f:]+\]|[a-z0-9][a-z0-9._-]*):[0-9]{1,5}$'
+                AND substring(domain from ':([0-9]+)$')::int BETWEEN 1 AND 65535)
+            OR try_inet(domain) IS NOT NULL
+        )
     ),
     CONSTRAINT task_credentials_username_bounds CHECK (
-        username <> '' AND username = btrim(username) AND char_length(username) <= 320
+        username <> '' AND username = btrim(username) AND username !~ '[[:space:]]'
+        AND username !~ '[[:cntrl:]]' AND position(':' in username) = 0
+        AND char_length(username) <= 320
     ),
     CONSTRAINT task_credentials_auth_type_bounds CHECK (
-        auth_type <> '' AND auth_type = btrim(auth_type) AND char_length(auth_type) <= 64
+        auth_type <> '' AND auth_type = btrim(auth_type) AND auth_type !~ '[[:space:]]'
+        AND auth_type !~ '[[:cntrl:]]' AND char_length(auth_type) <= 64
     ),
     CONSTRAINT task_credentials_note_bounds CHECK (
         note IS NULL OR char_length(note) <= 2000

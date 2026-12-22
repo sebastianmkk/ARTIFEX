@@ -7,8 +7,9 @@ import (
 	"errors"
 	"github.com/sebastian93921/artifex/locale"
 
-	"github.com/sebastian93921/artifex/sidequestion"
 	"github.com/google/uuid"
+	"github.com/sebastian93921/artifex/secretredact"
+	"github.com/sebastian93921/artifex/sidequestion"
 )
 
 var ErrSideBusy = locale.NewError("A side question is already being answered in this conversation")
@@ -45,6 +46,7 @@ func (d *DB) SaveSideSnapshot(ctx context.Context, s sidequestion.Snapshot) erro
 	if err != nil {
 		return err
 	}
+	b = secretredact.ScrubJSON(b)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -158,6 +160,7 @@ func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchang
 }
 
 func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clientID, question string) (*sidequestion.Exchange, bool, error) {
+	question = scrubText(question)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
@@ -201,6 +204,8 @@ func (d *DB) StartSideRequest(ctx context.Context, s sidequestion.Snapshot, clie
 // Conditional updates cannot resurrect deleted history or overwrite a terminal
 // cancellation with a late provider callback.
 func (d *DB) UpdateSideRequest(ctx context.Context, e sidequestion.Exchange) (bool, error) {
+	e.Answer = scrubText(e.Answer)
+	e.Error = scrubText(e.Error)
 	usage, err := json.Marshal(e.Usage)
 	if err != nil {
 		return false, err
@@ -270,6 +275,7 @@ func (d *DB) SaveSideMemory(ctx context.Context, e sidequestion.Exchange, memory
 	if err != nil {
 		return err
 	}
+	raw = secretredact.ScrubJSON(raw)
 	result, err := d.ExecContext(ctx, `UPDATE side_question_sessions s SET memory=$3 WHERE s.session_key=$1 AND s.generation=$2
 AND EXISTS(SELECT 1 FROM side_question_requests r WHERE r.id=$4 AND r.session_key=s.session_key AND r.generation=s.generation AND r.status='running')`, e.SessionKey, e.Generation, string(raw), e.ID)
 	if err != nil {

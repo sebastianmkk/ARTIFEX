@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/sebastian93921/artifex/locale"
+	"github.com/sebastian93921/artifex/secretredact"
 	"io"
 	"net/url"
 	"sort"
@@ -532,6 +533,7 @@ func encodeArchiveRows(rows interface {
 		if err := rows.Scan(&raw); err != nil {
 			return nil, 0, err
 		}
+		raw = secretredact.ScrubBytes(raw)
 		if count > 0 {
 			output.WriteByte(',')
 		}
@@ -556,6 +558,7 @@ func writeArchiveRows(rows interface {
 		if err := rows.Scan(&raw); err != nil {
 			return 0, err
 		}
+		raw = secretredact.ScrubBytes(raw)
 		if written, err := writer.Write(raw); err != nil {
 			return 0, err
 		} else if written != len(raw) {

@@ -492,7 +492,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		return nil, locale.Errorf("credential vault: %w", err)
 	}
 	pg.SetCredentialVault(credentialVault)
-	if os.Getenv("ARTIFEX_SECRET_KEY_OLD") != "" {
+	if credentialVault.Enabled() && os.Getenv("ARTIFEX_SECRET_KEY_OLD") != "" {
 		stats, rotateErr := credentialVault.Rotate(context.Background(), 100)
 		if rotateErr != nil {
 			pg.Close()
@@ -500,7 +500,6 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		log.Printf("[credential-vault] rotated common=%d task=%d already_active=%d", stats.CommonRotated, stats.TaskRotated, stats.AlreadyActive)
 	}
-	agent.CredentialVaultProvider = pg.CredentialVault
 	if err := loadLanguage(pg); err != nil {
 		pg.Close()
 		return nil, locale.Errorf("load language setting: %w", err)

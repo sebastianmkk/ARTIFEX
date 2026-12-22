@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/sebastian93921/artifex/secretredact"
 )
 
 // InterceptRule is one row of intercept_rules.
@@ -110,10 +112,11 @@ func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 // convID == 0 → conversation_id stored as NULL (background task).
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
+	raw := json.RawMessage(secretredact.ScrubJSON(input))
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
+	reason = scrubText(reason)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -146,10 +149,11 @@ func (d *DB) DecideInterceptPending(id int64, status string) error {
 // rule matches for observability — they don't block and need no user action, so unlike
 // CreateInterceptPending (which starts 'pending') this records the outcome directly.
 func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
+	raw := json.RawMessage(secretredact.ScrubJSON(input))
 	if len(raw) == 0 {
 		raw = json.RawMessage("{}")
 	}
+	reason = scrubText(reason)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -262,7 +266,7 @@ func firstAudit(audits []*InterceptAudit) any {
 	if err != nil {
 		return nil
 	}
-	return raw
+	return json.RawMessage(secretredact.ScrubJSON(raw))
 }
 
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)

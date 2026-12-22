@@ -20,7 +20,10 @@ func init() {
 		{"%w: auth_type must be bounded", "%w: 驗證類型長度必須受限"},
 		{"%w: note must be bounded", "%w: 備註長度必須受限"},
 		{"%w: secret payload exceeds 32 KiB", "%w: 密鑰載荷超過 32 KiB"},
+		{"%w: domain host:port is invalid", "%w: 網域主機連接埠無效"},
+		{"credential vault rotation requires the exclusive task archive worker lock", "憑證庫輪換需要獨佔任務封存工作鎖"},
 		{"restore task_credentials: %w", "還原 task_credentials：%w"},
+		{"restore staged archive package after failed final delete: %w", "最終刪除失敗後還原暫存封存套件：%w"},
 	} {
 		Register(item[0], item[0])
 		RegisterZH(item[0], item[1])

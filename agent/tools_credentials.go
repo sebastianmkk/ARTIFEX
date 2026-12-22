@@ -3,33 +3,23 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/norma/llm"
+	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/locale"
-	"strings"
-
-	actool "github.com/Autumn-27/norma/tool"
 )
 
-// CredentialVaultProvider resolves the server's vault for task agents.
-var CredentialVaultProvider func() *db.CredentialVault
-
 func (t *ToolSet) SetCredentialVault(v *db.CredentialVault) { t.vault = v }
-
-func (t *ToolSet) credentialVault() *db.CredentialVault {
-	if t.vault != nil {
-		return t.vault
-	}
-	if CredentialVaultProvider != nil {
-		return CredentialVaultProvider()
-	}
-	return nil
-}
 
 func (t *ToolSet) resolveTaskVault(ctx context.Context) (*db.CredentialVault, error) {
 	if t.taskID <= 0 {
 		return nil, locale.NewError("requires task context; no current task")
 	}
-	vault := t.credentialVault()
+	vault := t.vault
 	if vault == nil || !vault.Enabled() {
 		return nil, locale.NewError("credential vault is unavailable")
 	}
@@ -76,13 +66,18 @@ func (t *ToolSet) saveTaskCredential() actool.CoreTool {
 }
 
 func (t *ToolSet) listTaskCredentials() actool.CoreTool {
-	return readTool(
-		"list_task_credentials",
-		locale.Text(t.language, "List this task's stored credentials for one exact domain, including secret payloads, so you can reuse an existing account before creating another."),
-		obj(map[string]any{
+	return actool.Build(actool.Spec{
+		Name:        "list_task_credentials",
+		Description: locale.Text(t.language, "List this task's stored credentials for one exact domain, including secret payloads, so you can reuse an existing account before creating another."),
+		Schema: obj(map[string]any{
 			"domain": str(locale.Text(t.language, "Exact target domain to retrieve credentials for")),
 		}, "domain"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision {
+			return acperm.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Domain string `json:"domain"`
 			}
@@ -97,6 +92,41 @@ func (t *ToolSet) listTaskCredentials() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(locale.ErrorMessage(locale.FromContext(ctx), err)), nil
 			}
-			return jsonResult(map[string]any{"credentials": entries})
-		})
+			return boundedJSONResult(map[string]any{"credentials": entries}, tc)
+		},
+	})
+}
+
+func boundedJSONResult(v any, tc *actool.ToolContext) (actool.Result, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	max := 30000
+	if tc != nil && tc.MaxOutputChars > 0 {
+		max = tc.MaxOutputChars
+	}
+	if len(b) <= max {
+		return actool.Text(string(b)), nil
+	}
+	if max < 64 {
+		return actool.Errorf("credential list output exceeds the tool output limit"), nil
+	}
+	s := string(b)
+	var blocks []llm.ContentBlock
+	for len(s) > 0 {
+		end := max
+		if end > len(s) {
+			end = len(s)
+		}
+		for end < len(s) && end > 0 && !utf8.RuneStart(s[end]) {
+			end--
+		}
+		if end == 0 {
+			return actool.Errorf("credential list output exceeds the tool output limit"), nil
+		}
+		blocks = append(blocks, llm.TextBlock(s[:end]))
+		s = s[end:]
+	}
+	return actool.Result{Content: blocks}, nil
 }

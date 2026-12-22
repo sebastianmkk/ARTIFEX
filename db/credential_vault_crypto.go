@@ -12,9 +12,14 @@ import (
 	"errors"
 	"fmt"
 	"github.com/sebastian93921/artifex/locale"
+	"github.com/sebastian93921/artifex/secretredact"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -156,19 +161,54 @@ func (k *CredentialKeyring) open(aad, envelope string) ([]byte, error) {
 func hasEncryptedCredentialRows(db *sql.DB) (bool, error) {
 	var exists bool
 	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM common_credentials)
- OR EXISTS(SELECT 1 FROM task_credentials WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext <> '')`).Scan(&exists); err != nil {
+ OR EXISTS(SELECT 1 FROM task_credentials WHERE secret_ciphertext IS NOT NULL AND secret_ciphertext <> '')
+ OR EXISTS(SELECT 1 FROM task_archives WHERE archive_path <> '' AND state NOT IN ('delete_queued','deleting','delete_failed')
+   AND data_counts->>'task_credentials' ~ '^[0-9]+$' AND (data_counts->>'task_credentials')::bigint > 0)`).Scan(&exists); err != nil {
 		return false, err
 	}
 	return exists, nil
 }
 
+func checkCredentialKeyDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm()&0o077 != 0 {
+		return ErrCredentialVaultKey
+	}
+	return nil
+}
+
 func readCredentialKeyFile(path string) ([]byte, bool, error) {
-	raw, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return nil, true, ErrCredentialVaultKey
+	}
+	if err := checkCredentialKeyDir(filepath.Dir(path)); err != nil {
+		return nil, true, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, true, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || opened.Mode().Perm() != 0o600 {
+		return nil, true, ErrCredentialVaultKey
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, true, err
 	}
 	key, err := ParseCredentialKey(string(raw))
 	if err != nil {
@@ -178,7 +218,14 @@ func readCredentialKeyFile(path string) ([]byte, bool, error) {
 }
 
 func writeCredentialKeyFile(path string, key []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := checkCredentialKeyDir(dir); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
 	data := []byte(base64.StdEncoding.EncodeToString(key) + "\n")
@@ -213,6 +260,16 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 	}
 	var active, previous []byte
 	keyPath := filepath.Join(dataDir, credentialKeyDirName, credentialKeyFilename)
+	if err := checkCredentialKeyDir(filepath.Dir(keyPath)); err != nil {
+		return nil, err
+	}
+	if info, err := os.Lstat(keyPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			return nil, ErrCredentialVaultKey
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if raw := strings.TrimSpace(getenv("ARTIFEX_SECRET_KEY")); raw != "" {
 		key, err := ParseCredentialKey(raw)
 		if err != nil {
@@ -264,7 +321,10 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 	if err != nil {
 		return nil, err
 	}
-	vault := &CredentialVault{db: d, keys: keys}
+	vault := &CredentialVault{db: d, keys: keys, dataDir: dataDir}
+	if err := vault.recoverRotationJournals(context.Background()); err != nil {
+		return nil, err
+	}
 	if err := vault.verifyAnyKey(context.Background()); err != nil {
 		return nil, err
 	}
@@ -272,8 +332,9 @@ func initCredentialVault(dataDir string, d *DB, getenv func(string) string) (*Cr
 }
 
 type CredentialVault struct {
-	db   *DB
-	keys *CredentialKeyring
+	db      *DB
+	keys    *CredentialKeyring
+	dataDir string
 }
 
 func NewCredentialVault(d *DB, keys *CredentialKeyring) (*CredentialVault, error) {
@@ -310,6 +371,88 @@ func (v *CredentialVault) requireEnabled() error {
 	return nil
 }
 
+type credentialRows interface {
+	Next() bool
+	Scan(dest ...any) error
+	Err() error
+	Close() error
+}
+
+func verifyCommonCredentialRows(rows credentialRows, check func(aad, envelope string) error) error {
+	for rows.Next() {
+		var domain, username, envelope string
+		if err := rows.Scan(&domain, &username, &envelope); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := check(commonCredentialAAD(domain, username), envelope); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+func verifyTaskCredentialRows(rows credentialRows, check func(aad, envelope string) error) error {
+	for rows.Next() {
+		var taskID int64
+		var domain, username, envelope string
+		if err := rows.Scan(&taskID, &domain, &username, &envelope); err != nil {
+			rows.Close()
+			return err
+		}
+		if envelope == "" {
+			continue
+		}
+		if err := check(taskCredentialAAD(taskID, domain, username), envelope); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+type rotationRow struct {
+	id                       int64
+	taskID, domain, username string
+	envelope                 string
+}
+
+func readRotationRows(rows credentialRows, taskTable bool) ([]rotationRow, error) {
+	var batch []rotationRow
+	for rows.Next() {
+		var r rotationRow
+		if taskTable {
+			if err := rows.Scan(&r.id, &r.taskID, &r.domain, &r.username, &r.envelope); err != nil {
+				rows.Close()
+				return nil, err
+			}
+		} else {
+			if err := rows.Scan(&r.id, &r.domain, &r.username, &r.envelope); err != nil {
+				rows.Close()
+				return nil, err
+			}
+		}
+		batch = append(batch, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return batch, nil
+}
+
 func (v *CredentialVault) verifyRows(ctx context.Context, allowPrevious bool) error {
 	if v == nil || v.keys == nil {
 		return ErrCredentialVaultKey
@@ -330,39 +473,17 @@ func (v *CredentialVault) verifyRows(ctx context.Context, allowPrevious bool) er
 	if err != nil {
 		return err
 	}
-	for rows.Next() {
-		var domain, username, envelope string
-		if err := rows.Scan(&domain, &username, &envelope); err != nil {
-			rows.Close()
-			return err
-		}
-		if err := check(commonCredentialAAD(domain, username), envelope); err != nil {
-			rows.Close()
-			return err
-		}
-	}
-	if err := rows.Close(); err != nil {
+	if err := verifyCommonCredentialRows(rows, check); err != nil {
 		return err
 	}
 	rows, err = v.db.QueryContext(ctx, `SELECT task_id, domain, username, COALESCE(secret_ciphertext,'') FROM task_credentials`)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID int64
-		var domain, username, envelope string
-		if err := rows.Scan(&taskID, &domain, &username, &envelope); err != nil {
-			return err
-		}
-		if envelope == "" {
-			continue
-		}
-		if err := check(taskCredentialAAD(taskID, domain, username), envelope); err != nil {
-			return err
-		}
+	if err := verifyTaskCredentialRows(rows, check); err != nil {
+		return err
 	}
-	return rows.Err()
+	return v.verifyColdPackages(ctx, allowPrevious)
 }
 
 func (v *CredentialVault) verifyAnyKey(ctx context.Context) error {
@@ -388,11 +509,33 @@ func (v *CredentialVault) Rotate(ctx context.Context, batchSize int) (Credential
 	if v == nil || v.keys == nil {
 		return stats, ErrCredentialVaultKey
 	}
+	if err := v.requireEnabled(); err != nil {
+		return stats, err
+	}
 	if batchSize <= 0 {
 		batchSize = 100
 	}
 	if batchSize > 1000 {
 		batchSize = 1000
+	}
+	locked, lockErr := v.db.WithTaskArchiveWorkerLock(ctx, func() error {
+		var err error
+		stats, err = v.rotateLocked(ctx, batchSize)
+		return err
+	})
+	if lockErr != nil {
+		return stats, lockErr
+	}
+	if !locked {
+		return stats, locale.NewError("credential vault rotation requires the exclusive task archive worker lock")
+	}
+	return stats, nil
+}
+
+func (v *CredentialVault) rotateLocked(ctx context.Context, batchSize int) (CredentialRotationStats, error) {
+	var stats CredentialRotationStats
+	if err := v.recoverRotationJournals(ctx); err != nil {
+		return stats, err
 	}
 	rotateTable := func(table string, aadFor func(aadArgs []string) string) error {
 		var lastID int64
@@ -404,38 +547,12 @@ func (v *CredentialVault) Rotate(ctx context.Context, batchSize int) (Credential
 			if table == "task_credentials" {
 				query = `SELECT id, COALESCE(task_id::text,''), domain, username, COALESCE(secret_ciphertext,'') FROM task_credentials WHERE id>$1 ORDER BY id LIMIT $2`
 			}
-			var rows *sql.Rows
-			var err error
-			rows, err = v.db.QueryContext(ctx, query, lastID, batchSize)
+			rows, err := v.db.QueryContext(ctx, query, lastID, batchSize)
 			if err != nil {
 				return err
 			}
-			type row struct {
-				id                       int64
-				taskID, domain, username string
-				envelope                 string
-			}
-			var batch []row
-			if table == "task_credentials" {
-				for rows.Next() {
-					var r row
-					if err := rows.Scan(&r.id, &r.taskID, &r.domain, &r.username, &r.envelope); err != nil {
-						rows.Close()
-						return err
-					}
-					batch = append(batch, r)
-				}
-			} else {
-				for rows.Next() {
-					var r row
-					if err := rows.Scan(&r.id, &r.domain, &r.username, &r.envelope); err != nil {
-						rows.Close()
-						return err
-					}
-					batch = append(batch, r)
-				}
-			}
-			if err := rows.Close(); err != nil {
+			batch, err := readRotationRows(rows, table == "task_credentials")
+			if err != nil {
 				return err
 			}
 			if len(batch) == 0 {
@@ -491,23 +608,57 @@ func (v *CredentialVault) Rotate(ctx context.Context, batchSize int) (Credential
 	}); err != nil {
 		return stats, err
 	}
-	if err := v.VerifyActiveKey(ctx); err != nil {
+	if err := v.rotateColdPackages(ctx, &stats); err != nil {
+		return stats, err
+	}
+	if err := v.verifyRows(ctx, false); err != nil {
 		return stats, err
 	}
 	return stats, nil
 }
 
+func hasControlOrSpace(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func validCredentialHostPort(domain string) bool {
+	if host, port, err := net.SplitHostPort(domain); err == nil {
+		if host == "" || port == "" {
+			return false
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return false
+		}
+		return true
+	}
+	if ip := net.ParseIP(domain); ip != nil {
+		return strings.Contains(domain, ":")
+	}
+	return false
+}
+
 func normalizeCredentialDomain(raw string) (string, error) {
 	domain := strings.ToLower(strings.TrimSpace(raw))
-	if domain == "" || utf8.RuneCountInString(domain) > CredentialDomainMax || strings.ContainsAny(domain, " \t\r\n/\\\x00") {
+	if domain == "" || utf8.RuneCountInString(domain) > CredentialDomainMax || hasControlOrSpace(domain) ||
+		strings.ContainsAny(domain, "/\\?#@\x00") {
 		return "", locale.Errorf("%w: domain is required and must be a valid bounded domain", ErrCredentialInvalid)
+	}
+	if strings.Contains(domain, ":") && !validCredentialHostPort(domain) {
+		return "", locale.Errorf("%w: domain host:port is invalid", ErrCredentialInvalid)
 	}
 	return domain, nil
 }
 
 func normalizeCredentialUsername(raw string) (string, error) {
 	username := strings.TrimSpace(raw)
-	if username == "" || utf8.RuneCountInString(username) > CredentialUsernameMax || strings.ContainsAny(username, "\r\n\x00") {
+	if username == "" || utf8.RuneCountInString(username) > CredentialUsernameMax ||
+		hasControlOrSpace(username) || strings.ContainsAny(username, ":") {
 		return "", locale.Errorf("%w: username is required and must be bounded", ErrCredentialInvalid)
 	}
 	return username, nil
@@ -518,7 +669,7 @@ func normalizeCredentialAuthType(raw string) (string, error) {
 	if authType == "" {
 		authType = "basic"
 	}
-	if utf8.RuneCountInString(authType) > CredentialAuthTypeMax || strings.ContainsAny(authType, "\r\n\x00") {
+	if utf8.RuneCountInString(authType) > CredentialAuthTypeMax || hasControlOrSpace(authType) {
 		return "", locale.Errorf("%w: auth_type must be bounded", ErrCredentialInvalid)
 	}
 	return authType, nil
@@ -536,6 +687,7 @@ func buildCredentialSecretPayload(password, token, cookie, secret string) ([]byt
 	for key, value := range map[string]string{"password": password, "token": token, "cookie": cookie, "secret": secret} {
 		if value != "" {
 			values[key] = value
+			secretredact.Register(value)
 		}
 	}
 	if len(values) == 0 {

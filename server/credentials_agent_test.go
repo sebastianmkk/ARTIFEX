@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,7 +24,7 @@ func testToolByName(t *testing.T, tools []actool.CoreTool, name string) actool.C
 			return tool
 		}
 	}
-	t.Fatalf("tool %s not found", name)
+	t.Fatal("tool")
 	return nil
 }
 
@@ -32,7 +33,7 @@ func callTestTool(t *testing.T, tool actool.CoreTool, payload any) (map[string]a
 	raw, _ := json.Marshal(payload)
 	res, err := tool.Call(context.Background(), raw, nil)
 	if err != nil {
-		t.Fatalf("%s call error: %v", tool.Name(), err)
+		t.Fatal("credential test failure")
 	}
 	text := res.Flatten()
 	var out map[string]any
@@ -90,33 +91,33 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	// Exact-domain list returns only this task's entries and decrypted secrets.
 	out, text := callTestTool(t, listTool, map[string]any{"domain": " AGENT-TASK.example.test "})
 	if !strings.Contains(text, "agent-initial-secret") || strings.Contains(text, "agent-common-secret") {
-		t.Fatalf("exact domain list response = %s", text)
+		t.Fatal("exact domain list response")
 	}
 	entries, _ := out["credentials"].([]any)
 	if len(entries) != 1 {
-		t.Fatalf("exact domain entries = %v", out)
+		t.Fatal("exact domain entries")
 	}
 	entry := entries[0].(map[string]any)
 	if entry["origin"] != "task" || entry["source"] != "user" || entry["has_secret"] != true {
-		t.Fatalf("exact domain entry metadata = %v", entry)
+		t.Fatal("exact domain entry metadata")
 	}
 	out, _ = callTestTool(t, listTool, map[string]any{"domain": "agent-empty.example.test"})
 	entries, _ = out["credentials"].([]any)
 	if len(entries) != 1 {
-		t.Fatalf("empty initial entry = %v", out)
+		t.Fatal("empty initial entry")
 	}
 	entry = entries[0].(map[string]any)
 	if entry["has_secret"] != false || entry["create_account"] != true || !strings.Contains(fmt.Sprint(entry["instruction"]), "save_task_credential") {
-		t.Fatalf("empty initial instruction metadata = %v", entry)
+		t.Fatal("empty initial instruction metadata")
 	}
 	// Snapshot-only read: live common edit does not change task list.
 	out, text = callTestTool(t, listTool, map[string]any{"domain": "agent-common.example.test"})
 	if !strings.Contains(text, "agent-common-secret") {
-		t.Fatalf("snapshot read = %s", text)
+		t.Fatal("snapshot read")
 	}
 	commonRows, err := vault.ListCommonCredentialMetadata(ctx, "agent-common.example.test", "", 1, 20)
 	if err != nil || len(commonRows.Items) != 1 {
-		t.Fatalf("common row lookup = %+v err=%v", commonRows, err)
+		t.Fatal("common row lookup")
 	}
 	commonID := commonRows.Items[0].ID
 	if _, err := vault.UpdateCommonCredential(ctx, commonID, pgdb.CommonCredentialInput{Domain: "agent-common.example.test", Username: "common-user", Password: "agent-common-changed"}); err != nil {
@@ -124,34 +125,34 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	}
 	out, text = callTestTool(t, listTool, map[string]any{"domain": "agent-common.example.test"})
 	if !strings.Contains(text, "agent-common-secret") || strings.Contains(text, "agent-common-changed") {
-		t.Fatalf("task snapshot changed after live common edit: %s", text)
+		t.Fatal("task snapshot changed after live common edit")
 	}
 
 	// Unrelated and other-task domains return nothing; standalone context fails.
 	out, _ = callTestTool(t, listTool, map[string]any{"domain": "agent-unrelated.example.test"})
 	if entries, _ := out["credentials"].([]any); len(entries) != 0 {
-		t.Fatalf("unrelated domain returned entries: %v", out)
+		t.Fatal("unrelated domain returned entries")
 	}
 	out, _ = callTestTool(t, listTool, map[string]any{"domain": "agent-other.example.test"})
 	if entries, _ := out["credentials"].([]any); len(entries) != 0 {
-		t.Fatalf("cross-task domain returned entries: %v", out)
+		t.Fatal("cross-task domain returned entries")
 	}
 	otherTS := agent.NewToolSet(other.Store, "worker")
 	otherTS.SetTaskID(otherID)
 	otherTS.SetCredentialVault(vault)
 	out, _ = callTestTool(t, testToolByName(t, otherTS.WorkerTools(), "list_task_credentials"), map[string]any{"domain": "agent-task.example.test"})
 	if entries, _ := out["credentials"].([]any); len(entries) != 0 {
-		t.Fatalf("task B read task A credential: %v", out)
+		t.Fatal("task B read task A credential")
 	}
 	standalone := agent.NewToolSet(nil, "worker")
 	standalone.SetCredentialVault(vault)
 	_, text = callTestTool(t, testToolByName(t, standalone.WorkerTools(), "list_task_credentials"), map[string]any{"domain": "agent-task.example.test"})
 	if !strings.Contains(strings.ToLower(text), "task context") || strings.Contains(text, "agent-initial-secret") {
-		t.Fatalf("standalone list result = %s", text)
+		t.Fatal("standalone list result")
 	}
 	_, text = callTestTool(t, testToolByName(t, standalone.WorkerTools(), "save_task_credential"), map[string]any{"domain": "agent-standalone.example.test", "username": "u", "password": "standalone-secret"})
 	if !strings.Contains(strings.ToLower(text), "task context") {
-		t.Fatalf("standalone save result = %s", text)
+		t.Fatal("standalone save result")
 	}
 	var standaloneRows int
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE domain='agent-standalone.example.test'`).Scan(&standaloneRows)
@@ -162,24 +163,24 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	// Agent save produces task/agent origin and overrides a common snapshot without changing common.
 	out, text = callTestTool(t, saveTool, map[string]any{"domain": "agent-saved.example.test", "username": "bob", "password": "agent-saved-secret", "note": "created by worker"})
 	if strings.Contains(text, "agent-saved-secret") || out["origin"] != "task" || out["source"] != "agent" || out["has_secret"] != true {
-		t.Fatalf("save tool result = %s", text)
+		t.Fatal("save tool result")
 	}
 	out, text = callTestTool(t, saveTool, map[string]any{"domain": "agent-common.example.test", "username": "common-user", "password": "agent-override-secret"})
 	if strings.Contains(text, "agent-override-secret") || out["origin"] != "task" || out["source"] != "agent" {
-		t.Fatalf("override save result = %s", text)
+		t.Fatal("override save result")
 	}
 	var commonIDAfter *int64
 	if err := s.m.pg.QueryRow(`SELECT common_credential_id FROM task_credentials WHERE task_id=$1 AND domain='agent-common.example.test'`, taskID).Scan(&commonIDAfter); err != nil || commonIDAfter != nil {
-		t.Fatalf("override did not clear common_credential_id: %v err=%v", commonIDAfter, err)
+		t.Fatal("override did not clear common_credential_id")
 	}
 	out, text = callTestTool(t, listTool, map[string]any{"domain": "agent-saved.example.test"})
 	if !strings.Contains(text, "agent-saved-secret") {
-		t.Fatalf("saved agent credential not listed: %s", text)
+		t.Fatal("saved agent credential not listed")
 	}
 	// Other task cannot see saved agent-created account; same task can reuse it.
 	out, _ = callTestTool(t, testToolByName(t, otherTS.WorkerTools(), "list_task_credentials"), map[string]any{"domain": "agent-saved.example.test"})
 	if entries, _ := out["credentials"].([]any); len(entries) != 0 {
-		t.Fatalf("cross-task agent-created account leaked: %v", out)
+		t.Fatal("cross-task agent-created account leaked")
 	}
 
 	// AGT-06: graph overview metadata labels only, no secrets.
@@ -187,11 +188,11 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	_, overviewText := callTestTool(t, overviewTool, map[string]any{})
 	for _, secret := range []string{"agent-initial-secret", "agent-common-secret", "agent-common-changed", "agent-saved-secret", "agent-override-secret", "enc:v1:"} {
 		if strings.Contains(overviewText, secret) {
-			t.Fatalf("graph overview leaked %q: %s", secret, overviewText)
+			t.Fatal("graph overview leaked")
 		}
 	}
 	if !strings.Contains(overviewText, `"credentials"`) || !strings.Contains(overviewText, "agent-task.example.test") || !strings.Contains(overviewText, `"has_secret":false`) {
-		t.Fatalf("graph overview credential metadata missing: %s", overviewText)
+		t.Fatal("graph overview credential metadata missing")
 	}
 
 	// AGT-07: credential tools have no scope/asset/company side effects.
@@ -200,8 +201,7 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM task_scope`).Scan(&scopeAfter)
 	_ = s.m.pg.QueryRow(`SELECT count(*) FROM companies`).Scan(&companiesAfter)
 	if assetsAfter != assetsBefore || scopeAfter != scopeBefore || companiesAfter != companiesBefore {
-		t.Fatalf("credential tools changed scope state: assets %d->%d scope %d->%d companies %d->%d",
-			assetsBefore, assetsAfter, scopeBefore, scopeAfter, companiesBefore, companiesAfter)
+		t.Fatal("credential tools changed scope state: assets")
 	}
 
 	// Disabled vault disables agent tools.
@@ -210,7 +210,7 @@ func TestCredentialVaultAgentToolsTaskContextExactlyDomainAndMetadata(t *testing
 	}
 	_, text = callTestTool(t, listTool, map[string]any{"domain": "agent-saved.example.test"})
 	if !strings.Contains(strings.ToLower(text), "unavailable") || strings.Contains(text, "agent-saved-secret") {
-		t.Fatalf("disabled tool result = %s", text)
+		t.Fatal("disabled tool result")
 	}
 }
 
@@ -218,7 +218,7 @@ func strconvParseInt(t *testing.T, raw string) (int64, error) {
 	t.Helper()
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		t.Fatalf("parse %q: %v", raw, err)
+		t.Fatal("parse")
 	}
 	return n, nil
 }
@@ -229,7 +229,7 @@ func TestCredentialVaultSyntheticAuthenticatedTargetEndToEnd(t *testing.T) {
 	vault := s.m.pg.CredentialVault()
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
-		if !ok || user != "synthetic-user" || pass != "synthetic-common-pass" {
+		if !ok || user != "synthetic-user" || (pass != "synthetic-common-pass" && pass != "synthetic-common-pass-v2") {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -256,49 +256,69 @@ func TestCredentialVaultSyntheticAuthenticatedTargetEndToEnd(t *testing.T) {
 	}
 	idA, _ := strconv.ParseInt(taskA.ID, 10, 64)
 	idB, _ := strconv.ParseInt(taskB.ID, 10, 64)
-	authFor := func(taskID int64, lookupDomain, password string) int {
-		entries, err := vault.ListTaskCredentialsForAgent(ctx, taskID, lookupDomain)
-		if err != nil {
-			t.Fatal(err)
+	agentList := func(task *Task, taskID int64, lookupDomain string) []map[string]any {
+		t.Helper()
+		ts := agent.NewToolSet(task.Store, "worker")
+		ts.SetTaskID(taskID)
+		ts.SetCredentialVault(vault)
+		tool := testToolByName(t, ts.WorkerTools(), "list_task_credentials")
+		out, _ := callTestTool(t, tool, map[string]any{"domain": lookupDomain})
+		rawEntries, _ := out["credentials"].([]any)
+		outEntries := make([]map[string]any, 0, len(rawEntries))
+		for _, rawEntry := range rawEntries {
+			entry, _ := rawEntry.(map[string]any)
+			outEntries = append(outEntries, entry)
 		}
+		return outEntries
+	}
+	entryPassword := func(entry map[string]any) string {
+		secret, _ := entry["secret"].(map[string]any)
+		password, _ := secret["password"].(string)
+		return password
+	}
+	authFor := func(task *Task, taskID int64, wantPassword string) int {
+		t.Helper()
+		entries := agentList(task, taskID, domain)
 		for _, entry := range entries {
-			if entry.Username != "synthetic-user" {
+			if entry["username"] != "synthetic-user" {
 				continue
 			}
+			password := entryPassword(entry)
+			if password != wantPassword {
+				t.Fatal("task")
+			}
 			req, _ := http.NewRequest("GET", target.URL, nil)
-			req.SetBasicAuth(entry.Username, entry.Secret["password"])
+			req.SetBasicAuth("synthetic-user", password)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			resp.Body.Close()
-			if password != "" && entry.Secret["password"] != password {
-				t.Fatalf("task %d password mismatch", taskID)
-			}
 			return resp.StatusCode
 		}
+		t.Fatal("task")
 		return 0
 	}
 	// Task A's initial task credential wins over the common snapshot for the same account.
-	if code := authFor(idA, domain, "task-a-specific-pass"); code != http.StatusUnauthorized {
-		// Target expects the common synthetic pass, so task A's override must fail the target's check.
-		t.Fatalf("task A override target status = %d, want 401", code)
+	if code := authFor(taskA, idA, "task-a-specific-pass"); code != http.StatusUnauthorized {
+		t.Fatal("task A override target status")
 	}
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idA, domain); len(entries) != 1 || entries[0].Origin != "task" {
-		t.Fatalf("task A precedence entries = %+v", entries)
+	entriesA := agentList(taskA, idA, domain)
+	if len(entriesA) != 1 || entriesA[0]["origin"] != "task" || entriesA[0]["source"] != "user" {
+		t.Fatal("task A precedence metadata count")
 	}
 	// Task B receives the common snapshot and authenticates successfully.
-	if code := authFor(idB, domain, "synthetic-common-pass"); code != http.StatusOK {
-		t.Fatalf("task B target status = %d, want 200", code)
+	if code := authFor(taskB, idB, "synthetic-common-pass"); code != http.StatusOK {
+		t.Fatal("task B target status")
 	}
-	// A third task cannot retrieve the credential for a different domain.
-	if entries, err := vault.ListTaskCredentialsForAgent(ctx, idA, "unrelated.example.test"); err != nil || len(entries) != 0 {
-		t.Fatalf("unrelated domain entries = %+v err=%v", entries, err)
+	// A task cannot retrieve credentials for an unrelated domain.
+	if unrelated := agentList(taskA, idA, "unrelated.example.test"); len(unrelated) != 0 {
+		t.Fatal("unrelated domain entries count")
 	}
 	// Change the common password, create Task C; A/B snapshots remain unchanged while C gets the new one.
 	commonPage, err := vault.ListCommonCredentialMetadata(ctx, domain, "", 1, 20)
 	if err != nil || len(commonPage.Items) != 1 {
-		t.Fatalf("common lookup = %+v err=%v", commonPage, err)
+		t.Fatal("common lookup count")
 	}
 	if _, err := vault.UpdateCommonCredential(ctx, commonPage.Items[0].ID, pgdb.CommonCredentialInput{Domain: domain, Username: "synthetic-user", Password: "synthetic-common-pass-v2"}); err != nil {
 		t.Fatal(err)
@@ -308,23 +328,101 @@ func TestCredentialVaultSyntheticAuthenticatedTargetEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	idC, _ := strconv.ParseInt(taskC.ID, 10, 64)
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idB, domain); len(entries) != 1 || entries[0].Secret["password"] != "synthetic-common-pass" {
-		t.Fatalf("task B snapshot changed: %+v", entries)
+	if entries := agentList(taskB, idB, domain); len(entries) != 1 || entryPassword(entries[0]) != "synthetic-common-pass" {
+		t.Fatal("task B snapshot changed count")
 	}
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idA, domain); len(entries) != 1 || entries[0].Secret["password"] != "task-a-specific-pass" {
-		t.Fatalf("task A snapshot changed: %+v", entries)
+	if entries := agentList(taskA, idA, domain); len(entries) != 1 || entryPassword(entries[0]) != "task-a-specific-pass" {
+		t.Fatal("task A snapshot changed count")
 	}
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idC, domain); len(entries) != 1 || entries[0].Secret["password"] != "synthetic-common-pass-v2" {
-		t.Fatalf("task C snapshot = %+v", entries)
+	if entries := agentList(taskC, idC, domain); len(entries) != 1 || entryPassword(entries[0]) != "synthetic-common-pass-v2" {
+		t.Fatal("task C snapshot mismatch count")
+	}
+	if code := authFor(taskC, idC, "synthetic-common-pass-v2"); code != http.StatusOK {
+		t.Fatal("task C target status")
 	}
 	// Agent-created account saved in Task A is reusable by a later worker in Task A only.
 	if _, err := vault.SaveTaskCredential(ctx, idA, pgdb.TaskCredentialInput{Domain: "agent-reuse.example.test", Username: "new-agent-account", Password: "agent-new-pass"}); err != nil {
 		t.Fatal(err)
 	}
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idA, "agent-reuse.example.test"); len(entries) != 1 || entries[0].Source != "agent" || entries[0].Secret["password"] != "agent-new-pass" {
-		t.Fatalf("task A agent-created credential = %+v", entries)
+	if entries := agentList(taskA, idA, "agent-reuse.example.test"); len(entries) != 1 || entries[0]["source"] != "agent" || entryPassword(entries[0]) != "agent-new-pass" {
+		t.Fatal("task A agent-created credential count")
 	}
-	if entries, _ := vault.ListTaskCredentialsForAgent(ctx, idC, "agent-reuse.example.test"); len(entries) != 0 {
-		t.Fatalf("task C read task A agent credential: %+v", entries)
+	if entries := agentList(taskC, idC, "agent-reuse.example.test"); len(entries) != 0 {
+		t.Fatal("task C read task A agent credential count")
 	}
+}
+
+func TestCredentialListOversizedResultsAvoidSDKSpill(t *testing.T) {
+	s, _ := credentialAPIServer(t)
+	ctx := context.Background()
+	vault := s.m.pg.CredentialVault()
+	many := make([]pgdb.TaskCredentialInput, 0, 25)
+	for i := 0; i < 25; i++ {
+		many = append(many, pgdb.TaskCredentialInput{
+			Domain: "oversized-multi.example.test", Username: fmt.Sprintf("bulk-user-%02d", i), Password: strings.Repeat("k", 1500),
+		})
+	}
+	task, err := s.m.CreateTaskWithOptions("oversized multi", "spill check", pgdb.TaskCreateOptions{Credentials: many})
+	if err != nil {
+		t.Fatal(err)
+	}
+	single, err := s.m.CreateTaskWithOptions("oversized single", "spill check", pgdb.TaskCreateOptions{
+		Credentials: []pgdb.TaskCredentialInput{{Domain: "oversized-single.example.test", Username: "one-user", Password: strings.Repeat("z", 32000)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleID, _ := strconvParseInt(t, single.ID)
+	multiID, _ := strconvParseInt(t, task.ID)
+	for _, tc := range []struct {
+		domain string
+		want   int
+		store  *pgdb.ExplorationStore
+		id     int64
+	}{
+		{"oversized-multi.example.test", 25, task.Store, multiID},
+		{"oversized-single.example.test", 1, single.Store, singleID},
+	} {
+		ts := agent.NewToolSet(tc.store, "worker")
+		ts.SetTaskID(tc.id)
+		ts.SetCredentialVault(vault)
+		listTool := testToolByName(t, ts.WorkerTools(), "list_task_credentials")
+		outDir := t.TempDir()
+		toolCtx := &actool.ToolContext{OutputDir: outDir, MaxOutputChars: 30000}
+		raw, _ := json.Marshal(map[string]any{"domain": tc.domain})
+		res, err := listTool.Call(ctx, raw, toolCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Content) == 0 {
+			t.Fatal("empty oversized credential result")
+		}
+		for _, block := range res.Content {
+			if len(block.Text) > 30000 {
+				t.Fatal("credential result block exceeds SDK output cap")
+			}
+			if capped := actool.CaptureOnce(toolCtx, block.Text); capped != block.Text {
+				t.Fatal("credential result block would be re-captured/spilled by the SDK")
+			}
+		}
+		flat := res.Flatten()
+		if strings.Contains(flat, "<persisted-output>") || strings.Contains(flat, "characters truncated]") {
+			t.Fatal("credential result carries an SDK spill/truncation marker")
+		}
+		var decoded struct {
+			Credentials []map[string]any `json:"credentials"`
+		}
+		if err := json.Unmarshal([]byte(flat), &decoded); err != nil {
+			t.Fatal("chunked credential result is not valid JSON")
+		}
+		if len(decoded.Credentials) != tc.want {
+			t.Fatal("oversized result credentials count")
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatal("oversized credential result spilled")
+		}
+	}
+	_ = single
+	_ = ctx
 }

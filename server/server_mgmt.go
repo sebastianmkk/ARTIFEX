@@ -24,11 +24,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/skill"
 	"github.com/sebastian93921/artifex/agent"
 	"github.com/sebastian93921/artifex/db"
 	"github.com/sebastian93921/artifex/locale"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/skill"
+	"github.com/sebastian93921/artifex/toolpolicy"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -866,7 +867,9 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	}
 	pairs := s.knownToolLanguages()
 	for i, tool := range ts {
+		tool.Schema = toolpolicy.SanitizeSchemaRaw(tool.Key, tool.Schema)
 		ts[i] = translatedStoredTool(tool, pairs, locale.FromRequest(r))
+		tool.Schema = toolpolicy.SanitizeSchemaRaw(tool.Key, tool.Schema)
 	}
 	writeJSON(w, 200, map[string]any{"tools": ts})
 }
@@ -900,6 +903,10 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err)
 		return
 	}
+	if errors.Is(toolpolicy.RejectSecretDefaultsRaw(key, body.Schema), toolpolicy.ErrSecretDefault) {
+		writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Secret parameters cannot have default values"))
+		return
+	}
 	if cur.System {
 		copy := *cur
 		copy.Description = body.Description
@@ -910,6 +917,10 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 	}
 	agents, _ := json.Marshal(body.Agents)
 	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
+		if errors.Is(err, toolpolicy.ErrSecretDefault) {
+			writeErr(w, http.StatusBadRequest, locale.Text(responseLanguage(w), "Secret parameters cannot have default values"))
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}

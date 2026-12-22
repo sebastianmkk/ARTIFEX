@@ -2955,7 +2955,14 @@ export const en = {
   "m2952": "Import legacy auth",
   "m2953": "Imported {p0} legacy credentials ({p1} skipped)",
   "m2954": "Note must be at most 2000 characters",
-  "m2955": "Secret is too large"
+  "m2955": "Secret is too large",
+  "m2956": "Domain must be a host or host:port without paths or spaces",
+  "m2957": "Username must not contain spaces or colons",
+  "m2958": "Duplicate domain and username",
+  "m2959": "Auth type is invalid",
+  "m2960": "Replace existing common credentials with legacy values",
+  "m2961": "Existing common credentials kept; {p0} conflicts skipped",
+  "m2962": "Defaults are disabled for secret parameters"
 };
 
 // Traditional Chinese catalog. Same keys as en; missing keys fall back to en at flatten time.
@@ -5914,5 +5921,12 @@ export const zh: Record<keyof typeof en, string> = {
   "m2952": "匯入舊版驗證",
   "m2953": "已匯入 {p0} 筆舊版憑證（略過 {p1} 筆）",
   "m2954": "備註長度最多 2000 個字元",
-  "m2955": "密鑰過大"
+  "m2955": "密鑰過大",
+  "m2956": "網域必須是主機或主機:連接埠，不得包含路徑或空白",
+  "m2957": "使用者名稱不得包含空白或冒號",
+  "m2958": "網域與使用者名稱重複",
+  "m2959": "驗證類型無效",
+  "m2960": "以舊版值取代現有通用憑證",
+  "m2961": "已保留現有通用憑證；略過 {p0} 筆衝突",
+  "m2962": "密鑰參數不允許預設值"
 };

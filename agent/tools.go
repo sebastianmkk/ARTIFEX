@@ -556,7 +556,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
-	if vault := t.credentialVault(); vault != nil && t.taskID > 0 && vault.Enabled() {
+	if vault := t.vault; vault != nil && t.taskID > 0 && vault.Enabled() {
 		if meta, err := vault.ListTaskCredentialMetadata(context.Background(), t.taskID, ""); err == nil {
 			labels := make([]map[string]any, 0, len(meta))
 			for _, m := range meta {

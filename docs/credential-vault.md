@@ -26,9 +26,11 @@ the flag does not create credentials, modify tasks, or start execution.
   (`password`, `token`, `cookie`, `secret`) bounded to 32 KiB. Plaintext
   secrets are never stored in PostgreSQL.
 - Key resolution order: `ARTIFEX_SECRET_KEY` (base64 or hex 32-byte key), then
-  `<dataDir>/keys/secret.key` (base64, mode `0600`). A random key is generated
-  only when no encrypted rows exist. If encrypted rows exist and the key is
-  missing or cannot decrypt every row, startup fails closed.
+  `<dataDir>/keys/secret.key` (base64). The key directory must be mode `0700`
+  and the key file mode `0600`; symlinked key directories/files or aliases are
+  rejected. A random key is generated only when no encrypted rows exist. If
+  encrypted rows exist live or only inside archived task packages, and the key
+  is missing or cannot decrypt every row, startup fails closed.
 
 ### Rotation and recovery runbook
 
@@ -36,12 +38,17 @@ the flag does not create credentials, modify tasks, or start execution.
 2. Generate a new 32-byte key and provide it as `ARTIFEX_SECRET_KEY`, with the
    previous key in `ARTIFEX_SECRET_KEY_OLD`.
 3. Start ARTIFEX. Startup decrypts with active-then-previous and re-encrypts
-   batches under the active key, then verifies every row decrypts with the
-   active key. Rotation is resumable if interrupted.
+   live rows and cold archive packages under the active key, then verifies
+   every live and archived row decrypts with the active key. Rotation is
+   resumable through a key-directory journal if interrupted; active-only
+   startup verifies/reconciles it without needing the retired key. Rotation is
+   refused while the feature flag is disabled and writes nothing in that state.
 4. After startup succeeds and a backup of the rotated database is retained,
    remove `ARTIFEX_SECRET_KEY_OLD`. Never delete the only copy of the key
    while encrypted rows remain; key loss makes those credentials unrecoverable.
-5. Rollback disables the feature flag; it does not drop tables or delete keys.
+5. Rollback disables the feature flag; it does not drop tables, delete keys,
+   rotate rows, mutate tasks, or start work. Restore works with the active key
+   alone once rotation is complete.
 
 ## Creation, snapshots and precedence
 
@@ -78,14 +85,16 @@ All vault routes require the existing operator session; API keys are rejected.
 - `DELETE /api/credentials/common/{id}` removes a common entry for future
   tasks without deleting existing task snapshots.
 - `POST /api/credentials/common/import-legacy` explicitly imports legacy
-  `assets.auth` username/password entries into the common vault. There is no
-  automatic backfill; the assets page labels legacy asset auth as `legacy`.
+  `assets.auth` username/password entries into the common vault. Existing
+  conflicting `(domain, username)` entries are kept and reported unless the
+  operator sends `{"replace":true}` from the confirmation dialog; there is no
+  automatic backfill, and the assets page labels legacy asset auth as `legacy`.
 
 The UI adds a top-level **Credentials** page (**Add credential**, edit, delete,
-search, pagination, and **Import legacy auth**) and a read-only **Credentials**
-tab on task detail. The create-task sheet has optional repeatable credential
-rows with field-level validation and shows this exact notice above Description
-and Goal:
+search, pagination, and **Import legacy auth** with explicit replace-choice
+dialog) and a read-only **Credentials** tab on task detail. The create-task
+sheet has optional repeatable credential rows with field-level validation and
+shows this exact notice above Description and Goal:
 
 > Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.
 
@@ -106,20 +115,32 @@ returns credential metadata only.
 - No agent tool can write the common vault.
 - Planner/worker graph overviews include credential labels (domain, username,
   auth type, origin, source, has_secret) without plaintext secrets. Activity
-  logs and tool-use/tool-result detail redact credential tool inputs and list
-  outputs. The model transcript still contains secrets returned by
-  `list_task_credentials`, so treat transcripts with the same sensitivity as
-  the vault. The vault protects database dumps, backups, and replicas, not a
-  running process or an authorized agent that requests a secret.
+  logs, approval/audit history, LLM record request/response bodies (normalized
+  and raw wire capture), side-question checkpoints, session transcripts and
+  subagent transcripts scrub credential tool inputs, `list_task_credentials`
+  outputs, generic secret-shaped tool fields and learned secret values.
+  Oversized valid list results are split into bounded content blocks before the
+  SDK output cap so they cannot create spilled output files. The live model
+  request still contains secrets returned by `list_task_credentials` during a
+  run; the redaction prevents durable persistence and diagnostics, not the
+  authorized live tool use. The vault protects database dumps, backups, and
+  replicas, not a running process or an authorized agent that requests a
+  secret. Generic tool editors disable schema defaults for credential tools and
+  sensitive parameter names (`password`, `token`, `secret`, `cookie`, etc.).
 
 ## Archive, restore and retention
 
-Task archive snapshots include encrypted `task_credentials` rows and counts.
-Live rows are removed in the same transaction that commits the archive-ready
-state; archive failure preserves live rows and blocks deletion. Restoring a
-task decrypts and re-encrypts every credential row into the restore
-transaction (supporting a changed task AAD) and preserves the empty initial
-instruction. Final retention deletion removes live and cold task credential
-rows and the archive package; failure leaves the archive recoverable for the
-existing retry flow. Common credentials are never included in task archives or
-deleted with tasks.
+Task archive snapshots include encrypted `task_credentials` rows and counts;
+archived credential ciphertexts are verified and rotated under the task AAD
+like live rows. Archiving snapshots and serializes against agent saves in the
+same transaction/lock order, so an acknowledged save is never lost to a
+concurrent archive. Live rows are removed in the same transaction that commits
+the archive-ready state; archive failure preserves live rows and blocks
+deletion. Restoring a task decrypts and re-encrypts every credential row into
+the restore transaction (supporting a changed task AAD and active-only keys)
+and preserves the empty initial instruction. Final retention deletion stages
+the package, commits metadata/live-row deletion with a cleanup callback, and
+removes the staged package; filesystem removal or rollback failures leave the
+archive in `delete_failed` so the retry flow can finish. Common credentials are
+never included in task archives or deleted with tasks. The workspace API
+protects the key directory/file and rejects symlink/hardlink aliases.

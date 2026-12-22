@@ -24,6 +24,69 @@ const (
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
+func pathWithin(base, path string) bool {
+	rel, err := filepath.Rel(base, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func resolveExistingPrefix(path string) (string, error) {
+	clean := filepath.Clean(path)
+	var tail []string
+	for cur := clean; ; {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func pathWithinOrEqual(base, path string) bool {
+	base = filepath.Clean(base)
+	path = filepath.Clean(path)
+	return path == base || pathWithin(base, path)
+}
+
+func (s *Server) isProtectedKeyPath(abs string) bool {
+	base := filepath.Clean(s.m.dir)
+	keyRoot := filepath.Join(base, "keys")
+	if pathWithinOrEqual(keyRoot, abs) {
+		return true
+	}
+	resolved, err := resolveExistingPrefix(abs)
+	if err == nil {
+		if resolvedKey, keyErr := filepath.EvalSymlinks(keyRoot); keyErr == nil && pathWithinOrEqual(resolvedKey, resolved) {
+			return true
+		}
+		if pathWithinOrEqual(keyRoot, resolved) {
+			return true
+		}
+	}
+	for _, candidate := range []string{keyRoot, filepath.Join(keyRoot, "secret.key")} {
+		info, statErr := os.Stat(candidate)
+		if statErr != nil {
+			continue
+		}
+		if target, targetErr := os.Stat(abs); targetErr == nil && os.SameFile(info, target) {
+			return true
+		}
+		if resolved != "" {
+			if target, targetErr := os.Stat(resolved); targetErr == nil && os.SameFile(info, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
 // dir. It returns ok=false if the path would escape the root. filepath.Clean on a
 // rooted copy collapses any ".." so nothing can climb above the root.
@@ -35,8 +98,7 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
-	keyRoot := filepath.Join(base, "keys")
-	if abs == keyRoot || strings.HasPrefix(abs, keyRoot+string(os.PathSeparator)) {
+	if s.isProtectedKeyPath(abs) {
 		return "", false
 	}
 	return abs, true
@@ -83,7 +145,11 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]wsEntry, 0, len(ents))
 	for _, e := range ents {
+		full := filepath.Join(abs, e.Name())
 		if abs == filepath.Clean(s.m.dir) && e.Name() == "keys" {
+			continue
+		}
+		if s.isProtectedKeyPath(full) {
 			continue
 		}
 		info, err := e.Info()

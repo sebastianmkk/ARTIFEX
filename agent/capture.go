@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/sebastian93921/artifex/locale"
+	"github.com/sebastian93921/artifex/secretredact"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -39,8 +40,12 @@ func captureRun(ctx context.Context, opts agentcore.Options, input string, emit 
 func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
 	defer auditTrace.Finish()
+	if tx := transcriptStoreFrom(ctx); tx != nil {
+		defer scrubTranscriptSession(tx, s.SessionID())
+	}
 	var reason harness.TerminalReason
 	rec := func(r db.Activity) {
+		r = scrubCaptureActivity(r)
 		if r.Kind == "text" || r.Kind == "tool_result" {
 			text := r.Detail
 			if r.Kind == "tool_result" {
@@ -226,6 +231,7 @@ func firstLine(s string, max int) string {
 // This is audit context; the judge receives only bounded, paired execution
 // evidence selected from it, never assistant prose or thinking blocks.
 func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
+	messages = secretredact.ScrubMessages(messages)
 	var entries []db.InterceptContextEntry
 	for _, message := range messages {
 		for _, block := range message.Content {
@@ -240,10 +246,20 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 			default:
 				continue
 			}
+			entry.Text = secretredact.ScrubString(entry.Text)
 			entries = append(entries, entry)
 		}
 	}
 	return entries
+}
+
+func scrubCaptureActivity(r db.Activity) db.Activity {
+	r.Summary = secretredact.ScrubString(r.Summary)
+	r.Detail = secretredact.ScrubString(r.Detail)
+	if len(r.Metadata) > 0 {
+		r.Metadata = json.RawMessage(secretredact.ScrubJSON([]byte(r.Metadata)))
+	}
+	return r
 }
 
 func credentialToolName(tool string) bool {
@@ -251,31 +267,30 @@ func credentialToolName(tool string) bool {
 }
 
 func redactCredentialToolInput(tool string, raw []byte) []byte {
-	if tool != "save_task_credential" || len(raw) == 0 {
+	if len(raw) == 0 {
 		return raw
 	}
-	var input map[string]json.RawMessage
-	if json.Unmarshal(raw, &input) != nil {
-		return []byte("[redacted credential tool input]")
-	}
-	for _, key := range []string{"password", "token", "cookie", "secret"} {
-		if _, ok := input[key]; ok {
-			input[key] = json.RawMessage(`"[redacted]"`)
+	if tool == "save_task_credential" {
+		var input map[string]json.RawMessage
+		if json.Unmarshal(raw, &input) != nil {
+			return []byte("[redacted credential tool input]")
 		}
-	}
-	out, err := json.Marshal(input)
-	if err != nil {
+		for _, key := range []string{"password", "token", "cookie", "secret"} {
+			if _, ok := input[key]; ok {
+				input[key] = json.RawMessage(`"[redacted]"`)
+			}
+		}
+		if out, err := json.Marshal(input); err == nil {
+			return secretredact.ScrubJSON(out)
+		}
 		return []byte("[redacted credential tool input]")
 	}
-	return out
+	return secretredact.ScrubJSON(raw)
 }
 
 func redactCredentialToolOutput(tool, out string) string {
-	if !credentialToolName(tool) {
-		return out
-	}
 	if tool == "list_task_credentials" {
 		return "[credential secret output redacted]"
 	}
-	return out
+	return string(secretredact.ScrubJSON([]byte(out)))
 }
