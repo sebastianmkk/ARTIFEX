@@ -4,18 +4,6 @@ This is the translated upstream ARTEX history from baseline `160fe13`, preservin
 
 ## Latest changes
 
-### Added
-- Domain-driven coverage planning: asset-and-domain pairs, planner coverage targets, renewable reservations, evidence-linked claims with lifecycle history, and operator or planner approval for not-applicable claims. Coverage state survives archive and restore, with bounded summary, gap, claim, and per-asset detail APIs.
-- Domain coverage UI: domain tables and claim evidence, per-asset coverage summaries and relationship sheets, grouped Asset coverage graph containers, and large asset groups directly in Exploration Paths.
-- Exploration Paths usability: replicated multi-target intent cards and relationship links, obstacle-aware orthogonal connectors that route around groups and cards, and hover or keyboard-focus highlighting with a glowing path and relationship label.
-
-### Changed
-- New tasks now enable domain coverage by default. Existing task flags are preserved, explicit domain opt-out remains available, and disabling asset coverage also disables domain coverage.
-
-### Fixed
-- Corrected web task creation so Coverage-off no longer sends contradictory flags; added request-body and mock parity regressions and prevented domain coverage from activating before a task has loaded.
-- Closed coverage loading races, preserved multi-asset grouping and exact server-driven counts, and made graph rendering, alias links, and connector routing reliable across refreshes.
-
 ### Encrypted task and common credential vaults
 #### Added
 - Added opt-in encrypted task and common credential vaults behind `credential_vault_enabled` (default off). The task vault (`task_credentials`) is scoped to one task: initial operator credentials are accepted only at task creation, and agents may save or update credentials while executing that task. The common vault (`common_credentials`) holds operator-managed installation-level entries snapshotted into every new task. While the flag is off, vault APIs and agent tools are unavailable and new tasks make no vault writes; existing tables and key material are preserved, and enabling the flag does not create credentials, modify tasks, or start execution. See `docs/credential-vault.md`.
@@ -40,6 +28,20 @@ This is the translated upstream ARTEX history from baseline `160fe13`, preservin
 
 #### Tests
 - Added coverage for vault crypto, key permissions, live/cold storage, archive/restore/retention, repair, agent tools, HTTP APIs, the agent adapter and the frontend policy in `db/credential_vault_*_test.go`, `db/credential_key_permission_test.go`, `server/credentials_*_test.go`, `agent/credential_tools_test.go`, `toolpolicy/toolpolicy_repair_test.go`, `web/src/lib/credential-vault.test.mjs` and `adapters/agent/test/*`.
+
+## [2.3.6] - 2026-12-15
+
+### Added
+- Domain-driven coverage planning: asset-and-domain pairs, planner coverage targets, renewable reservations, evidence-linked claims with lifecycle history, and operator or planner approval for not-applicable claims. Coverage state survives archive and restore, with bounded summary, gap, claim, and per-asset detail APIs.
+- Domain coverage UI: domain tables and claim evidence, per-asset coverage summaries and relationship sheets, grouped Asset coverage graph containers, and large asset groups directly in Exploration Paths.
+- Exploration Paths usability: replicated multi-target intent cards and relationship links, obstacle-aware orthogonal connectors that route around groups and cards, and hover or keyboard-focus highlighting with a glowing path and relationship label.
+
+### Changed
+- New tasks now enable domain coverage by default. Existing task flags are preserved, explicit domain opt-out remains available, and disabling asset coverage also disables domain coverage.
+
+### Fixed
+- Corrected web task creation so Coverage-off no longer sends contradictory flags; added request-body and mock parity regressions and prevented domain coverage from activating before a task has loaded.
+- Closed coverage loading races, preserved multi-asset grouping and exact server-driven counts, and made graph rendering, alias links, and connector routing reliable across refreshes.
 
 ## [2.3.5] - 2026-12-11
 
