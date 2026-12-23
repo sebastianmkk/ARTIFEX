@@ -97,6 +97,10 @@ which saves you from collecting the same data twice:
 
 ## Installation
 
+> AI agents: read [INSTALL-PROMPT.md](INSTALL-PROMPT.md) first. It contains the
+> approval gates, intake questions, exact-version rules, verification, and report
+> template for installing and updating ARTIFEX.
+
 ### GLM and other model providers
 
 The **LLM → New** form includes GLM-5.3 configuration templates for Z.ai's General API and a
