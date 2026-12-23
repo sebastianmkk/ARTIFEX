@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sebastianmkk/artifex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/sebastianmkk/artifex/db"
 )
 
 type taskIDContextKey struct{}
@@ -185,11 +185,11 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			// Always track usage (cheap); accumulate text/thinking only for bodies.
-			// Anthropic (and the other providers) split token usage across events:
-			// message_start carries ONLY the input side (input + cache), message_delta
-			// ONLY the output. They must be FOLDED with Add — overwriting on delta
-			// would zero out the input already counted at start (mirrors the SDK's own
-			// llm.Accumulator; see norma/llm/accumulate.go).
+			// Providers spread token usage across message_start/message_delta, and
+			// Anthropic-style streaming echoes the input/cache side on message_delta
+			// too. Fold with MergeEcho — max input/cache (echo), add output — rather
+			// than Add, which would double-count the echoed input/cache (mirrors
+			// norma's llm.Accumulator).
 			switch ev.Type {
 			case llm.SETextDelta:
 				if recordBodies {
@@ -200,12 +200,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					thinkingBuf.WriteString(ev.Text)
 				}
 			case llm.SEMessageStart:
-				usage.Add(ev.Usage)
+				usage.MergeEcho(ev.Usage)
 			case llm.SEMessageDelta:
 				if ev.StopReason != "" {
 					stopReason = ev.StopReason
 				}
-				usage.Add(ev.Usage)
+				usage.MergeEcho(ev.Usage)
 			}
 			if !yield(ev, err) {
 				return

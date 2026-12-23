@@ -6,10 +6,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/sebastianmkk/artifex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/google/uuid"
+	"github.com/sebastianmkk/artifex/db"
 )
 
 type completeProvider struct{}
@@ -121,5 +121,49 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
 		}
+	}
+}
+
+type echoedStreamProvider struct{ completeProvider }
+
+func (echoedStreamProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 100, CacheReadTokens: 50, CacheWriteTokens: 20}}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{InputTokens: 100, CacheReadTokens: 50, CacheWriteTokens: 20, OutputTokens: 7}}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func TestStreamEchoedUsageNotDoubleCounted(t *testing.T) {
+	dsn := os.Getenv("ARTIFEX_PG_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated ARTIFEX_PG_DSN")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	profile := "echo-metering-" + uuid.NewString()
+	ctx := transcript.WithSessionID(t.Context(), "exp0-btw-test")
+	recorder := Wrap(echoedStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false })
+	for _, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count, input, output, cacheRead, cacheWrite int
+	err = pg.QueryRow(`SELECT count(*),max(input_tokens),max(output_tokens),max(cache_read),max(cache_write)
+FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &cacheRead, &cacheWrite)
+	_, _ = pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || input != 100 || output != 7 || cacheRead != 50 || cacheWrite != 20 {
+		t.Fatalf("count=%d usage=%d/%d cache=%d/%d, want 1 100/7 50/20", count, input, output, cacheRead, cacheWrite)
 	}
 }

@@ -35,7 +35,9 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 			case llm.SEToolUseStart:
 				out.ToolUse = true
 			case llm.SEMessageStart, llm.SEMessageDelta:
-				out.Usage.Add(ev.Usage)
+				// Providers echo the input/cache side on message_delta;
+				// MergeEcho keeps the max input/cache and adds output.
+				out.Usage.MergeEcho(ev.Usage)
 			case llm.SEMessageStop:
 				complete = true
 			}

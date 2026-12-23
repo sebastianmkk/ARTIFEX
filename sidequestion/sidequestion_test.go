@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sebastianmkk/artifex/llmpool"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/sebastianmkk/artifex/llmpool"
 )
 
 type fakeProvider struct {
@@ -262,5 +262,24 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 				stopMain()
 			}
 		})
+	}
+}
+
+func TestAnswerFoldsEchoedStreamUsage(t *testing.T) {
+	p := fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(y func(llm.StreamEvent, error) bool) {
+			y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 100, CacheReadTokens: 50, CacheWriteTokens: 20}}, nil)
+			y(llm.StreamEvent{Type: llm.SETextDelta, Text: "ok"}, nil)
+			y(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn", Usage: llm.Usage{InputTokens: 100, CacheReadTokens: 50, CacheWriteTokens: 20, OutputTokens: 7}}, nil)
+			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		}
+	}}
+	out, err := (SideQuestionService{p}).Answer(t.Context(), fixture(), true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := llm.Usage{InputTokens: 100, OutputTokens: 7, CacheReadTokens: 50, CacheWriteTokens: 20}
+	if out.Usage != want {
+		t.Fatalf("usage=%+v want %+v", out.Usage, want)
 	}
 }
