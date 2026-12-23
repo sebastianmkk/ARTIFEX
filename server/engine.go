@@ -105,6 +105,11 @@ type Engine struct {
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
 
+	// shutdown is the process-scoped counterpart of the per-task delete barrier:
+	// once set, Run refuses to start loops and Shutdown cancels and waits for every
+	// live one. It is only set when the owning Server is closing for good.
+	shutdown atomic.Bool
+
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
 	// in inflight and every later writer is rejected.
@@ -314,6 +319,52 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
+}
+
+// Shutdown stops every long-lived task goroutine and refuses to start new ones.
+// Unlike StopTask it installs no delete barrier and removes no task state: it is
+// the process-scoped teardown for an owning Server that is closing, not a single
+// task deletion. It cancels each task runtime and its current exec context, then
+// waits for the goroutines to return so no planner/worker/deadline write can land
+// after it succeeds. ctx bounds the wait; a wedged agent makes it return ctx.Err()
+// instead of hanging process exit. Safe to call more than once.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	// Publish the barrier under the write lock so it is atomic with Run's
+	// check-and-register: any loop Run admitted is already in the snapshot below,
+	// and any Run that arrives later observes shutdown and starts nothing.
+	e.deleteMu.Lock()
+	e.shutdown.Store(true)
+	e.deleteMu.Unlock()
+
+	e.runtimeMu.Lock()
+	runtimes := make([]*taskRuntime, 0, len(e.runtimes))
+	for _, rt := range e.runtimes {
+		rt.cancel()
+		runtimes = append(runtimes, rt)
+	}
+	e.runtimeMu.Unlock()
+
+	// Exec contexts can outlive a paused runtime context; cancel them explicitly so
+	// an in-flight plan/execute stops even when its parent ctx is still alive.
+	e.execMu.Lock()
+	for _, cancel := range e.execCancel {
+		cancel(agent.AbortShutdown)
+	}
+	e.execMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		for _, rt := range runtimes {
+			rt.wg.Wait()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // cancelExec cancels a task's current per-task exec context (any in-flight
@@ -783,7 +834,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	ctx = locale.WithLang(ctx, taskLanguage(e.m.pg, t.ID))
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
-	if e.IsDeleting(t.ID) {
+	if e.shutdown.Load() || e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
 		return
 	}

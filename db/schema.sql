@@ -1894,3 +1894,96 @@ $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS trg_release_coverage_reservations ON exploration_nodes;
 CREATE TRIGGER trg_release_coverage_reservations AFTER UPDATE OF state ON exploration_nodes
     FOR EACH ROW EXECUTE FUNCTION release_coverage_reservations_on_intent_terminal();
+
+-- J. Encrypted credential vaults (task + global common).
+-- =====================================================================
+-- Common credentials are snapshotted into newly created tasks. Operators manage
+-- them here; existing task snapshots are independent rows in task_credentials.
+CREATE TABLE IF NOT EXISTS common_credentials (
+    id                BIGSERIAL PRIMARY KEY,
+    key               TEXT NOT NULL,
+    secret_ciphertext TEXT NOT NULL,
+    description       TEXT,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_common_credentials_key UNIQUE (key),
+    CONSTRAINT common_credentials_key_bounds CHECK (
+        key <> '' AND key = btrim(key)
+        AND key !~ '^[\u0000-\u0020\u007f-\u009f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]'
+        AND key !~ '[\u0000-\u0020\u007f-\u009f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]$'
+        AND key !~ '[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff]'
+        AND position(decode('e280a8','hex') in convert_to(key, 'UTF8')) = 0
+        AND position(decode('e280a9','hex') in convert_to(key, 'UTF8')) = 0
+        AND position(decode('efbbbf','hex') in convert_to(key, 'UTF8')) = 0
+        AND encode(convert_to(key, 'UTF8'), 'hex') !~ '^(c2a0|e19a80|e2808[0-9a]|e280a[89f]|e2819f|e38080|efbbbf)'
+        AND encode(convert_to(key, 'UTF8'), 'hex') !~ '(c2a0|e19a80|e2808[0-9a]|e280a[89f]|e2819f|e38080|efbbbf)$'
+        AND char_length(key) <= 256
+    ),
+    CONSTRAINT common_credentials_description_bounds CHECK (
+        description IS NULL OR char_length(description) <= 2000
+    ),
+    CONSTRAINT common_credentials_ciphertext_envelope CHECK (
+        secret_ciphertext LIKE 'enc:v1:%' AND char_length(secret_ciphertext) <= 48000
+    )
+);
+DROP TRIGGER IF EXISTS trg_common_credentials_upd ON common_credentials;
+CREATE TRIGGER trg_common_credentials_upd BEFORE UPDATE ON common_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_credentials (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    key                  TEXT NOT NULL,
+    secret_ciphertext    TEXT,
+    origin               TEXT NOT NULL CHECK (origin IN ('task','common')),
+    source               TEXT NOT NULL CHECK (source IN ('user','agent')),
+    common_credential_id BIGINT REFERENCES common_credentials(id) ON DELETE SET NULL,
+    description          TEXT,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT uq_task_credentials_task_key UNIQUE (task_id, key),
+    CONSTRAINT task_credentials_key_bounds CHECK (
+        key <> '' AND key = btrim(key)
+        AND key !~ '^[\u0000-\u0020\u007f-\u009f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]'
+        AND key !~ '[\u0000-\u0020\u007f-\u009f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]$'
+        AND key !~ '[\u0000-\u001f\u007f-\u009f\u2028\u2029\ufeff]'
+        AND position(decode('e280a8','hex') in convert_to(key, 'UTF8')) = 0
+        AND position(decode('e280a9','hex') in convert_to(key, 'UTF8')) = 0
+        AND position(decode('efbbbf','hex') in convert_to(key, 'UTF8')) = 0
+        AND encode(convert_to(key, 'UTF8'), 'hex') !~ '^(c2a0|e19a80|e2808[0-9a]|e280a[89f]|e2819f|e38080|efbbbf)'
+        AND encode(convert_to(key, 'UTF8'), 'hex') !~ '(c2a0|e19a80|e2808[0-9a]|e280a[89f]|e2819f|e38080|efbbbf)$'
+        AND char_length(key) <= 256
+    ),
+    CONSTRAINT task_credentials_description_bounds CHECK (
+        description IS NULL OR char_length(description) <= 2000
+    ),
+    CONSTRAINT task_credentials_ciphertext_envelope CHECK (
+        secret_ciphertext IS NULL OR secret_ciphertext = '' OR
+        (secret_ciphertext LIKE 'enc:v1:%' AND char_length(secret_ciphertext) <= 48000)
+    ),
+    CONSTRAINT task_credentials_origin_secret CHECK (
+        origin <> 'common' OR (secret_ciphertext IS NOT NULL AND secret_ciphertext LIKE 'enc:v1:%')
+    ),
+    CONSTRAINT task_credentials_agent_secret CHECK (
+        NOT (origin = 'task' AND source = 'agent') OR
+        (secret_ciphertext IS NOT NULL AND secret_ciphertext LIKE 'enc:v1:%')
+    ),
+    CONSTRAINT task_credentials_common_source CHECK (origin <> 'common' OR source = 'user')
+);
+CREATE INDEX IF NOT EXISTS idx_task_credentials_task ON task_credentials(task_id);
+DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
+CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Pending final-delete purge outbox: inserted in the same transaction that
+-- removes tasks/task_archives so unconfirmed payload removal is retried until
+-- every owned archive artifact is confirmed gone.
+CREATE TABLE IF NOT EXISTS task_archive_purges (
+    archive_id      BIGINT PRIMARY KEY,
+    task_id         BIGINT NOT NULL,
+    archive_path    TEXT NOT NULL,
+    sha256          TEXT NOT NULL DEFAULT '',
+    compressed_size BIGINT NOT NULL DEFAULT 0,
+    data_counts     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);

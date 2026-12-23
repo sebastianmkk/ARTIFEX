@@ -44,6 +44,9 @@ type Server struct {
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
+	// cancel stops every server-owned background loop. New derives it from the
+	// caller's ctx so Close can shut the server down on its own, without relying
+	// on the caller having passed a cancellable context.
 	cancel context.CancelFunc
 
 	skillDir string // root directory for skill subdirectories
@@ -760,6 +763,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/task-templates/{id}", s.pgUpdateTaskTemplate)
 	mux.HandleFunc("DELETE /api/task-templates/{id}", s.pgDeleteTaskTemplate)
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
+	mux.HandleFunc("GET /api/tasks/{id}/credentials", s.taskCredentialList)
+	mux.HandleFunc("GET /api/credentials/common", s.listCommonCredentials)
+	mux.HandleFunc("PUT /api/credentials/common", s.upsertCommonCredential)
+	mux.HandleFunc("DELETE /api/credentials/common/{credentialID}", s.deleteCommonCredential)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
 	// Task-specific asset interception/allow rules.
@@ -1612,6 +1619,8 @@ type createTaskReq struct {
 	DomainCoverageEnabled *bool    `json:"domain_coverage_enabled,omitempty"` // Domain coverage defaults true for new tasks; requires coverage_enabled=true. Explicit false disables domain-level tools/UI.
 	// InterceptRules stores task-local asset interception/allow rules in task_intercept_rules, never the global table.
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	// Credentials are optional operator-supplied initial task-vault entries.
+	Credentials []credentialInputReq `json:"credentials,omitempty"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1675,6 +1684,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CoverageEnabled:       req.CoverageEnabled,
 		DomainCoverageEnabled: req.DomainCoverageEnabled,
 		InterceptRules:        interceptRules,
+		Credentials: taskCredentialInputs(req.Credentials),
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrDomainCoverageRequiresCoverage) {
@@ -1689,6 +1699,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, locale.Text(responseLanguage(w), "Linked company does not exist or is invalid"))
 			return
 		}
+		if errors.Is(err, db.ErrCredentialInvalid) || errors.Is(err, db.ErrCredentialVaultDisabled) || errors.Is(err, db.ErrCredentialVaultKey) {
+			writeCredentialError(w, responseLanguage(w), err)
+			return
+		}
 		writeError(w, 500, err)
 		return
 	}
@@ -1696,7 +1710,15 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// Share post-creation seeding, optional seed intent, background goal decomposition, and engine.Run with spawn_task.
 	// launchTask is asynchronous so visible background goal decomposition does not block the UI.
 	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if vault := s.m.pg.CredentialVault(); vault != nil && vault.Enabled() {
+		if numericID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
+			if meta, listErr := vault.ListTaskCredentialMetadata(r.Context(), numericID); listErr == nil {
+				dto.Credentials = meta
+			}
+		}
+	}
+	writeJSON(w, 201, dto)
 }
 
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
@@ -3661,6 +3683,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"foothold_autopurge_on_task_end": s.m.FootholdAutopurge(),
 		// Global finding-notification settings. Individual channels are managed separately through /api/notify/*;
 		// only the three settings shared across all channels belong here.
+		"credential_vault_enabled":   s.m.pg.GetBool(db.SettingCredentialVaultEnabled, false),
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
@@ -3746,12 +3769,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// Full-auto red team (foothold registry). Enabling requires the
 		// confirmation word in the same request; the value is ack-gated so a
 		// bare boolean flip cannot arm it. Knobs are read per heartbeat.
-		FullAutoRedteam    *bool   `json:"full_auto_redteam"`
-		FullAutoRedteamAck *string `json:"full_auto_redteam_confirm"`
-		FootholdBeatSecs   *int    `json:"foothold_beat_seconds"`
-		FootholdTTLHours   *int    `json:"foothold_ttl_hours"`
-		FootholdMaxPerTask *int    `json:"foothold_max_per_task"`
-		FootholdAutopurge  *bool   `json:"foothold_autopurge_on_task_end"`
+		FullAutoRedteam        *bool   `json:"full_auto_redteam"`
+		FullAutoRedteamAck     *string `json:"full_auto_redteam_confirm"`
+		FootholdBeatSecs       *int    `json:"foothold_beat_seconds"`
+		FootholdTTLHours       *int    `json:"foothold_ttl_hours"`
+		FootholdMaxPerTask     *int    `json:"foothold_max_per_task"`
+		FootholdAutopurge      *bool   `json:"foothold_autopurge_on_task_end"`
+		CredentialVaultEnabled *bool   `json:"credential_vault_enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, 400, err)
@@ -3963,6 +3987,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.AgentTrafficBinding != nil {
 		if err := s.m.pg.SetBool(settingAgentTrafficBinding, *req.AgentTrafficBinding); err != nil {
+			writeError(w, 500, err)
+			return
+		}
+	}
+	if req.CredentialVaultEnabled != nil {
+		if err := s.m.pg.SetBool(db.SettingCredentialVaultEnabled, *req.CredentialVaultEnabled); err != nil {
 			writeError(w, 500, err)
 			return
 		}

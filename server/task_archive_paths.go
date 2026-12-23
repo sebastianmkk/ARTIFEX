@@ -175,3 +175,16 @@ func (f *taskArchiveFS) Remove(path string) error {
 	}
 	return f.root.Remove(rel)
 }
+
+// Link creates a hard link inside the pinned managed root.
+func (f *taskArchiveFS) Link(oldPath, newPath string) error {
+	oldRel, err := f.relative(oldPath)
+	if err != nil {
+		return err
+	}
+	newRel, err := f.relative(newPath)
+	if err != nil {
+		return err
+	}
+	return f.root.Link(oldRel, newRel)
+}

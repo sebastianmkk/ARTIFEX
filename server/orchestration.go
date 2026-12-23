@@ -175,6 +175,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	}
 	tsx.SetCoverageEnabled(t.CoverageEnabled)
 	tsx.SetDomainCoverageEnabled(t.EffectiveDomainCoverage())
+	tsx.SetCredentialVault(s.m.pg.CredentialVault())
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}

@@ -6,6 +6,7 @@ import { createTools, executeTool } from "../src/tools.js";
 const TASK_FIELDS = new Set([
   "name", "description", "goal", "external_request_id", "scope",
   "timeout_seconds", "plan_heartbeat_seconds", "coverage_enabled", "seed_first_intent",
+  "credentials",
 ]);
 
 test("artifex_create_task advertises only fields the task endpoint accepts", () => {
@@ -14,7 +15,7 @@ test("artifex_create_task advertises only fields the task endpoint accepts", () 
   assert.ok(create, "the write tool must be present for a write-scoped key");
   const fields = Object.keys(create.schema.shape);
   assert.ok(!fields.includes("company_ids"), "company_ids is rejected by the strict decoder and must not be advertised");
-  assert.deepEqual(fields.sort(), ["description", "goal", "name", "timeout_seconds"]);
+  assert.deepEqual(fields.sort(), ["credentials", "description", "goal", "name", "timeout_seconds"]);
   assert.ok(fields.every((field) => TASK_FIELDS.has(field)));
 });
 

@@ -44,6 +44,7 @@ import type { LLMProfile, Task } from "@/lib/types";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
+import { CredentialsTab } from "./_tabs/credentials-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
@@ -60,6 +61,7 @@ const TABS = [
   { value: "findings", get label() { return swt("interface.m0188"); } },
   { value: "retests", get label() { return swt("interface.m0332"); } },
   { value: "assets", get label() { return swt("interface.m0510"); } },
+  { value: "credentials", get label() { return swt("interface.m3011"); } },
   { value: "coverage", get label() { return swt("interface.m0782"); } },
   { value: "intercept", get label() { return swt("interface.m0783"); } },
   { value: "report", get label() { return swt("interface.m0784"); } },
@@ -445,6 +447,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
           <AssetsTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="credentials" className="mt-0">
+          <CredentialsTab taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab

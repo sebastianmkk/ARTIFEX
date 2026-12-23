@@ -37,6 +37,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
+import { isSensitiveToolParam } from "@/lib/tool-param-policy";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by global traffic capture: bindable, but
@@ -54,11 +55,12 @@ type ParamRow = {
   description: string;
   defaultStr: string; // "" = no default declared
   scalar: boolean;
+  sensitive: boolean;
   parentKey?: string; // set when this is a sub-field of an array param's items
 };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function toRows(schema: Record<string, any>): ParamRow[] {
+function toRows(schema: Record<string, any>, toolKey: string): ParamRow[] {
   const props = (schema?.properties ?? {}) as Record<string, Record<string, unknown>>;
   const required = new Set<string>((schema?.required as string[]) ?? []);
   const rows: ParamRow[] = [];
@@ -71,6 +73,7 @@ function toRows(schema: Record<string, any>): ParamRow[] {
       description: String(p?.description ?? ""),
       defaultStr: hasDefault ? String((p as Record<string, unknown>).default) : "",
       scalar: ["string", "integer", "number", "boolean"].includes(type),
+      sensitive: isSensitiveToolParam(toolKey, name),
     });
     // Expand items.properties for array params so sub-fields are editable.
     if (type === "array") {
@@ -88,6 +91,7 @@ function toRows(schema: Record<string, any>): ParamRow[] {
             description: String(subP?.description ?? ""),
             defaultStr: subHasDefault ? String(subP.default) : "",
             scalar: ["string", "integer", "number", "boolean"].includes(subType),
+            sensitive: isSensitiveToolParam(toolKey, subName),
             parentKey: name,
           });
         }
@@ -112,10 +116,11 @@ function coerceDefault(type: string, raw: string): unknown {
 
 // applyRows writes edited rows back into a deep-copied schema (structure untouched).
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function applyRows(schema: Record<string, any>, rows: ParamRow[]): Record<string, any> {
+function applyRows(schema: Record<string, any>, rows: ParamRow[], toolKey: string): Record<string, any> {
   const next = structuredClone(schema ?? {});
   const props = (next.properties ?? {}) as Record<string, Record<string, unknown>>;
   for (const r of rows) {
+    const sensitive = r.sensitive || isSensitiveToolParam(toolKey, r.name);
     if (r.parentKey) {
       // Sub-field of an array param's items.properties
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -123,7 +128,9 @@ function applyRows(schema: Record<string, any>, rows: ParamRow[]): Record<string
       const subP = parent?.items?.properties?.[r.name] as Record<string, unknown> | undefined;
       if (!subP) continue;
       subP.description = r.description;
-      if (r.scalar) {
+      if (sensitive) {
+        delete subP.default;
+      } else if (r.scalar) {
         const dv = coerceDefault(r.type, r.defaultStr);
         if (dv === undefined) delete subP.default;
         else subP.default = dv;
@@ -132,7 +139,9 @@ function applyRows(schema: Record<string, any>, rows: ParamRow[]): Record<string
       const p = props[r.name];
       if (!p) continue;
       p.description = r.description;
-      if (r.scalar) {
+      if (sensitive) {
+        delete p.default;
+      } else if (r.scalar) {
         const dv = coerceDefault(r.type, r.defaultStr);
         if (dv === undefined) delete p.default;
         else p.default = dv;
@@ -164,7 +173,7 @@ function ToolEditor({
   const [description, setDescription] = React.useState(tool.description);
   const [bound, setBound] = React.useState<string[]>(tool.agents);
   const [enabled, setEnabled] = React.useState(tool.enabled);
-  const [rows, setRows] = React.useState<ParamRow[]>(() => toRows(tool.schema));
+  const [rows, setRows] = React.useState<ParamRow[]>(() => toRows(tool.schema, tool.key));
   const [saving, setSaving] = React.useState(false);
 
   const setRow = (i: number, patch: Partial<ParamRow>) =>
@@ -177,7 +186,7 @@ function ToolEditor({
     try {
       await api.saveTool(tool.key, {
         description,
-        schema: applyRows(tool.schema, rows),
+        schema: applyRows(tool.schema, rows, tool.key),
         agents: bound,
         enabled,
       });
@@ -285,9 +294,9 @@ function ToolEditor({
                   <Label className="text-muted-foreground text-[11px]">{swt("interface.m1844")}</Label>
                   <Input
                     className="text-xs"
-                    placeholder={r.scalar ? swt("interface.m1845") : swt("interface.m1846")}
-                    disabled={!r.scalar}
-                    value={r.defaultStr}
+                    placeholder={r.sensitive ? swt("interface.m3061") : r.scalar ? swt("interface.m1845") : swt("interface.m1846")}
+                    disabled={!r.scalar || r.sensitive}
+                    value={r.sensitive ? "" : r.defaultStr}
                     onChange={(e) => setRow(i, { defaultStr: e.target.value })}
                   />
                 </div>

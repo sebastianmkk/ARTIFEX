@@ -59,6 +59,7 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 type ToolSet struct {
 	language        locale.Lang
 	findingRecorder FindingRecorder
+	vault           *db.CredentialVault
 	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
@@ -633,6 +634,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if len(m) > 0 {
 				out["coverage"] = m
 			}
+		}
+	}
+	if vault := t.vault; vault != nil && t.taskID > 0 && vault.Enabled() {
+		if meta, err := vault.ListTaskCredentialMetadata(context.Background(), t.taskID); err == nil {
+			labels := make([]map[string]any, 0, len(meta))
+			for _, m := range meta {
+				item := map[string]any{
+					"key": m.Key, "origin": m.Origin, "source": m.Source, "has_value": m.HasValue,
+				}
+				if m.Description != "" {
+					item["description"] = m.Description
+				}
+				labels = append(labels, item)
+			}
+			out["credentials"] = labels
 		}
 	}
 	return out
@@ -2285,6 +2301,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.listUntestedAssets(),
 		t.listCoverageGaps(),
 		t.approveCoverageClaim(),
+		t.saveTaskCredential(), t.listTaskCredentials(), t.getTaskCredential(),
 	}
 	// Foothold registry lets the planner choose an existing exit node instead of
 	// building new infrastructure; write tools stay gated by the setting.

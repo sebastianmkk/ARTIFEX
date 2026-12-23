@@ -497,6 +497,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	credentialVault, err := pgdb.InitCredentialVault(dir, pg)
+	if err != nil {
+		pg.Close()
+		return nil, locale.Errorf("credential vault: %w", err)
+	}
+	pg.SetCredentialVault(credentialVault)
 	if err := loadLanguage(pg); err != nil {
 		pg.Close()
 		return nil, locale.Errorf("load language setting: %w", err)

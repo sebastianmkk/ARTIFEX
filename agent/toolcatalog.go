@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/sebastianmkk/artifex/toolpolicy"
 )
 
 // This file exposes built-in tools as an enumerable, database-overridable catalog:
@@ -117,6 +118,7 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 	if len(schema) == 0 {
 		schema = t.InputSchema()
 	}
+	schema = toolpolicy.SanitizeSchema(t.Name(), schema)
 	return &overriddenTool{CoreTool: t, desc: desc, schema: schema}
 }
 
@@ -133,14 +135,14 @@ func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
+	return o.CoreTool.Call(ctx, injectDefaults(o.CoreTool.Name(), in, o.schema), tc)
 }
 
 // injectDefaults fills scalar parameter defaults declared in the (possibly edited)
 // schema into the input JSON whenever the model omitted the field or left it empty/
 // null. Structure (names/types/required) remains untouched; only defaults are merged.
-func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
-	defs := scalarDefaults(schema)
+func injectDefaults(toolName string, in json.RawMessage, schema map[string]any) json.RawMessage {
+	defs := scalarDefaults(toolName, schema)
 	if len(defs) == 0 {
 		return in
 	}
@@ -170,13 +172,19 @@ func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
 // scalarDefaults extracts properties[k]["default"] for scalar params (string/
 // integer/number/boolean). Array/object defaults are skipped: merging them is
 // ambiguous and not worth the surprise.
-func scalarDefaults(schema map[string]any) map[string]json.RawMessage {
+func scalarDefaults(toolName string, schema map[string]any) map[string]json.RawMessage {
+	if toolpolicy.CredentialTool(toolName) {
+		return nil
+	}
 	props, _ := schema["properties"].(map[string]any)
 	if len(props) == 0 {
 		return nil
 	}
 	out := map[string]json.RawMessage{}
 	for name, raw := range props {
+		if toolpolicy.SensitiveParam(name) {
+			continue
+		}
 		p, ok := raw.(map[string]any)
 		if !ok {
 			continue

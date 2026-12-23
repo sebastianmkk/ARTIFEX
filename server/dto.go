@@ -63,6 +63,7 @@ type TaskDTO struct {
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled       bool               `json:"coverage_enabled"`        // Asset-coverage feature flag, fixed at creation.
 	DomainCoverageEnabled bool               `json:"domain_coverage_enabled"` // Domain-coverage flag; defaults true for new tasks, false when coverage_enabled is false or explicitly disabled.
+	Credentials        []db.CredentialMetadata `json:"credentials,omitempty"` // Metadata only; populated on create-task responses.
 }
 
 // FindingSeverityDTO counts task findings by critical/high/medium/low severity.
@@ -667,28 +668,28 @@ type LLMProfileDTO struct {
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	return LLMProfileDTO{
-		ID:               i64s(p.ID),
-		Name:             p.Name,
-		Format:           p.Format,
-		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
-		Model:            p.Model,
-		APIKeyHint:       p.APIKeyHint,
-		RatePerSecond:    p.RatePerSecond,
-		RatePerMinute:    p.RatePerMinute,
-		ContextWindowK:   p.ContextWindowK,
-		ThinkingType:     p.ThinkingType,
-		ReasoningEffort:  p.ReasoningEffort,
-		IsDefault:        p.IsDefault,
-		Priority:         p.Priority,
-		PoolExclude:      p.PoolExclude,
-		Streaming:        p.Streaming,
-		MaxTokens:        p.MaxTokens,
-		MaxTokensField:   p.MaxTokensField,
-		SessionHeaderKey: p.SessionHeaderKey,
-		MaxConcurrent:    p.MaxConcurrent,
+		ID:                i64s(p.ID),
+		Name:              p.Name,
+		Format:            p.Format,
+		BaseURL:           p.BaseURL,
+		Proxy:             p.Proxy,
+		Model:             p.Model,
+		APIKeyHint:        p.APIKeyHint,
+		RatePerSecond:     p.RatePerSecond,
+		RatePerMinute:     p.RatePerMinute,
+		ContextWindowK:    p.ContextWindowK,
+		ThinkingType:      p.ThinkingType,
+		ReasoningEffort:   p.ReasoningEffort,
+		IsDefault:         p.IsDefault,
+		Priority:          p.Priority,
+		PoolExclude:       p.PoolExclude,
+		Streaming:         p.Streaming,
+		MaxTokens:         p.MaxTokens,
+		MaxTokensField:    p.MaxTokensField,
+		SessionHeaderKey:  p.SessionHeaderKey,
+		MaxConcurrent:     p.MaxConcurrent,
 		MaxTimeoutSeconds: p.MaxTimeoutSeconds,
-		Retry:            p.Retry,
+		Retry:             p.Retry,
 	}
 }
 

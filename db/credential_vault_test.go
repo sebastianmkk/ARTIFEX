@@ -1,0 +1,536 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const testVaultKeyB64 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+func vaultTestKey(t *testing.T) []byte {
+	t.Helper()
+	key, err := base64.StdEncoding.DecodeString(testVaultKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func testVaultGetenv(name string) string {
+	if name == "ARTIFEX_SECRET_KEY" {
+		return testVaultKeyB64
+	}
+	return ""
+}
+
+func credentialBaseDSN(t *testing.T) string {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("ARTIFEX_PG_DSN"))
+	if dsn == "" {
+		t.Skip("ARTIFEX_PG_DSN required (explicit disposable loopback PostgreSQL)")
+	}
+	validateCredentialTestDSN(t, dsn, "")
+	return dsn
+}
+
+func validateCredentialTestDSN(t *testing.T, dsn, expectedDatabase string) *pgx.ConnConfig {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Hostname() == "" {
+		t.Fatal("ARTIFEX_PG_DSN must be a valid PostgreSQL URL")
+	}
+	for key := range u.Query() {
+		switch strings.ToLower(key) {
+		case "dbname", "database", "host", "hostaddr", "port", "service":
+			t.Fatalf("ARTIFEX_PG_DSN must not override endpoint or database (%s)", key)
+		}
+	}
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("ARTIFEX_PG_DSN is not a valid loopback PostgreSQL URL")
+	}
+	if len(config.Fallbacks) != 0 {
+		t.Fatal("ARTIFEX_PG_DSN must select exactly one loopback endpoint")
+	}
+	ip := net.ParseIP(config.Host)
+	if config.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		t.Fatal("credential fixtures require explicit loopback PostgreSQL")
+	}
+	if config.Database == "" {
+		t.Fatal("ARTIFEX_PG_DSN must select a database")
+	}
+	pathDB, err := url.PathUnescape(strings.TrimPrefix(u.Path, "/"))
+	if err != nil || pathDB == "" || config.Database != pathDB {
+		t.Fatal("ARTIFEX_PG_DSN database does not match the driver-selected database")
+	}
+	if expectedDatabase != "" && config.Database != expectedDatabase {
+		t.Fatal("driver did not select the owned disposable credential fixture database")
+	}
+	return config
+}
+
+func verifyLoopbackDatabase(t *testing.T, config *pgx.ConnConfig, expectedDatabase string) {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		t.Fatal("could not verify effective loopback fixture database before use")
+	}
+	defer conn.Close(ctx)
+	var current string
+	if err := conn.QueryRow(ctx, `SELECT current_database()`).Scan(&current); err != nil {
+		t.Fatal("could not verify effective fixture database before use")
+	}
+	if current != expectedDatabase {
+		t.Fatal("effective driver-selected database does not match the owned disposable fixture")
+	}
+}
+
+func createFreshLoopbackDatabase(t *testing.T, prefix string) string {
+	t.Helper()
+	base := credentialBaseDSN(t)
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal("invalid loopback PostgreSQL URL")
+	}
+	baseConfig := validateCredentialTestDSN(t, base, "")
+	admin, err := sql.Open("pgx", base)
+	if err != nil {
+		t.Fatal("open loopback PostgreSQL admin connection")
+	}
+	ctx := context.Background()
+	if err := admin.PingContext(ctx); err != nil {
+		admin.Close()
+		t.Fatal("connect loopback PostgreSQL admin database")
+	}
+	var adminDB string
+	if err := admin.QueryRowContext(ctx, `SELECT current_database()`).Scan(&adminDB); err != nil {
+		admin.Close()
+		t.Fatal("verify loopback PostgreSQL admin database")
+	}
+	if adminDB != baseConfig.Database {
+		admin.Close()
+		t.Fatal("admin connection selected an unexpected database")
+	}
+	name := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, `CREATE DATABASE "`+name+`"`); err != nil {
+		admin.Close()
+		t.Fatal("create disposable credential fixture database")
+	}
+	t.Cleanup(func() {
+		_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + name + `" WITH (FORCE)`)
+		admin.Close()
+	})
+	fresh := *u
+	fresh.Path = "/" + name
+	dsn := fresh.String()
+	config, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal("invalid disposable credential fixture DSN")
+	}
+	if len(config.Fallbacks) != 0 {
+		t.Fatal("disposable credential fixture selects fallback endpoints")
+	}
+	ip := net.ParseIP(config.Host)
+	if config.Host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		t.Fatal("disposable credential fixture endpoint is not loopback")
+	}
+	if config.Database != name || config.Port != baseConfig.Port {
+		t.Fatal("disposable credential fixture DSN did not select the owned database")
+	}
+	verifyLoopbackDatabase(t, config, name)
+	return dsn
+}
+
+func openFreshVaultDBWithDSN(t *testing.T) (*DB, string) {
+	t.Helper()
+	dsn := createFreshLoopbackDatabase(t, "artifex_vaulttest")
+	d, err := Open(dsn)
+	if err != nil {
+		t.Fatal("open disposable credential fixture database")
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d, dsn
+}
+
+func openVaultTestDBWithDir(t *testing.T) (*DB, string) {
+	t.Helper()
+	d, _ := openFreshVaultDBWithDSN(t)
+	dir := t.TempDir()
+	vault, err := initCredentialVault(dir, d, testVaultGetenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetCredentialVault(vault)
+	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	return d, dir
+}
+
+func openVaultTestDB(t *testing.T) *DB {
+	t.Helper()
+	d, _ := openVaultTestDBWithDir(t)
+	return d
+}
+
+func openFreshVaultDB(t *testing.T) *DB {
+	t.Helper()
+	d, _ := openFreshVaultDBWithDSN(t)
+	return d
+}
+
+func TestCredentialVaultAESGCMRoundTripAndAAD(t *testing.T) {
+	key := make([]byte, CredentialKeySize)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	cases := [][]byte{
+		[]byte("synthetic-password"),
+		[]byte("Bearer synthetic-token"),
+		[]byte("session=synthetic-cookie"),
+		[]byte("-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic\n-----END OPENSSH PRIVATE KEY-----\n"),
+		[]byte("合成-秘密-Ω"),
+	}
+	for _, plaintext := range cases {
+		aad := taskCredentialAAD(7, "app:8443/admin")
+		envelope, err := sealSecret(key, aad, plaintext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(envelope, "enc:v1:") {
+			t.Fatal("envelope prefix missing")
+		}
+		got, err := openSecret(key, aad, envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, plaintext) {
+			t.Fatal("round trip mismatch")
+		}
+	}
+	// CRY-02: 1,000 encryptions of the same value produce unique nonces/ciphertexts.
+	seen := map[string]bool{}
+	for i := 0; i < 1000; i++ {
+		env, err := sealSecret(key, commonCredentialAAD("shared_api_key"), []byte("same"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(env, "enc:v1:"))
+		nonce := string(raw[:credentialNonceSize])
+		if seen[nonce] || seen[env] {
+			t.Fatal("reused nonce or ciphertext")
+		}
+		seen[nonce] = true
+		seen[env] = true
+	}
+	// CRY-03/04: tampering, truncation and cross-owner/cross-record AAD swaps fail.
+	original, _ := sealSecret(key, taskCredentialAAD(7, "admin_password"), []byte("synthetic-password"))
+	raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(original, "enc:v1:"))
+	tampered := append([]byte(nil), raw...)
+	tampered[len(tampered)-1] ^= 0x01
+	if _, err := openSecret(key, taskCredentialAAD(7, "admin_password"), "enc:v1:"+base64.StdEncoding.EncodeToString(tampered)); err == nil {
+		t.Fatal("tampered ciphertext accepted")
+	}
+	if _, err := openSecret(key, taskCredentialAAD(7, "admin_password"), "enc:v1:"+base64.StdEncoding.EncodeToString(raw[:credentialNonceSize+4])); err == nil {
+		t.Fatal("truncated ciphertext accepted")
+	}
+	otherKey := make([]byte, CredentialKeySize)
+	_, _ = rand.Read(otherKey)
+	if _, err := openSecret(otherKey, taskCredentialAAD(7, "admin_password"), original); err == nil {
+		t.Fatal("wrong key accepted")
+	}
+	if _, err := openSecret(key, taskCredentialAAD(8, "admin_password"), original); err == nil {
+		t.Fatal("cross-task AAD swap accepted")
+	}
+	if _, err := openSecret(key, taskCredentialAAD(7, "other_key"), original); err == nil {
+		t.Fatal("cross-key AAD swap accepted")
+	}
+	if _, err := openSecret(key, commonCredentialAAD("admin_password"), original); err == nil {
+		t.Fatal("cross-vault AAD swap accepted")
+	}
+	if _, err := openSecret(key, taskCredentialAAD(7, "admin_password"), "plain-text"); err == nil {
+		t.Fatal("missing envelope accepted")
+	}
+	if _, err := sealSecret(make([]byte, 16), "aad", []byte("x")); err == nil {
+		t.Fatal("non-32-byte key accepted")
+	}
+}
+
+func TestCredentialKeyParsingAndFileMode(t *testing.T) {
+	key := make([]byte, CredentialKeySize)
+	_, _ = rand.Read(key)
+	for _, encoded := range []string{
+		base64.StdEncoding.EncodeToString(key),
+		hex.EncodeToString(key),
+		" \n" + base64.StdEncoding.EncodeToString(key) + "\n",
+	} {
+		parsed, err := ParseCredentialKey(encoded)
+		if err != nil || !bytes.Equal(parsed, key) {
+			t.Fatal("parse")
+		}
+	}
+	for _, bad := range []string{"", "short", base64.StdEncoding.EncodeToString(make([]byte, 16)), strings.Repeat("z", 100)} {
+		if _, err := ParseCredentialKey(bad); err == nil {
+			t.Fatal("invalid key accepted")
+		}
+	}
+
+	d := openFreshVaultDB(t)
+	dir := t.TempDir()
+	getenvEmpty := func(string) string { return "" }
+	vault, err := initCredentialVault(dir, d, getenvEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "keys", "secret.key")
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatal("key file mode")
+	}
+	raw, _ := os.ReadFile(keyPath)
+	if _, err := ParseCredentialKey(string(raw)); err != nil {
+		t.Fatal("key file is not valid base64/hex 32-byte key")
+	}
+	loaded, err := initCredentialVault(dir, d, getenvEmpty)
+	if err != nil || loaded == nil {
+		t.Fatal("reload key file")
+	}
+	// Env key takes precedence and validates length.
+	envDir := t.TempDir()
+	envKey := base64.StdEncoding.EncodeToString(key)
+	fromEnv, err := initCredentialVault(envDir, d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return envKey
+		}
+		return ""
+	})
+	if err != nil || fromEnv == nil {
+		t.Fatal("env key init")
+	}
+	if _, err := os.Stat(filepath.Join(envDir, "keys", "secret.key")); !os.IsNotExist(err) {
+		t.Fatal("env key unexpectedly wrote a key file")
+	}
+	if _, err := initCredentialVault(t.TempDir(), d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return "invalid-key"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("invalid env key accepted")
+	}
+	_ = vault
+}
+
+func TestCredentialVaultStartupFailsClosedOnMissingOrWrongKey(t *testing.T) {
+	d := openFreshVaultDB(t)
+	t.Setenv("ARTIFEX_SECRET_KEY", "")
+	dir := t.TempDir()
+	emptyEnv := func(string) string { return "" }
+	vault, err := initCredentialVault(dir, d, emptyEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.SetCredentialVault(vault)
+	if err := d.SetBool(SettingCredentialVaultEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.UpsertCommonCredential(context.Background(), CommonCredentialInput{
+		Key: "vault_key_test", Value: "synthetic-pass", Description: "startup key check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM common_credentials WHERE key='vault_key_test'`) })
+
+	// Missing key with existing rows: must not generate a new key file.
+	missingDir := t.TempDir()
+	if _, err := initCredentialVault(missingDir, d, emptyEnv); !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatal("missing key error")
+	}
+	if _, err := os.Stat(filepath.Join(missingDir, "keys", "secret.key")); !os.IsNotExist(err) {
+		t.Fatal("missing-key startup generated a replacement key file beside encrypted rows")
+	}
+
+	// Wrong but valid-length key fails verification.
+	wrongKey := make([]byte, CredentialKeySize)
+	_, _ = rand.Read(wrongKey)
+	wrongB64 := base64.StdEncoding.EncodeToString(wrongKey)
+	if _, err := initCredentialVault(t.TempDir(), d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return wrongB64
+		}
+		return ""
+	}); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatal("wrong key error")
+	}
+
+	// The original key still loads and decrypts the row.
+	reloaded, err := initCredentialVault(dir, d, emptyEnv)
+	if err != nil {
+		t.Fatal("reload original")
+	}
+	page, err := reloaded.ListCommonCredentialMetadata(context.Background(), "vault_key_test", 1, 20)
+	if err != nil || page.Total != 1 || !page.Items[0].HasValue {
+		t.Fatal("reloaded list")
+	}
+}
+
+func TestCredentialVaultRetiredKeyEnvIgnoredAndDoesNotRotate(t *testing.T) {
+	d := openVaultTestDB(t)
+	ctx := context.Background()
+	vault := d.CredentialVault()
+	row, err := vault.UpsertCommonCredential(ctx, CommonCredentialInput{
+		Key: "vault_retired_key", Value: "synthetic-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM common_credentials WHERE id=$1`, row.ID)
+	})
+	var before string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, row.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	oldKey := vaultTestKey(t)
+	newKey := make([]byte, CredentialKeySize)
+	_, _ = rand.Read(newKey)
+	newKeyB64 := base64.StdEncoding.EncodeToString(newKey)
+
+	// A superseded key in ARTIFEX_SECRET_KEY_OLD must not decrypt live rows or
+	// trigger rotation: startup with a mismatched active key fails closed and
+	// leaves the stored ciphertext untouched.
+	envBoth := func(name string) string {
+		switch name {
+		case "ARTIFEX_SECRET_KEY":
+			return newKeyB64
+		case "ARTIFEX_SECRET_KEY_OLD":
+			return testVaultKeyB64
+		}
+		return ""
+	}
+	if _, err := initCredentialVault(t.TempDir(), d, envBoth); !errors.Is(err, ErrCredentialKeyMismatch) && !errors.Is(err, ErrCredentialVaultKey) {
+		t.Fatalf("startup with mismatched active key and retired key error = %v", err)
+	}
+	var after string
+	if err := d.QueryRow(`SELECT secret_ciphertext FROM common_credentials WHERE id=$1`, row.ID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Fatal("failed startup with retired key env rewrote ciphertext")
+	}
+	if _, err := openSecret(oldKey, commonCredentialAAD("vault_retired_key"), after); err != nil {
+		t.Fatalf("retired-key fixture ciphertext no longer decrypts with its installation key: %v", err)
+	}
+	if _, err := initCredentialVault(t.TempDir(), d, func(name string) string {
+		if name == "ARTIFEX_SECRET_KEY" {
+			return testVaultKeyB64
+		}
+		return ""
+	}); err != nil {
+		t.Fatalf("same-key startup failed: %v", err)
+	}
+}
+
+func TestCredentialSchemaTablesConstraintsAndLegacyIsolation(t *testing.T) {
+	d, dsn := openFreshVaultDBWithDSN(t)
+	var commonCount, taskCount, companyCount int
+	if err := d.QueryRow(`SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='common_credentials'`).Scan(&commonCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name='task_credentials'`).Scan(&taskCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name LIKE '%company%credential%'`).Scan(&companyCount); err != nil {
+		t.Fatal(err)
+	}
+	if commonCount != 1 || taskCount != 1 || companyCount != 0 {
+		t.Fatal("vault tables common")
+	}
+	for _, index := range []string{"uq_common_credentials_key", "idx_task_credentials_task"} {
+		var n int
+		if err := d.QueryRow(`SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname=$1`, index).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("index %s missing", index)
+		}
+	}
+	var fkCount int
+	if err := d.QueryRow(`SELECT count(*) FROM information_schema.table_constraints WHERE table_name='task_credentials' AND constraint_type='FOREIGN KEY'`).Scan(&fkCount); err != nil || fkCount < 2 {
+		t.Fatal("task_credentials FK count")
+	}
+	// DB layer rejects plaintext/empty common secrets, untrimmed/control keys, invalid origins, and overlong fields.
+	for _, stmt := range []string{
+		`INSERT INTO common_credentials(key, secret_ciphertext) VALUES('raw_key','plaintext-secret')`,
+		`INSERT INTO common_credentials(key, secret_ciphertext) VALUES('raw_key','')`,
+		`INSERT INTO common_credentials(key, secret_ciphertext) VALUES(' leading_space ','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key, secret_ciphertext) VALUES(E'line\nbreak','enc:v1:AAAA')`,
+		`INSERT INTO common_credentials(key, secret_ciphertext) VALUES('raw_key','enc:v1:AAAA')`,
+	} {
+		if _, err := d.Exec(stmt); err == nil {
+			if strings.Contains(stmt, "VALUES('raw_key','enc:v1:AAAA')") {
+				_, _ = d.Exec(`DELETE FROM common_credentials WHERE key='raw_key'`)
+				continue
+			}
+			t.Fatalf("invalid DB row accepted: %s", stmt)
+		}
+	}
+	longKey := strings.Repeat("a", 257)
+	if _, err := d.Exec(`INSERT INTO common_credentials(key, secret_ciphertext) VALUES($1,'enc:v1:AAAA')`, longKey); err == nil {
+		t.Fatal("overlong key accepted at DB layer")
+	}
+	if _, err := d.Exec(`INSERT INTO task_credentials(task_id,key,origin,source) VALUES(999999,'x_key','bad','user')`); err == nil {
+		t.Fatal("invalid origin accepted at DB layer")
+	}
+
+	// Baseline-like legacy asset auth stays untouched; schema re-application adds
+	// empty vault tables and never backfills legacy asset auth into either vault.
+	if _, err := d.Exec(`DELETE FROM task_credentials; DELETE FROM common_credentials; DROP TABLE task_credentials, common_credentials`); err != nil {
+		t.Fatal(err)
+	}
+	legacyAuth := `[{"type":"basic","username":"legacy-user","password":"legacy-synthetic"}]`
+	var assetID int64
+	if err := d.QueryRow(`INSERT INTO assets(type, domain, auth) VALUES('root_domain', 'legacy-vault.example.test', ARRAY[$1::jsonb]) RETURNING id`, legacyAuth).Scan(&assetID); err != nil {
+		t.Fatal(err)
+	}
+	legacyTask, err := d.CreateTaskWithOptions("legacy fixture", "verify isolation", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(legacyTask.ID) })
+	reopened, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var commonRows, taskRows int
+	if err := reopened.QueryRow(`SELECT count(*) FROM common_credentials`).Scan(&commonRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.QueryRow(`SELECT count(*) FROM task_credentials`).Scan(&taskRows); err != nil {
+		t.Fatal(err)
+	}
+	if commonRows != 0 || taskRows != 0 {
+		t.Fatal("legacy upgrade backfilled vault rows: common")
+	}
+	var authText string
+	if err := reopened.QueryRow(`SELECT auth::text FROM assets WHERE id=$1`, assetID).Scan(&authText); err != nil || !strings.Contains(authText, "legacy-user") {
+		t.Fatal("legacy asset auth changed")
+	}
+}

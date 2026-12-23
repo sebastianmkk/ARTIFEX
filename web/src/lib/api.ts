@@ -48,6 +48,10 @@ import type {
   CoverageGapPage,
   CoverageGraphData,
   TaskCoverageResponse,
+  CredentialInput,
+  CredentialMetadata,
+  CredentialPage,
+  CredentialUpdateInput,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -292,6 +296,7 @@ export const api = {
     coverageEnabled?: boolean;
     domainCoverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    credentials?: CredentialInput[];
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -307,6 +312,7 @@ export const api = {
       coverage_enabled: input.coverageEnabled ?? true, // Enabled by default; false disables asset coverage.
       ...(input.domainCoverageEnabled !== undefined ? { domain_coverage_enabled: input.domainCoverageEnabled } : {}),
       intercept_rules: input.interceptRules ?? [], // Task-specific asset interception rules.
+      credentials: input.credentials ?? [], // Optional initial task-vault credentials.
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean; domain_coverage_enabled?: boolean }) =>
@@ -940,6 +946,20 @@ export const api = {
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  commonCredentials: (input?: { page?: number; size?: number; q?: string }) => {
+    const query = new URLSearchParams();
+    query.set("page", String(input?.page ?? 1));
+    query.set("size", String(input?.size ?? 20));
+    if (input?.q) query.set("q", input.q);
+    return get<CredentialPage>(`/credentials/common?${query.toString()}`).then((r) => ({ ...r, items: arr(r.items) }));
+  },
+  saveCommonCredential: (input: CredentialUpdateInput) => put<CredentialMetadata>("/credentials/common", input),
+  deleteCommonCredential: (id: number) => del<{ deleted: boolean }>(`/credentials/common/${id}`),
+  taskCredentials: (taskId: string) =>
+    get<{ items: CredentialMetadata[]; total: number }>(`/tasks/${taskId}/credentials`).then((r) => ({
+      items: arr(r.items),
+      total: r.total ?? 0,
+    })),
   taskRetention: () => http<TaskRetentionSettings>("/settings/task-retention", { cache: "no-store" }),
   saveTaskRetention: (input: TaskRetentionInput) => put<TaskRetentionSettings>("/settings/task-retention", input),
   // Run a real "test" search with the given (or saved) config to verify it works.

@@ -18,16 +18,20 @@ async function connect(t, key, headers = {}) {
   const transport = new StreamableHTTPClientTransport(new URL(mcpURL), {
     requestInit: { headers: { ...(key ? { Authorization: `Bearer ${key}` } : {}), ...headers } },
   });
+  const stderrChunks = [];
+  transport.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
   const client = new Client({ name: "artifex-e2e", version: "1.0.0" });
   t.after(() => client.close().catch(() => {}));
   await client.connect(transport);
+  client.stderrText = () => Buffer.concat(stderrChunks).toString("utf8");
   return client;
 }
 
 async function call(client, name, args = {}) {
   const result = await client.callTool({ name: `artifex_${name}`, arguments: args });
-  assert.ok(!result.isError, JSON.stringify(result.content));
-  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  assert.ok(!result.isError, `tool call ${name} failed: ${JSON.stringify(result.content)}`);
+  const parsed = JSON.parse(result.content[0].text);
+  assert.ok(JSON.stringify(parsed) === JSON.stringify(result.structuredContent), `tool call ${name} response mismatch`);
   return result.structuredContent.data;
 }
 
@@ -97,6 +101,63 @@ test("write key: remote Streamable HTTP tool parity and the full task lifecycle"
   assert.match(stale.content[0].text, /HTTP 409/);
   assert.equal((await call(client, "get_finding", { finding_id: findingID })).status, "confirmed");
   assert.equal((await call(client, "list_findings", { task_id: created.id })).total, 0);
+});
+
+test("MCP create_task has the credential notice and returns metadata only for initial credentials", async (t) => {
+  const client = await connect(t, keys.write);
+  const { tools } = await client.listTools();
+  const create = tools.find((tool) => tool.name === "artifex_create_task");
+  const notice = "Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.";
+  assert.ok(create.description.includes(notice));
+  assert.ok(create.inputSchema.properties.description.description.includes(notice));
+  assert.ok(create.inputSchema.properties.goal.description.includes(notice));
+  const secret = "mcp-synthetic-password";
+  const created = await call(client, "create_task", {
+    name: "MCP credential vault fixture",
+    description: "Synthetic credential vault fixture; do not contact targets.",
+    goal: "Verify initial credential metadata.",
+    credentials: [{ key: "mcp_vault_token", value: secret, description: "Synthetic MCP credential" }],
+  });
+  assert.match(created.id, /^[1-9][0-9]*$/);
+  assert.ok(Array.isArray(created.credentials));
+  assert.equal(created.credentials.length, 1);
+  assert.equal(created.credentials[0].key, "mcp_vault_token");
+  assert.equal(created.credentials[0].has_value, true);
+  const serialized = JSON.stringify(created);
+  assert.ok(!serialized.includes(secret));
+  assert.ok(!serialized.includes("enc:v1:"));
+  await call(client, "control_task", { task_id: created.id, action: "pause" });
+  const badSecret = "mcp-synthetic-invalid-secret";
+  const bad = await client.callTool({ name: "artifex_create_task", arguments: {
+    name: "MCP invalid credential fixture", description: "Synthetic invalid credential fixture.",
+    goal: "Verify atomic failure.", credentials: [{ key: "", value: badSecret }],
+  } });
+  assert.equal(bad.isError, true);
+  assert.ok(!JSON.stringify(bad).includes(badSecret));
+  const listed = await call(client, "list_tasks", { limit: 100 });
+  assert.ok(!listed.tasks.some((task) => task.name === "MCP invalid credential fixture"));
+  // Valid adapter schema, backend-rejected duplicate keys: zero task/credential writes and clean logs.
+  const duplicateSecret = "mcp-duplicate-synthetic-secret-1";
+  const duplicateSecond = "mcp-duplicate-synthetic-secret-2";
+  const duplicate = await client.callTool({ name: "artifex_create_task", arguments: {
+    name: "MCP duplicate credential fixture", description: "Synthetic duplicate credential fixture.",
+    goal: "Verify backend atomic rejection.", credentials: [
+      { key: "mcp_duplicate_key", value: duplicateSecret },
+      { key: " mcp_duplicate_key ", value: duplicateSecond },
+    ],
+  } });
+  assert.equal(duplicate.isError, true);
+  const duplicateText = JSON.stringify(duplicate);
+  assert.ok(!duplicateText.includes(duplicateSecret));
+  assert.ok(!duplicateText.includes(duplicateSecond));
+  assert.ok(!duplicateText.includes("enc:v1:"));
+  const afterDuplicate = await call(client, "list_tasks", { limit: 100 });
+  assert.ok(!afterDuplicate.tasks.some((task) => task.name === "MCP duplicate credential fixture"));
+  const stderr = client.stderrText();
+  for (const leaked of [secret, badSecret, duplicateSecret, duplicateSecond]) {
+    assert.ok(!stderr.includes(leaked), "MCP stderr leaked a synthetic secret");
+  }
+  assert.ok(!JSON.stringify(created).includes(secret));
 });
 
 test("read key: writes stay hidden even when the caller spoofs the scope header", async (t) => {

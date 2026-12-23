@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+
+	"github.com/sebastianmkk/artifex/toolpolicy"
 )
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
@@ -32,6 +34,7 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
+	schema = toolpolicy.SanitizeSchemaRaw(key, schema)
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
@@ -77,6 +80,7 @@ func (d *DB) UpsertToolForce(key, desc string, schema, agents json.RawMessage) e
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
+	schema = toolpolicy.SanitizeSchemaRaw(key, schema)
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
@@ -100,6 +104,7 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
+	schema = toolpolicy.SanitizeSchemaRaw(key, schema)
 	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
 	return err
 }
@@ -110,6 +115,7 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
 		return nil, err
 	}
+	t.Schema = toolpolicy.SanitizeSchemaRaw(t.Key, t.Schema)
 	if len(agents) > 0 {
 		_ = json.Unmarshal(agents, &t.Agents)
 	}
@@ -154,6 +160,9 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
 	}
+	if err := toolpolicy.RejectSecretDefaultsRaw(t.Key, schema); err != nil {
+		return err
+	}
 	exec := t.Exec
 	if len(exec) == 0 {
 		exec = json.RawMessage("{}")
@@ -175,6 +184,9 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 	schema := t.Schema
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
+	}
+	if err := toolpolicy.RejectSecretDefaultsRaw(t.Key, schema); err != nil {
+		return err
 	}
 	exec := t.Exec
 	if len(exec) == 0 {
@@ -221,6 +233,9 @@ func (d *DB) ListCustomTools() ([]*Tool, error) {
 func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enabled bool) error {
 	if len(schema) == 0 {
 		schema = json.RawMessage("{}")
+	}
+	if err := toolpolicy.RejectSecretDefaultsRaw(key, schema); err != nil {
+		return err
 	}
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")

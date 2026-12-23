@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,8 +13,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 )
 
 // TestAgentAdapterE2E exercises the remote MCP runtime (official Streamable
@@ -24,10 +23,12 @@ func TestAgentAdapterE2E(t *testing.T) {
 		t.Skip("opt in with ARTIFEX_ADAPTER_E2E=1 and a disposable artifex_adapter_* database")
 	}
 	// Fail closed: never initialize/migrate the caller's normal application database.
-	config, err := pgx.ParseConfig(os.Getenv("ARTIFEX_PG_DSN"))
-	if err != nil || !strings.HasPrefix(config.Database, "artifex_adapter_") {
+	baseConfig := validateCredentialServerTestDSN(t, os.Getenv("ARTIFEX_PG_DSN"), "")
+	if !strings.HasPrefix(baseConfig.Database, "artifex_adapter_") {
 		t.Fatal("ARTIFEX_PG_DSN must explicitly select a disposable artifex_adapter_* database")
 	}
+	dsn := createFreshCredentialServerDatabase(t, "artifex_adapter")
+	t.Setenv("ARTIFEX_PG_DSN", dsn)
 	for _, key := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ARTIFEX_LLM_PROVIDER"} {
 		t.Setenv(key, "")
 	}
@@ -38,7 +39,7 @@ func TestAgentAdapterE2E(t *testing.T) {
 	defer m.Close()
 	var database string
 	if err := m.pg.QueryRow("SELECT current_database()").Scan(&database); err != nil || !strings.HasPrefix(database, "artifex_adapter_") {
-		t.Fatalf("expected isolated database, got %q: %v", database, err)
+		t.Fatalf("expected owned disposable adapter database: %v", err)
 	}
 	// Only a fresh disposable fixture is accepted; no stored providers or external MCP calls.
 	var profiles int
@@ -46,6 +47,9 @@ func TestAgentAdapterE2E(t *testing.T) {
 		t.Fatalf("fixture must have no LLM profiles: count=%d err=%v", profiles, err)
 	}
 	if _, err := m.pg.Exec("UPDATE mcp_servers SET enabled=false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetBool("credential_vault_enabled", true); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -176,8 +180,20 @@ func TestAgentAdapterE2E(t *testing.T) {
 		"ARTIFEX_E2E_FOREIGN_FINDING_ID="+strconv.FormatInt(foreignFindingID, 10),
 		"ARTIFEX_E2E_FOREIGN_TASK_ID="+foreign.ID)
 	output, err := command.CombinedOutput()
-	t.Log(string(output))
+	t.Logf("adapter E2E output bytes=%d", len(output))
 	if err != nil {
-		t.Fatalf("adapter E2E failed: %v", err)
+		exitCode := -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		}
+		t.Fatalf("adapter E2E failed: exit=%d output_bytes=%d", exitCode, len(output))
+	}
+	var failedTasks, duplicateCreds int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE name IN ('MCP invalid credential fixture','MCP duplicate credential fixture')`).Scan(&failedTasks); err != nil || failedTasks != 0 {
+		t.Fatalf("MCP rejected create_task left task rows=%d err=%v", failedTasks, err)
+	}
+	if err := m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE key IN ('mcp_invalid_key','mcp_duplicate_key')`).Scan(&duplicateCreds); err != nil || duplicateCreds != 0 {
+		t.Fatalf("MCP rejected create_task left credential rows=%d err=%v", duplicateCreds, err)
 	}
 }

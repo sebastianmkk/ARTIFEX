@@ -112,3 +112,21 @@ test("Pi extension shares schemas and reports backend failures by throwing", asy
   assert.equal(task.parameters.type, "object");
   await assert.rejects(task.execute("id", { task_id: "../settings" }), /Invalid/);
 });
+
+test("create_task documents the credential notice and accepts optional initial credentials", () => {
+  const writes = createTools(new ARTIFEXClient(configFromEnv({ ARTIFEX_ALLOW_WRITES: "true" })));
+  const create = writes.find((tool) => tool.name === "artifex_create_task");
+  const notice = "Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.";
+  assert.ok(create.description.includes(notice));
+  assert.equal(create.schema.shape.description.description, notice);
+  assert.equal(create.schema.shape.goal.description, notice);
+  const parsed = create.schema.parse({
+    description: "lab", goal: "test",
+    credentials: [{ key: "api_bearer_token", value: "synthetic-token", description: "fixture" }],
+  });
+  assert.equal(parsed.credentials[0].key, "api_bearer_token");
+  assert.throws(() => create.schema.parse({
+    description: "lab", goal: "test",
+    credentials: [{ key: "api_bearer_token", unexpected: "x" }],
+  }));
+});

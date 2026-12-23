@@ -119,6 +119,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM coverage_reservations WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM coverage_claims WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_credentials WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
@@ -230,6 +231,18 @@ func (d *DB) restoreTaskArchive(
 	if streamedLLMRecords != "" && llmRecords == nil {
 		return nil, locale.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
 	}
+	if credRaw := snapshot.Tables["task_credentials"]; len(credRaw) > 0 {
+		credRows, err := decodeArchiveRows(credRaw)
+		if err != nil {
+			return nil, locale.Errorf("%w: task credentials are unreadable", ErrTaskArchiveFormatMismatch)
+		}
+		if len(credRows) > 0 {
+			vault := d.CredentialVault()
+			if vault == nil || !vault.Enabled() || vault.keys == nil {
+				return nil, ErrCredentialVaultDisabled
+			}
+		}
+	}
 	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
@@ -284,6 +297,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	if err := restoreTaskStub(tx, taskRow, taskID, remainingTimeoutSeconds); err != nil {
 		return nil, err
+	}
+	if err := restoreTaskCredentialsTx(tx, d.CredentialVault(), taskID, snapshot.Tables["task_credentials"]); err != nil {
+		return nil, locale.Errorf("restore task_credentials: %w", err)
 	}
 
 	remappedTables, err := remapArchiveAssetReferences(snapshot.Tables, assetMap)
@@ -870,55 +886,113 @@ WHERE archive.id=$1 AND archive.task_id=task.id AND task.deleted_at IS NULL AND 
 // DeleteTaskArchiveStub permanently removes the cold task after its package has
 // been staged for deletion. Dependency protection is rechecked transactionally.
 func (d *DB) DeleteTaskArchiveStub(archiveID int64) error {
+	return d.DeleteTaskArchiveStubWithCleanup(archiveID, nil)
+}
+
+// DeleteTaskArchiveStubWithCleanup runs cleanup inside the deletion transaction.
+// A cleanup error rolls every metadata deletion back so the package stays
+// recoverable; success is reported only after cleanup positively succeeds.
+func (d *DB) DeleteTaskArchiveStubWithCleanup(archiveID int64, cleanup func() error) error {
+	_, err := d.deleteTaskArchiveStub(archiveID, cleanup, false)
+	return err
+}
+
+// DeleteTaskArchiveStubWithPurge records a durable pending-purge row in the same
+// transaction as the metadata deletion. Callers must confirm owned file removal
+// and clear the pending row afterwards.
+func (d *DB) DeleteTaskArchiveStubWithPurge(archiveID int64, cleanup func() error) (*TaskArchivePurge, error) {
+	return d.deleteTaskArchiveStub(archiveID, cleanup, true)
+}
+
+func (d *DB) deleteTaskArchiveStub(archiveID int64, cleanup func() error, recordPurge bool) (*TaskArchivePurge, error) {
 	tx, err := d.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	if err := coordinateWithSchemaMigration(tx); err != nil {
-		return err
+		return nil, err
 	}
 	var taskID, expID int64
 	var state string
 	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
 FROM task_archives archive JOIN tasks task ON task.id=archive.task_id
 WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID, &state); err != nil {
-		return err
+		return nil, err
 	}
 	if state != Deleting {
-		return ErrTaskArchiveState
+		return nil, ErrTaskArchiveState
 	}
 	item, err := scanTaskArchive(tx.QueryRow(`SELECT `+taskArchiveCols+` FROM task_archives WHERE id=$1`, archiveID))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if item.RetentionDeleteAt != nil {
 		if item.ArchivedAt == nil || item.RetentionDeleteAfterNS == nil || *item.RetentionDeleteAfterNS <= 0 ||
 			!item.RetentionDeleteAt.Equal(item.ArchivedAt.Add(time.Duration(*item.RetentionDeleteAfterNS))) {
-			return ErrTaskRetentionIneligible
+			return nil, ErrTaskRetentionIneligible
 		}
 		if err := validateColdTaskRetention(context.Background(), tx, item, time.Now(), time.Duration(*item.RetentionDeleteAfterNS)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	var dependent int64
 	err = tx.QueryRow(`SELECT task_id FROM task_archives WHERE id<>$1 AND $2=ANY(source_task_ids) LIMIT 1`, archiveID, taskID).Scan(&dependent)
 	if err == nil {
-		return locale.Errorf("%w: task %d", ErrTaskArchiveDeleteBlocked, dependent)
+		return nil, locale.Errorf("%w: task %d", ErrTaskArchiveDeleteBlocked, dependent)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key='task_language.'||$1::bigint::text`, taskID); err != nil {
-		return err
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_credentials WHERE task_id=$1`, taskID); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1 AND archived_at IS NOT NULL`, taskID); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	var purge *TaskArchivePurge
+	if recordPurge {
+		dataCounts := item.DataCounts
+		if len(bytes.TrimSpace(dataCounts)) == 0 {
+			dataCounts = json.RawMessage("{}")
+		}
+		purge = &TaskArchivePurge{
+			ArchiveID:      item.ID,
+			TaskID:         item.TaskID,
+			ArchivePath:    item.ArchivePath,
+			SHA256:         item.SHA256,
+			CompressedSize: item.CompressedSize,
+			DataCounts:     dataCounts,
+		}
+		if _, err := tx.Exec(`INSERT INTO task_archive_purges(archive_id,task_id,archive_path,sha256,compressed_size,data_counts)
+VALUES($1,$2,$3,$4,$5,$6::jsonb)
+ON CONFLICT (archive_id) DO UPDATE
+SET task_id=EXCLUDED.task_id, archive_path=EXCLUDED.archive_path, sha256=EXCLUDED.sha256,
+    compressed_size=EXCLUDED.compressed_size, data_counts=EXCLUDED.data_counts`,
+			purge.ArchiveID, purge.TaskID, purge.ArchivePath, purge.SHA256, purge.CompressedSize, string(dataCounts)); err != nil {
+			return nil, err
+		}
+	}
+	// Force deferred constraints/triggers to fire before irreversible filesystem
+	// cleanup so a COMMIT-time failure cannot lose the recoverable package.
+	if _, err := tx.Exec(`SET CONSTRAINTS ALL IMMEDIATE`); err != nil {
+		return nil, err
+	}
+	if cleanup != nil {
+		if err := cleanup(); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return purge, nil
 }
 
 // ArchivedAggregateStats returns compact summaries used by global dashboards so

@@ -1,0 +1,290 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	pgdb "github.com/sebastianmkk/artifex/db"
+)
+
+func credentialRetentionServer(t *testing.T) *Server {
+	t.Helper()
+	s := keyTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.ctx = ctx
+	s.archiveWake = make(chan struct{}, 1)
+	s.taskAgents = map[string]*taskAgentBundle{}
+	s.initSideQuestions()
+	return s
+}
+
+func TestCredentialVaultRetentionWorkerPackageRestoreAndFinalDelete(t *testing.T) {
+	s := credentialRetentionServer(t)
+	ctx := s.ctx
+	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	vault := s.m.pg.CredentialVault()
+	if _, err := vault.UpsertCommonCredential(ctx, pgdb.CommonCredentialInput{Key: "ret_common_key", Value: "ret-common-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	commonRow, err := vault.ListCommonCredentialMetadata(ctx, "ret_common_key", 1, 20)
+	if err != nil || commonRow.Total != 1 {
+		t.Fatal("common lookup")
+	}
+
+	completed := time.Now().UTC().Add(-60 * 24 * time.Hour).Truncate(time.Microsecond)
+	makeCredentialTask := func(name string, extraTaskCred bool) (int64, string) {
+		opts := pgdb.TaskCreateOptions{Credentials: []pgdb.TaskCredentialInput{
+			{Key: "ret_init_key", Value: "ret-initial-secret", Description: "initial"},
+			{Key: "ret_empty_key", Description: "create me"},
+		}}
+		task, err := s.m.CreateTaskWithOptions(name, "retention credential fixture", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+		if _, err := vault.SaveTaskCredential(ctx, taskID, pgdb.TaskCredentialInput{Key: "ret_agent_key", Value: "ret-agent-secret"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=$2,status='done',completed_at=$3 WHERE id=$1`, taskID, completed.Add(-time.Hour), completed); err != nil {
+			t.Fatal(err)
+		}
+		s.engine.StopTask(task.ID)
+		return taskID, task.ID
+	}
+
+	// Manual archive through the real server worker writes the credential rows
+	// into the package, then removes the live rows after archive commit.
+	taskA, taskAStr := makeCredentialTask("vault retention restore", true)
+	jobA, err := s.m.pg.QueueTaskArchive(taskA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatal("archive task A")
+	}
+	jobA, err = s.m.pg.GetTaskArchive(jobA.ID)
+	if err != nil || jobA == nil || jobA.State != pgdb.ArchiveReady {
+		t.Fatal("archive A")
+	}
+	var live int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskA).Scan(&live); err != nil || live != 0 {
+		t.Fatal("live credentials after archive A")
+	}
+	if _, err := os.Stat(jobA.ArchivePath); err != nil {
+		t.Fatal("archive package missing")
+	}
+	extracted := filepath.Join(s.m.dir, "test-extract-a")
+	if err := extractTaskArchivePackage(s.m.dir, jobA.ArchivePath, jobA.SHA256, extracted); err != nil {
+		t.Fatal(err)
+	}
+	manifestRaw, err := os.ReadFile(filepath.Join(extracted, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest pgdb.TaskArchiveSnapshot
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.DataCounts["task_credentials"] != 4 {
+		t.Fatal("archived credential count")
+	}
+	err = filepath.Walk(extracted, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil || info.IsDir() {
+			return walkErr
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if strings.Contains(string(raw), "ret-initial-secret") || strings.Contains(string(raw), "ret-common-secret") || strings.Contains(string(raw), "ret-agent-secret") {
+			t.Fatal("archive file")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore through the worker recovers encrypted credentials.
+	if _, err := s.m.pg.QueueTaskArchiveRestore(jobA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatal("restore task A")
+	}
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskA, "ret_init_key")
+	if err != nil || entry.Value != "ret-initial-secret" {
+		t.Fatal("restored worker credentials")
+	}
+	restoredTask, err := s.m.pg.GetTask(taskA)
+	if err != nil || restoredTask == nil || restoredTask.Status != "done" {
+		t.Fatal("restored task")
+	}
+	_ = taskAStr
+	if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=now(),completed_at=now() WHERE id=$1`, taskA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retention archive + final deletion of a cold task removes all credential data.
+	taskB, taskBStr := makeCredentialTask("vault retention delete", true)
+	cfg := taskRetentionConfig{Enabled: true, ArchiveAfter: 7 * 24 * time.Hour, DeleteAfter: 30 * 24 * time.Hour, Interval: time.Hour, CycleTimeout: time.Minute, BatchSize: 10}
+	now := time.Now().UTC()
+	first, err := s.runTaskRetentionCycle(ctx, cfg, now)
+	if err != nil || first.ArchiveQueued < 1 {
+		t.Fatal("retention archive queue")
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatal("retention archive job")
+	}
+	jobB, err := s.m.pg.GetTaskArchiveByTask(taskB)
+	if err != nil || jobB == nil || jobB.State != pgdb.ArchiveReady || jobB.ArchiveCleanupAt == nil {
+		t.Fatal("retention archive B")
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskB).Scan(&live); err != nil || live != 0 {
+		t.Fatal("live credentials after retention archive B")
+	}
+	packagePath := jobB.ArchivePath
+	if _, err := os.Stat(packagePath); err != nil {
+		t.Fatal("retention package missing")
+	}
+	// Age the confirmed archive as the retention clock would.
+	archived := now.Add(-31 * 24 * time.Hour).Truncate(time.Microsecond)
+	done := archived.Add(-8 * 24 * time.Hour)
+	if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=$2,completed_at=$3,archived_at=$4,deleted_at=$4 WHERE id=$1`, taskB, done.Add(-time.Hour), done, archived); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE task_archives SET task_completed_at=$2,archived_at=$3,archive_cleanup_at=$3,retention_archive_at=$4,retention_delete_at=$5 WHERE id=$1`, jobB.ID, done, archived, done.Add(7*24*time.Hour), archived.Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Inject final delete failure: archive remains recoverable and retry succeeds.
+	if _, err := s.m.pg.Exec(`CREATE OR REPLACE FUNCTION vault_srv_fail_task_delete() RETURNS trigger AS $$
+BEGIN IF OLD.id = ` + strconv.FormatInt(taskB, 10) + ` THEN RAISE EXCEPTION 'injected server final delete failure'; END IF; RETURN OLD; END $$ LANGUAGE plpgsql`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS vault_srv_fail_task_delete ON tasks`)
+	if _, err := s.m.pg.Exec(`CREATE TRIGGER vault_srv_fail_task_delete BEFORE DELETE ON tasks FOR EACH ROW EXECUTE FUNCTION vault_srv_fail_task_delete()`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS vault_srv_fail_task_delete ON tasks`)
+		_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS vault_srv_fail_task_delete()`)
+	})
+	second, err := s.runTaskRetentionCycle(ctx, cfg, time.Now().UTC())
+	if err != nil || second.DeleteQueued < 1 {
+		t.Fatal("retention delete queue")
+	}
+	if err := s.runOneTaskArchiveJob(); err == nil {
+		t.Fatal("final retention deletion unexpectedly succeeded despite injected failure")
+	}
+	jobB, err = s.m.pg.GetTaskArchive(jobB.ID)
+	if err != nil || jobB == nil || jobB.State != pgdb.DeleteFailed {
+		t.Fatal("failed final delete archive state")
+	}
+	if _, err := os.Stat(packagePath); err != nil {
+		t.Fatal("failed final delete did not restore recoverable package")
+	}
+	_, _ = s.m.pg.Exec(`DROP TRIGGER vault_srv_fail_task_delete ON tasks`)
+	third, err := s.runTaskRetentionCycle(ctx, cfg, time.Now().UTC())
+	if err != nil || third.DeleteQueued < 1 {
+		t.Fatal("retention delete retry queue")
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatal("final retention deletion retry")
+	}
+	if job, err := s.m.pg.GetTaskArchiveByTask(taskB); err != nil || job != nil {
+		t.Fatal("archive metadata remained after final delete")
+	}
+	if _, err := os.Stat(packagePath); !os.IsNotExist(err) {
+		t.Fatal("archive package remained after final delete")
+	}
+	var remaining int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskB).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatal("task credential rows after final delete")
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id=$1`, taskB).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatal("task row after final delete")
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM common_credentials WHERE id=$1`, commonRow.Items[0].ID).Scan(&remaining); err != nil || remaining != 1 {
+		t.Fatal("common credential affected by task deletion")
+	}
+	_ = taskBStr
+}
+
+func TestCredentialVaultArchiveFailurePreservesLiveRowsAndBlocksDeletion(t *testing.T) {
+	s := credentialRetentionServer(t)
+	ctx := s.ctx
+	if err := s.m.pg.SetBool(pgdb.SettingCredentialVaultEnabled, true); err != nil {
+		t.Fatal(err)
+	}
+	vault := s.m.pg.CredentialVault()
+	task, err := s.m.CreateTaskWithOptions("vault archive fail", "fault injection", pgdb.TaskCreateOptions{
+		Credentials: []pgdb.TaskCredentialInput{{Key: "fail_arc_key", Value: "fail-arc-secret"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID, _ := strconv.ParseInt(task.ID, 10, 64)
+	completed := time.Now().UTC().Add(-8 * 24 * time.Hour).Truncate(time.Microsecond)
+	if _, err := s.m.pg.Exec(`UPDATE tasks SET created_at=$2,status='done',completed_at=$3 WHERE id=$1`, taskID, completed.Add(-time.Hour), completed); err != nil {
+		t.Fatal(err)
+	}
+	s.engine.StopTask(task.ID)
+	job, err := s.m.pg.QueueTaskArchive(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`CREATE OR REPLACE FUNCTION vault_srv_fail_cred_delete() RETURNS trigger AS $$
+BEGIN IF NEW.key='fail_arc_key' OR OLD.key='fail_arc_key' THEN RAISE EXCEPTION 'injected credential archive delete failure'; END IF; RETURN COALESCE(NEW,OLD); END $$ LANGUAGE plpgsql`); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS vault_srv_fail_cred_delete ON task_credentials`)
+	if _, err := s.m.pg.Exec(`CREATE TRIGGER vault_srv_fail_cred_delete BEFORE DELETE ON task_credentials FOR EACH ROW EXECUTE FUNCTION vault_srv_fail_cred_delete()`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DROP TRIGGER IF EXISTS vault_srv_fail_cred_delete ON task_credentials`)
+		_, _ = s.m.pg.Exec(`DROP FUNCTION IF EXISTS vault_srv_fail_cred_delete()`)
+	})
+	if err := s.runOneTaskArchiveJob(); err == nil {
+		t.Fatal("archive job unexpectedly succeeded despite injected credential deletion failure")
+	}
+	failed, err := s.m.pg.GetTaskArchive(job.ID)
+	if err != nil || failed == nil || failed.State != pgdb.ArchiveFailed {
+		t.Fatal("failed archive state")
+	}
+	var live int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&live); err != nil || live != 1 {
+		t.Fatal("failed archive removed live credentials")
+	}
+	if _, err := s.m.pg.QueueTaskArchiveDelete(job.ID); !errors.Is(err, pgdb.ErrTaskArchiveState) {
+		t.Fatal("failed archive delete queue err")
+	}
+	entry, err := vault.GetTaskCredentialForAgent(ctx, taskID, "fail_arc_key")
+	if err != nil || entry.Value != "fail-arc-secret" {
+		t.Fatal("live credential unreadable after failed archive")
+	}
+	_, _ = s.m.pg.Exec(`DROP TRIGGER vault_srv_fail_cred_delete ON task_credentials`)
+	retried, err := s.m.pg.QueueTaskArchive(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.runOneTaskArchiveJob(); err != nil {
+		t.Fatal("archive retry job")
+	}
+	doneJob, err := s.m.pg.GetTaskArchive(retried.ID)
+	if err != nil || doneJob == nil || doneJob.State != pgdb.ArchiveReady {
+		t.Fatal("retried archive")
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM task_credentials WHERE task_id=$1`, taskID).Scan(&live); err != nil || live != 0 {
+		t.Fatal("successful retry archive left")
+	}
+}

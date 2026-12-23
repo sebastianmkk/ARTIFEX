@@ -8,6 +8,12 @@ const findingStatus = z.enum([
   "false_positive", "ignored", "duplicate", "risk_accepted",
 ]);
 const outputSchema = z.object({ data: z.unknown() });
+const credentialVaultNotice = "Do not put usernames, passwords, tokens, cookies, or other credentials in the task description or goal. Add them to the encrypted credential vault instead.";
+const credentialRow = z.strictObject({
+  key: z.string().trim().min(1).max(256),
+  value: z.string().max(32768).optional(),
+  description: z.string().max(2000).optional(),
+});
 
 function tool(name, title, description, shape, readOnly, run) {
   return { name: `artifex_${name}`, title, description,
@@ -43,9 +49,12 @@ export function createTools(client) {
   ];
   if (client.config.allowWrites) {
     tools.push(
-      tool("create_task", "Create ARTIFEX task", "Create and schedule a security-testing task for a locally isolated lab under the repository's usage restrictions. Ask the user to confirm the scope first. A configured backend LLM may start work immediately. Returns a task ID; use get_task to track execution.", {
-        name: z.string().max(200).optional(), description: z.string().trim().min(1).max(10000),
-        goal: z.string().trim().min(1).max(10000), timeout_seconds: z.number().int().min(1).max(86400).default(600),
+      tool("create_task", "Create ARTIFEX task", `Create and schedule a security-testing task for a locally isolated lab under the repository's usage restrictions. Ask the user to confirm the scope first. A configured backend LLM may start work immediately. Returns a task ID and credential metadata; use get_task to track execution.\n\n${credentialVaultNotice}`, {
+        name: z.string().max(200).optional(),
+        description: z.string().trim().min(1).max(10000).describe(credentialVaultNotice),
+        goal: z.string().trim().min(1).max(10000).describe(credentialVaultNotice),
+        timeout_seconds: z.number().int().min(1).max(86400).default(600),
+        credentials: z.array(credentialRow).max(100).optional().describe("Optional initial task-vault credentials for this new task. Secret fields are encrypted and never returned."),
       }, false, (args, signal) => client.request("/api/tasks", { method: "POST", body: args, signal })),
       tool("control_task", "Pause or resume ARTIFEX task", "Pause or resume an existing task. Resume can restart execution; retain the approved task scope.", {
         task_id: id, action: z.enum(["pause", "resume"]),

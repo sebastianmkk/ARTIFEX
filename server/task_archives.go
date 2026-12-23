@@ -53,8 +53,14 @@ func (s *Server) startTaskArchiveWorker() {
 		if err := s.m.pg.RecoverTaskArchiveJobs(); err != nil {
 			return err
 		}
-		return errors.Join(recoverTaskArchiveStages(s.m.dir, s.m.pg),
-			recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg), recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg))
+		if err := errors.Join(recoverTaskArchiveStages(s.m.dir, s.m.pg),
+			recoverTaskArchiveRestoreStages(s.m.dir, s.m.pg), recoverTaskArchiveDeletePackages(s.m.dir, s.m.pg)); err != nil {
+			return err
+		}
+		if purgeErr := s.drainTaskArchivePurgesLocked(); purgeErr != nil {
+			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] pending purge retry deferred: %v"), purgeErr)
+		}
+		return nil
 	})
 	if err != nil || !locked {
 		log.Printf("[task-archive] worker and retention disabled: startup recovery incomplete or another process owns archive worker (lock=%v): %v", locked, err)
@@ -94,7 +100,11 @@ func (s *Server) notifyTaskArchiveWorker() {
 }
 
 func (s *Server) runOneTaskArchiveJob() error {
-	_, err := s.m.pg.WithTaskArchiveWorkerLock(s.ctx, s.runClaimedTaskArchiveJob)
+	_, err := s.m.pg.WithTaskArchiveWorkerLock(s.ctx, func() error {
+		purgeErr := s.drainTaskArchivePurgesLocked()
+		jobErr := s.runClaimedTaskArchiveJob()
+		return errors.Join(purgeErr, jobErr)
+	})
 	return err
 }
 
@@ -559,25 +569,53 @@ func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	if err != nil {
 		return err
 	}
+	recovery := staged + ".recovery"
+	if moved {
+		if _, staleErr := f.Lstat(recovery); staleErr == nil {
+			_ = removeTaskArchivePackageConfirmed(f, recovery)
+		} else if !os.IsNotExist(staleErr) {
+			return staleErr
+		}
+		if err := f.Link(staged, recovery); err != nil {
+			if rbErr := f.Rename(staged, job.ArchivePath); rbErr != nil && !os.IsNotExist(rbErr) {
+				return errors.Join(locale.Errorf("prepare archive deletion recovery link: %w", err), rbErr)
+			}
+			return err
+		}
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "delete_metadata", 70)
-	if err := s.m.pg.DeleteTaskArchiveStub(job.ID); err != nil {
+	cleanup := func() error {
 		if moved {
-			_ = f.Rename(staged, job.ArchivePath)
+			return removeTaskArchivePackageConfirmed(f, staged)
+		}
+		return nil
+	}
+	purge, err := s.m.pg.DeleteTaskArchiveStubWithPurge(job.ID, cleanup)
+	if err != nil {
+		if moved {
+			restoreErr := error(nil)
+			if _, statErr := f.Lstat(staged); statErr == nil {
+				restoreErr = f.Rename(staged, job.ArchivePath)
+				_ = removeTaskArchivePackageConfirmed(f, recovery)
+			} else if _, recErr := f.Lstat(recovery); recErr == nil {
+				restoreErr = f.Rename(recovery, job.ArchivePath)
+			} else {
+				restoreErr = locale.NewError("archive package recovery copy missing after failed final delete")
+			}
+			if restoreErr != nil && !os.IsNotExist(restoreErr) {
+				return errors.Join(err, locale.Errorf("restore archive package after failed final delete: %w", restoreErr))
+			}
+			_ = f.Remove(staged)
 		}
 		return err
 	}
 	committed = true
-	if moved {
-		if err := f.Remove(staged); err != nil && !os.IsNotExist(err) {
-			log.Printf(locale.Text(locale.ServerDefault(), "[task-archive] archived task %d metadata deleted; stale package cleanup failed: %v"), job.TaskID, err)
-		}
-	}
 	s.engine.StopTask(taskID)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
-	return nil
+	return s.confirmTaskArchivePurge(purge)
 }
 
 func validateArchivePath(dataDir, candidate string) error {

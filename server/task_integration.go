@@ -24,16 +24,17 @@ type integrationScope struct {
 	Targets []integrationTarget `json:"targets"`
 }
 type integrationRequest struct {
-	Name                 string            `json:"name"`
-	Description          string            `json:"description"`
-	Goal                 string            `json:"goal"`
-	ExternalRequestID    string            `json:"external_request_id,omitempty"`
-	Scope                *integrationScope `json:"scope,omitempty"`
-	TimeoutSeconds       int               `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int               `json:"plan_heartbeat_seconds"`
-	CoverageEnabled       *bool             `json:"coverage_enabled,omitempty"`
-	DomainCoverageEnabled *bool             `json:"domain_coverage_enabled,omitempty"`
-	SeedFirstIntent       *bool             `json:"seed_first_intent,omitempty"`
+	Name                  string               `json:"name"`
+	Description           string               `json:"description"`
+	Goal                  string               `json:"goal"`
+	ExternalRequestID     string               `json:"external_request_id,omitempty"`
+	Scope                 *integrationScope    `json:"scope,omitempty"`
+	TimeoutSeconds        int                  `json:"timeout_seconds"`
+	PlanHeartbeatSeconds  int                  `json:"plan_heartbeat_seconds"`
+	CoverageEnabled       *bool                `json:"coverage_enabled,omitempty"`
+	DomainCoverageEnabled *bool                `json:"domain_coverage_enabled,omitempty"`
+	SeedFirstIntent       *bool                `json:"seed_first_intent,omitempty"`
+	Credentials           []credentialInputReq `json:"credentials,omitempty"`
 }
 
 var requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
@@ -153,7 +154,7 @@ func (s *Server) createIntegrationTask(w http.ResponseWriter, r *http.Request) {
 	if req.Scope != nil {
 		goal += "\nAuthorized exact targets: " + string(scopeJSON) + ". Do not expand scope. Asset allowlisting is not a network sandbox."
 	}
-	opts := db.TaskCreateOptions{Language: locale.FromRequest(r), Name: req.Name, TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, CoverageEnabled: req.CoverageEnabled, DomainCoverageEnabled: req.DomainCoverageEnabled, InterceptRules: rules, SubmissionOwner: apiKeyPrincipal(r).Owner, ExternalRequestID: req.ExternalRequestID, RequestHash: hash, IntegrationScope: scopeJSON}
+	opts := db.TaskCreateOptions{Language: locale.FromRequest(r), Name: req.Name, TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds, CoverageEnabled: req.CoverageEnabled, DomainCoverageEnabled: req.DomainCoverageEnabled, InterceptRules: rules, SubmissionOwner: apiKeyPrincipal(r).Owner, ExternalRequestID: req.ExternalRequestID, RequestHash: hash, IntegrationScope: scopeJSON, Credentials: taskCredentialInputs(req.Credentials)}
 	// Keep registry publication serialized with replay lookup in this process.
 	s.m.taskStateMu.Lock()
 	pt, err := s.m.pg.CreateTaskWithOptions(description, goal, opts)
@@ -175,13 +176,17 @@ func (s *Server) createIntegrationTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "Request ID already used with different content or unavailable task")
 		return
 	}
+	if errors.Is(err, db.ErrCredentialInvalid) || errors.Is(err, db.ErrCredentialNotFound) || errors.Is(err, db.ErrCredentialConflict) || errors.Is(err, db.ErrCredentialVaultDisabled) || errors.Is(err, db.ErrCredentialVaultKey) || errors.Is(err, db.ErrCredentialKeyMismatch) {
+		writeCredentialError(w, locale.FromRequest(r), err)
+		return
+	}
 	if err != nil || t == nil {
 		writeErr(w, 503, "Task submission unavailable")
 		return
 	}
 	if pt.Replay {
 		w.Header().Set("Idempotency-Replayed", "true")
-		writeJSON(w, 200, taskDTO(t, s.resolvedTaskStatus(t)))
+		writeJSON(w, 200, s.integrationTaskDTO(r, t))
 		return
 	}
 	seed := description + " " + goal
@@ -199,7 +204,21 @@ func (s *Server) createIntegrationTask(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = s.admitTask(t, "bootstrap")
 	}
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	writeJSON(w, 201, s.integrationTaskDTO(r, t))
+}
+
+// integrationTaskDTO adds the vault credential metadata that the operator
+// create-task response already returns, without any plaintext value.
+func (s *Server) integrationTaskDTO(r *http.Request, t *Task) TaskDTO {
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if vault := s.m.pg.CredentialVault(); vault != nil && vault.Enabled() {
+		if numericID, parseErr := strconv.ParseInt(t.ID, 10, 64); parseErr == nil {
+			if meta, listErr := vault.ListTaskCredentialMetadata(r.Context(), numericID); listErr == nil {
+				dto.Credentials = meta
+			}
+		}
+	}
+	return dto
 }
 
 func integrationPage(r *http.Request) (int, int, bool) {

@@ -62,6 +62,37 @@ export interface Task {
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   coverage_enabled?: boolean; // Coverage feature switch set at creation, on by default; false disables calculation/display.
   domain_coverage_enabled?: boolean; // Domain coverage on by default for new tasks; explicit false or coverage_enabled=false disables it.
+  credentials?: CredentialMetadata[]; // Metadata only; present on create-task responses when the vault is enabled.
+}
+
+export interface CredentialMetadata {
+  id: number;
+  task_id?: number;
+  key: string;
+  description?: string;
+  origin?: string;
+  source?: string;
+  has_value: boolean;
+  common_credential_id?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CredentialPage {
+  items: CredentialMetadata[];
+  total: number;
+  page: number;
+  size: number;
+}
+
+export interface CredentialInput {
+  key: string;
+  value?: string;
+  description?: string;
+}
+
+export interface CredentialUpdateInput extends CredentialInput {
+  id?: number;
 }
 
 export interface TaskCategory {
@@ -1379,6 +1410,7 @@ export interface Settings {
   notify_enabled?: boolean; // Notification master switch defaults on and can pause all delivery during maintenance.
   notify_public_base_url?: string; // Externally accessible finding-detail backlink base; empty omits backlinks.
   notify_digest_interval_min?: number; // Digest interval in minutes, default 30.
+  credential_vault_enabled?: boolean; // Encrypted credential vault switch; defaults off.
 }
 
 // Vulnerability instant-message notifications.

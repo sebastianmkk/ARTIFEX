@@ -104,6 +104,10 @@ which saves you from collecting the same data twice:
 
 See [INSTALL.md](INSTALL.md) for GHCR/source installation, exact-version deployment, upgrades, rollback, and the AI-agent deployment checklist. AI agents should start with [INSTALL_PROMPT.md](INSTALL_PROMPT.md).
 
+> AI agents: read [INSTALL-PROMPT.md](INSTALL-PROMPT.md) first. It contains the
+> approval gates, intake questions, exact-version rules, verification, and report
+> template for installing and updating ARTIFEX.
+
 ### GLM and other model providers
 
 The **LLM → New** form includes GLM-5.3 configuration templates for Z.ai's General API and a

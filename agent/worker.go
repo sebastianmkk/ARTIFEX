@@ -57,6 +57,7 @@ type Worker struct {
 	findingRecorder FindingRecorder
 	prov            llm.Provider
 	model           string
+	vault           *db.CredentialVault
 	workDir         string
 	proxyAddr       string
 	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
@@ -121,6 +122,8 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 // model path (true = non-streaming). nil/unset = streaming (default). Read per
 // run so a profile or task-chain toggle takes effect without rebuilding.
 func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
+
+func (w *Worker) SetCredentialVault(v *db.CredentialVault) { w.vault = v }
 
 func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
 
@@ -393,6 +396,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	tsx := NewToolSet(ts, name, locale.FromContext(ctx))
+	tsx.SetCredentialVault(w.vault)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)

@@ -2,13 +2,10 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -20,29 +17,7 @@ import (
 
 func keyTestServer(t *testing.T) *Server {
 	t.Helper()
-	dsn := os.Getenv("ARTIFEX_PG_DSN")
-	if dsn == "" {
-		t.Skip("ARTIFEX_PG_DSN required for isolated integration tests")
-	}
-	u, err := url.Parse(dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" {
-		t.Skip("API key integration tests require local PostgreSQL")
-	}
-	admin, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := fmt.Sprintf("apikey_test_%d", time.Now().UnixNano())
-	if _, err := admin.Exec(`CREATE DATABASE "` + name + `"`); err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { admin.Exec(`DROP DATABASE "` + name + `" WITH (FORCE)`); admin.Close() })
-	u.Path = "/" + name
-	t.Setenv("ARTIFEX_PG_DSN", u.String())
+	t.Setenv("ARTIFEX_PG_DSN", freshCredentialTestDSN(t))
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Fatalf("isolated postgres required: %v", err)
