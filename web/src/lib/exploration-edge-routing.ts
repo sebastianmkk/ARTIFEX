@@ -104,25 +104,29 @@ function uniqueSorted(values: ReadonlyArray<number>): number[] {
 
 class MinHeap {
   private costs: number[] = [];
+  private priorities: number[] = [];
   private states: number[] = [];
 
   get size(): number {
     return this.states.length;
   }
 
-  push(state: number, cost: number): void {
+  push(state: number, cost: number, priority = cost): void {
     let i = this.states.length;
     this.states.push(state);
     this.costs.push(cost);
+    this.priorities.push(priority);
     while (i > 0) {
       const parent = (i - 1) >> 1;
-      if (this.costs[parent] <= cost) break;
+      if (this.priorities[parent] <= priority) break;
       this.states[i] = this.states[parent];
       this.costs[i] = this.costs[parent];
+      this.priorities[i] = this.priorities[parent];
       i = parent;
     }
     this.states[i] = state;
     this.costs[i] = cost;
+    this.priorities[i] = priority;
   }
 
   pop(): { state: number; cost: number } | null {
@@ -131,6 +135,7 @@ class MinHeap {
     const cost = this.costs[0];
     const lastState = this.states.pop() as number;
     const lastCost = this.costs.pop() as number;
+    const lastPriority = this.priorities.pop() as number;
     if (this.states.length > 0) {
       let i = 0;
       const n = this.states.length;
@@ -138,22 +143,24 @@ class MinHeap {
         const l = i * 2 + 1;
         const r = l + 1;
         let smallest = i;
-        let smallestCost = lastCost;
-        if (l < n && this.costs[l] < smallestCost) {
+        let smallestPriority = lastPriority;
+        if (l < n && this.priorities[l] < smallestPriority) {
           smallest = l;
-          smallestCost = this.costs[l];
+          smallestPriority = this.priorities[l];
         }
-        if (r < n && this.costs[r] < smallestCost) {
+        if (r < n && this.priorities[r] < smallestPriority) {
           smallest = r;
-          smallestCost = this.costs[r];
+          smallestPriority = this.priorities[r];
         }
         if (smallest === i) break;
         this.states[i] = this.states[smallest];
         this.costs[i] = this.costs[smallest];
+        this.priorities[i] = this.priorities[smallest];
         i = smallest;
       }
       this.states[i] = lastState;
       this.costs[i] = lastCost;
+      this.priorities[i] = lastPriority;
     }
     return { state, cost };
   }
@@ -214,6 +221,42 @@ function routeOrthogonal(
     return simplifyPoints([source, target]);
   }
 
+  // Most edges in the layered graph only need one vertical lane. Probe a few
+  // lanes before falling back to the full A* search over the obstacle grid.
+  const tryLane = (laneIx: number): RoutePoint[] | null => {
+    if (laneIx <= startIx || laneIx >= targetIx) return null;
+    const laneX = xs[laneIx];
+    if (laneX <= source.x + EPS || laneX >= target.x - EPS) return null;
+    const a = { x: laneX, y: source.y };
+    const b = { x: laneX, y: target.y };
+    if (blocked(source, a) || blocked(a, b) || blocked(b, target)) return null;
+    if (!valid(laneIx, startIy) || !valid(laneIx, targetIy)) return null;
+    return simplifyPoints([source, a, b, target]);
+  };
+  if (constrainEnds && source.x < target.x - EPS) {
+    const span = targetIx - startIx;
+    const candidates = new Set<number>([
+      startIx + 1,
+      targetIx - 1,
+      startIx + Math.floor(span / 2),
+      startIx + Math.floor(span / 4),
+      startIx + Math.floor((span * 3) / 4),
+    ]);
+    // A dense obstacle field can sit in the middle; sample a few evenly spaced
+    // lanes as well before paying for the full graph search.
+    if (span > 16) {
+      for (let k = 1; k <= 6; k++) candidates.add(startIx + Math.floor((span * k) / 7));
+    }
+    for (const laneIx of candidates) {
+      const fast = tryLane(laneIx);
+      if (fast) return fast;
+    }
+  }
+
+  const heuristic = (ix: number, iy: number): number => {
+    return Math.abs(xs[ix] - target.x) + Math.abs(ys[iy] - target.y);
+  };
+
   const totalNodes = nx * ny;
   const stateCount = totalNodes * 3;
   const dist = new Float64Array(stateCount).fill(Number.POSITIVE_INFINITY);
@@ -225,7 +268,7 @@ function routeOrthogonal(
   const startState = stateOf(startNode, 0);
   dist[startState] = 0;
   const heap = new MinHeap();
-  heap.push(startState, 0);
+  heap.push(startState, 0, heuristic(startIx, startIy));
   let found = -1;
 
   while (heap.size > 0) {
@@ -267,7 +310,7 @@ function routeOrthogonal(
       if (nextCost < dist[nextState]) {
         dist[nextState] = nextCost;
         prev[nextState] = item.state;
-        heap.push(nextState, nextCost);
+        heap.push(nextState, nextCost, nextCost + heuristic(move.ix, move.iy));
       }
     }
   }

@@ -94,6 +94,8 @@ export const relColor: Record<string, string> = {
   proves: "#ef4444",
 };
 
+const AUTO_COVERAGE_GROUPS_MAX_NODES = 120;
+
 type TypeMeta = {
   label: string;
   icon: LucideIcon;
@@ -1286,9 +1288,19 @@ function ExplorationGraphInner({
   const isEmpty = viewNodes.length === 0;
   const coverageState = assetCoverage ?? (domainCoverageEnabled ? LOADING_COVERAGE_STATE : DISABLED_COVERAGE_STATE);
   const groupsEnabled = Boolean(domainCoverageEnabled && coverageState.status !== "disabled");
-  const coverageGroups = React.useMemo(
+  const [showCoverageGroups, setShowCoverageGroups] = React.useState<boolean | null>(null);
+  const allCoverageGroups = React.useMemo(
     () => (groupsEnabled ? collectIntentCoverageAssetGroups(viewNodes, assetLabels) : []),
     [groupsEnabled, viewNodes, assetLabels],
+  );
+  // Large live graphs are dominated by coverage-group containers and alias
+  // copies. Keep them opt-in once the task graph grows beyond a handful of
+  // columns; small graphs retain the full coverage layout by default.
+  const coverageVisible =
+    showCoverageGroups ?? viewNodes.length <= AUTO_COVERAGE_GROUPS_MAX_NODES;
+  const coverageGroups = React.useMemo(
+    () => (groupsEnabled && coverageVisible ? allCoverageGroups : []),
+    [groupsEnabled, coverageVisible, allCoverageGroups],
   );
   const coverageLayout = React.useMemo(
     () => (coverageGroups.length > 0 ? computeCoverageGroupLayout(viewNodes, viewEdges, coverageGroups) : null),
@@ -1302,6 +1314,7 @@ function ExplorationGraphInner({
 
   React.useEffect(() => {
     setSelectedGroup(null);
+    setShowCoverageGroups(null);
   }, [taskId]);
 
   React.useEffect(() => {
@@ -1570,13 +1583,34 @@ function ExplorationGraphInner({
                 </span>
               ))}
             </div>
-            {domainCoverageEnabled && coverageGroups.length > 0 && (
+            {domainCoverageEnabled && allCoverageGroups.length > 0 && (
               <div
                 data-exploration-coverage-legend="true"
                 className="border-border/60 flex flex-col gap-1.5 border-t pt-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium text-foreground">{swt("app.dcExplorationGroups")}</span>
+                  <button
+                    type="button"
+                    data-coverage-groups-toggle="true"
+                    aria-expanded={coverageVisible}
+                    onClick={(evt) => {
+                      evt.stopPropagation();
+                      setShowCoverageGroups(
+                        (cur) => !(cur ?? viewNodes.length <= AUTO_COVERAGE_GROUPS_MAX_NODES),
+                      );
+                    }}
+                    className="text-foreground hover:text-blue-600 inline-flex items-center gap-1.5 font-medium"
+                  >
+                    <span>{swt("app.dcExplorationGroups")}</span>
+                    <span className="text-muted-foreground font-mono text-[10px]">
+                      {coverageVisible ? "−" : "+"}
+                    </span>
+                    <span className="text-muted-foreground text-[10px] font-normal">
+                      {allCoverageGroups.length === 1
+                        ? swt("app.dcGraphGroupAssetOne")
+                        : swt("app.dcGraphGroupAssets", { count: allCoverageGroups.length })}
+                    </span>
+                  </button>
                   {coverageState.status === "loading" && (
                     <span
                       data-coverage-groups-loading="true"
