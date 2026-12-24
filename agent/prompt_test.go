@@ -5,6 +5,40 @@ import (
 	"testing"
 )
 
+func TestPlannerSystemForbidsSleepLoops(t *testing.T) {
+	t.Cleanup(func() { PromptOverride = nil })
+	for _, tc := range []struct {
+		name     string
+		override func(string) (string, bool)
+	}{
+		{name: "default", override: nil},
+		{name: "custom", override: func(string) (string, bool) { return "CUSTOM {{.Goal}}", true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			PromptOverride = tc.override
+			got := plannerSystem("test goal", "/data", "/data")
+			for _, want := range []string{
+				"Allow purposeful waiting and polling, but no open-ended loops",
+				"check eligibility once",
+				"if early, exit without sleeping",
+				"If due, check once",
+				"Whenever further waiting is needed, persist a future `retry_after`",
+				"across planning cycles and suppress equivalent work until then",
+				"If all remaining work is deferred, emit zero intents until the earliest retry",
+				"overriding mandatory-minimum and `recent_done` requirements",
+				"When emitting zero intents, make no tool calls; respond in plain text only",
+			} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("planner prompt missing %q: %s", want, got)
+				}
+			}
+			if tc.name == "custom" && !strings.HasPrefix(got, "CUSTOM test goal") {
+				t.Fatalf("custom planner body was not preserved: %s", got)
+			}
+		})
+	}
+}
+
 func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	t.Cleanup(func() { PromptOverride = nil })
 
