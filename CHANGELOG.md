@@ -4,6 +4,10 @@ This is the translated upstream ARTEX history from baseline `160fe13`, preservin
 
 ## Latest changes
 
+### Planner wait-loop prevention
+#### Fixed
+- Planner guidance now permits only bounded, purposeful waiting and polling: time-gated work checks eligibility once, exits without sleeping when early, performs one check when due, persists `retry_after` across planning rounds, and suppresses equivalent work until then. When all remaining work is deferred, the planner emits zero intents with plain text and no tool calls; the built-in mandatory-minimum rule explicitly permits this deferred state. No terminal-failure tool or behavior is included.
+
 ### Encrypted task and common credential vaults
 #### Added
 - Added opt-in encrypted task and common credential vaults behind `credential_vault_enabled` (default off). The task vault (`task_credentials`) is scoped to one task: initial operator credentials are accepted only at task creation, and agents may save or update credentials while executing that task. The common vault (`common_credentials`) holds operator-managed installation-level entries snapshotted into every new task. While the flag is off, vault APIs and agent tools are unavailable and new tasks make no vault writes; existing tables and key material are preserved, and enabling the flag does not create credentials, modify tasks, or start execution. See `docs/credential-vault.md`.
