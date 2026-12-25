@@ -311,9 +311,10 @@ intact.
 > The configuration and environment keys keep the `ARTIFEX_*` prefix and the `artifex` database defaults
 > for compatibility with upstream. Scripts also accept the `ARTIFEX_*` aliases where noted.
 
-**LLM**: `export ANTHROPIC_API_KEY=sk-...` (or `OPENAI_API_KEY`), or set it on the UI's "LLM
-configuration" page. Optional: `ARTIFEX_LLM_PROVIDER` / `ARTIFEX_LLM_MODEL` / `ARTIFEX_LLM_BASE_URL` /
-`ARTIFEX_LLM_PROXY`.
+**LLM**: configure a profile on the UI's **LLM** page (any OpenAI- or Anthropic-compatible
+endpoint, loopback or hosted). `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` and the optional
+`ARTIFEX_LLM_PROVIDER` / `ARTIFEX_LLM_MODEL` / `ARTIFEX_LLM_BASE_URL` / `ARTIFEX_LLM_PROXY` act as a
+fallback only until a usable active UI profile exists; the active profile takes precedence.
 
 **Concurrency**: the number of work agents per task is set in "System settings" (default 3); task admission is capped by `max_active_tasks` (paused tasks do not consume a slot).
 

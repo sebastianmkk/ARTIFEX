@@ -222,7 +222,7 @@ Claude Code、Codex、Hermes 與 Pi 可通過 [agent 適配器](adapters/agent/R
 
 > 為兼容上游，配置與環境變量鍵保留 `ARTIFEX_*` 前綴，數據庫默認值保持 `artifex`。腳本在註明之處也接受 `ARTIFEX_*` 別名。
 
-**LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」頁填寫。可選：`ARTIFEX_LLM_PROVIDER` / `ARTIFEX_LLM_MODEL` / `ARTIFEX_LLM_BASE_URL` / `ARTIFEX_LLM_PROXY`。
+**LLM**：在 UI 的「LLM」頁建立 profile（任何 OpenAI／Anthropic 兼容 endpoint，本機或遠端皆可）。`ANTHROPIC_API_KEY`／`OPENAI_API_KEY` 及可選的 `ARTIFEX_LLM_PROVIDER` / `ARTIFEX_LLM_MODEL` / `ARTIFEX_LLM_BASE_URL` / `ARTIFEX_LLM_PROXY` 僅屬回退，在 UI 有可用且啟用中的 profile 之前才會用到；一旦有，以 profile 為準。
 
 **併發**：每個任務的 work agent 數量在「系統設置」中配置（默認 3）；任務准入受 `max_active_tasks` 上限限制（暫停中的任務不佔用名額）。
 
